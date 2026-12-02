@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars (never commit real secrets)
+project_id      = "your-gcp-project-id"
+region          = "asia-south2" # Delhi (or asia-south1 Mumbai)
+service_name    = "profit-bull"
+container_image = "asia-south2-docker.pkg.dev/your-gcp-project-id/profit-bull/profit-bull:latest"
+
+# Direct VPC Egress (ALL_TRAFFIC) is enabled by default; set true only if Serverless VPC Access Connector is required
+use_serverless_vpc_connector = false
+
+# Bind sensitive credentials exclusively from Google Cloud Secret Manager
+secret_env_bindings = {
+  ANGEL_API_KEY           = "profit-bull-angel-api-key"
+  ANGEL_CLIENT_CODE       = "profit-bull-angel-client-code"
+  ANGEL_PIN               = "profit-bull-angel-pin"
+  ANGEL_TOTP_KEY          = "profit-bull-angel-totp-key"
+  ADMIN_PASSCODE          = "profit-bull-admin-passcode"
+  SUBSCRIPTION_JWT_SECRET = "profit-bull-jwt-secret"
+  DATA_ENCRYPTION_KEY     = "profit-bull-encryption-key"
+  DEPLOY_VERIFY_TOKEN     = "profit-bull-deploy-verify-token"
+}

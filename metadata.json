@@ -1,0 +1,6 @@
+{
+  "name": "NSE Smart Intraday Scanner",
+  "description": "Professional real-time NSE intraday stock screening and breakout alert mobile dashboard with 10-minute candle confirmation and OI spurt analysis.",
+  "requestFramePermissions": ["notifications"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

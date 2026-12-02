@@ -1,0 +1,848 @@
+import React, { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  CircleUser,
+  ClipboardCheck,
+  CreditCard,
+  History,
+  LogOut,
+  Plus,
+  Search,
+  UserCheck,
+  UserX,
+  XCircle,
+} from 'lucide-react';
+import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
+import {
+  AdminDashboardData,
+  ApprovedEmailRecord,
+  SubscriptionPlanCode,
+  SubscriptionRequestRecord,
+} from '../../types/scanner';
+import { authFetch, safeJsonResponse } from '../../utils/authClient';
+import {
+  ConfirmDialogState,
+  formatDateShort,
+  formatDateTimeShort,
+  formatInrCompact,
+} from './AdminConsoleShared';
+
+interface AdminSubscribersAndPlansViewProps {
+  section: 'subscribers' | 'approvals' | 'plans';
+  data: AdminDashboardData | null;
+  loading: boolean;
+  onDataUpdated: (next: AdminDashboardData) => void;
+  onNotify: (type: 'success' | 'error', text: string) => void;
+  onConfirm: (dialog: ConfirmDialogState) => void;
+  onViewSubscriberTrades: (subscriberId: string, label: string) => void;
+}
+
+export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansViewProps> = ({
+  section,
+  data,
+  loading,
+  onDataUpdated,
+  onNotify,
+  onConfirm,
+  onViewSubscriberTrades,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'PENDING' | 'EXPIRED' | 'DEACTIVATED'>('ALL');
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Add subscriber quick form
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newMobile, setNewMobile] = useState('');
+  const [newPlan, setNewPlan] = useState<SubscriptionPlanCode>('MONTHLY');
+  const [addingSub, setAddingSub] = useState(false);
+
+  // Approval plan selector map
+  const [reqPlanMap, setReqPlanMap] = useState<Record<string, SubscriptionPlanCode>>({});
+
+  // Plan pricing editor state
+  const monthlyPlan = data?.plans.find((p) => p.code === 'MONTHLY');
+  const quarterlyPlan = data?.plans.find((p) => p.code === 'QUARTERLY');
+  const [monthlyPrice, setMonthlyPrice] = useState<string>(String(monthlyPlan?.priceInr ?? 2499));
+  const [quarterlyPrice, setQuarterlyPrice] = useState<string>(String(quarterlyPlan?.priceInr ?? 6499));
+  const [monthlyDesc, setMonthlyDesc] = useState<string>(
+    monthlyPlan?.description ?? '1-Month full F&O signals & automated execution access'
+  );
+  const [quarterlyDesc, setQuarterlyDesc] = useState<string>(
+    quarterlyPlan?.description ?? '3-Month full F&O signals & automated execution access'
+  );
+  const [savingPlans, setSavingPlans] = useState(false);
+
+  const deriveSubscriberState = (rec: ApprovedEmailRecord): 'ACTIVE' | 'PENDING' | 'EXPIRED' | 'DEACTIVATED' => {
+    if (!rec.isActive || rec.status === 'BLOCKED' || rec.status === 'REJECTED') return 'DEACTIVATED';
+    if (rec.status === 'PENDING') return 'PENDING';
+    if (rec.latestSubscription?.status === 'EXPIRED' || rec.latestSubscription?.status === 'CANCELLED') {
+      return 'EXPIRED';
+    }
+    return 'ACTIVE';
+  };
+
+  const filteredSubscribers = useMemo(() => {
+    const list = data?.approvedEmails || [];
+    const q = searchQuery.trim().toLowerCase();
+    return list.filter((rec) => {
+      const state = deriveSubscriberState(rec);
+      if (statusFilter !== 'ALL' && state !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        String(rec.mobileNumber || '').toLowerCase().includes(q) ||
+        String(rec.fullName || '').toLowerCase().includes(q) ||
+        String(rec.email || '').toLowerCase().includes(q)
+      );
+    });
+  }, [data?.approvedEmails, searchQuery, statusFilter]);
+
+  const handleAddSubscriber = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newMobile.trim()) {
+      onNotify('error', 'Enter a valid 10-digit mobile number.');
+      return;
+    }
+    setAddingSub(true);
+    try {
+      const res = await authFetch('/api/admin/approved-emails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mobileNumber: newMobile.trim(),
+          fullName: newName.trim() || undefined,
+          status: 'APPROVED',
+          isActive: true,
+          planCode: newPlan,
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) throw new Error(json?.error || 'Could not add subscriber.');
+      if (json.dashboard) onDataUpdated(json.dashboard);
+      setNewName('');
+      setNewMobile('');
+      setShowAddForm(false);
+      onNotify('success', `Subscriber added and assigned ${newPlan === 'QUARTERLY' ? '3-Month' : '1-Month'} plan.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Failed to add subscriber.');
+    } finally {
+      setAddingSub(false);
+    }
+  };
+
+  const handleToggleActive = (rec: ApprovedEmailRecord, activate: boolean) => {
+    const label = rec.fullName || rec.mobileNumber || rec.email;
+    onConfirm({
+      title: activate ? `Activate ${label}?` : `Deactivate ${label}?`,
+      message: activate
+        ? `Restore access for ${label} so they can sign in and use their assigned subscription plan.`
+        : `Deactivate ${label} and automatically log out any active subscriber sessions immediately.`,
+      confirmLabel: activate ? 'Activate Subscriber' : 'Deactivate & Logout',
+      tone: activate ? 'primary' : 'danger',
+      onConfirm: async () => {
+        setBusyId(`toggle-${rec.id}`);
+        try {
+          const res = await authFetch(`/api/admin/approved-emails/${encodeURIComponent(rec.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: activate ? 'APPROVED' : 'BLOCKED',
+              isActive: activate,
+            }),
+          });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) throw new Error(json?.error || 'Update failed.');
+          if (!activate) {
+            await authFetch('/api/admin/subscribers/logout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                approvedId: rec.id,
+                mobileNumber: rec.mobileNumber || undefined,
+                email: rec.email,
+              }),
+            }).catch(() => {});
+          }
+          if (json.dashboard) onDataUpdated(json.dashboard);
+          onNotify(
+            'success',
+            activate
+              ? `${label} activated.`
+              : `${label} deactivated and automatically logged out.`
+          );
+        } catch (err: any) {
+          onNotify('error', err?.message || 'Action failed.');
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  const handleAssignPlan = (rec: ApprovedEmailRecord, planCode: SubscriptionPlanCode) => {
+    const label = rec.fullName || rec.mobileNumber || rec.email;
+    onConfirm({
+      title: `Assign ${planCode === 'QUARTERLY' ? '3-Month' : '1-Month'} Plan to ${label}?`,
+      message: `Activates a ${planCode === 'QUARTERLY' ? '3-Month Quarterly' : '1-Month Monthly'} subscription starting today for ${label}.`,
+      confirmLabel: 'Assign Plan',
+      tone: 'primary',
+      onConfirm: async () => {
+        setBusyId(`plan-${rec.id}-${planCode}`);
+        try {
+          const res = await authFetch(`/api/admin/subscribers/${encodeURIComponent(rec.id)}/approve-plan`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ planCode }),
+          });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) throw new Error(json?.error || 'Plan assignment failed.');
+          if (json.dashboard) onDataUpdated(json.dashboard);
+          onNotify('success', `Assigned ${planCode === 'QUARTERLY' ? '3-Month' : '1-Month'} plan to ${label}.`);
+        } catch (err: any) {
+          onNotify('error', err?.message || 'Plan assignment failed.');
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  const handleForceLogout = (rec: ApprovedEmailRecord) => {
+    const label = rec.fullName || rec.mobileNumber || rec.email;
+    onConfirm({
+      title: `Force Logout ${label}?`,
+      message: `Immediately terminates active browser/app sessions for ${label}.`,
+      confirmLabel: 'Force Logout',
+      tone: 'warning',
+      onConfirm: async () => {
+        setBusyId(`logout-${rec.id}`);
+        try {
+          const res = await authFetch('/api/admin/subscribers/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              approvedId: rec.id,
+              mobileNumber: rec.mobileNumber || undefined,
+              email: rec.email,
+            }),
+          });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) throw new Error(json?.error || 'Logout failed.');
+          if (json.dashboard) onDataUpdated(json.dashboard);
+          onNotify('success', `Logged out active sessions for ${label}.`);
+        } catch (err: any) {
+          onNotify('error', err?.message || 'Logout failed.');
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  const handleApproveRequest = (req: SubscriptionRequestRecord) => {
+    const chosenPlan: SubscriptionPlanCode =
+      reqPlanMap[req.id] || req.selectedPlanCode || 'MONTHLY';
+    onConfirm({
+      title: `Approve ${req.mobileNumber}?`,
+      message: `Approve subscription request for ${req.subscriberName || req.mobileNumber} with the ${
+        chosenPlan === 'QUARTERLY' ? '3-Month Quarterly' : '1-Month Monthly'
+      } plan.`,
+      confirmLabel: 'Approve Request',
+      tone: 'primary',
+      onConfirm: async () => {
+        setBusyId(`approve-${req.id}`);
+        try {
+          const res = await authFetch(`/api/admin/subscription-requests/${encodeURIComponent(req.id)}/approve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ planCode: chosenPlan }),
+          });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) throw new Error(json?.error || 'Approval failed.');
+          if (json.dashboard) onDataUpdated(json.dashboard);
+          onNotify('success', `Approved ${req.mobileNumber} (${chosenPlan === 'QUARTERLY' ? '3 Months' : '1 Month'}).`);
+        } catch (err: any) {
+          onNotify('error', err?.message || 'Approval failed.');
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  const handleRejectRequest = (req: SubscriptionRequestRecord) => {
+    onConfirm({
+      title: `Reject ${req.mobileNumber}?`,
+      message: `Reject this subscription request for ${req.subscriberName || req.mobileNumber}.`,
+      confirmLabel: 'Reject Request',
+      tone: 'danger',
+      onConfirm: async () => {
+        setBusyId(`reject-${req.id}`);
+        try {
+          const res = await authFetch(`/api/admin/subscription-requests/${encodeURIComponent(req.id)}/reject`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'Rejected by Administrator' }),
+          });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) throw new Error(json?.error || 'Rejection failed.');
+          if (json.dashboard) onDataUpdated(json.dashboard);
+          onNotify('success', `Rejected subscription request for ${req.mobileNumber}.`);
+        } catch (err: any) {
+          onNotify('error', err?.message || 'Rejection failed.');
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  const handleSavePlans = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPlans(true);
+    try {
+      const res = await authFetch('/api/admin/plans', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          monthlyPrice: Number(monthlyPrice),
+          quarterlyPrice: Number(quarterlyPrice),
+          monthlyDescription: monthlyDesc.trim(),
+          quarterlyDescription: quarterlyDesc.trim(),
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) throw new Error(json?.error || 'Could not update plans.');
+      if (json.dashboard) onDataUpdated(json.dashboard);
+      onNotify('success', 'Subscription plan pricing updated.');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Plan update failed.');
+    } finally {
+      setSavingPlans(false);
+    }
+  };
+
+  // =========================================================================
+  // 2. SUBSCRIBER MANAGEMENT
+  // =========================================================================
+  if (section === 'subscribers') {
+    return (
+      <div className="space-y-4 pb-fade-in">
+        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <IconBadge icon={CircleUser} tone="blue" size="md" className="mt-0.5" />
+              <div>
+                <h2 className="font-display text-base font-bold text-white">
+                  Subscriber Management ({filteredSubscribers.length})
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Search by mobile number, assign 1-month or 3-month plans, activate/deactivate, or view trade history.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Plus size={14} />
+              <span>{showAddForm ? 'Close Form' : 'Add Subscriber'}</span>
+            </button>
+          </div>
+
+          {showAddForm && (
+            <form
+              onSubmit={handleAddSubscriber}
+              className="px-5 py-4 bg-[#0F182B]/40 border-b border-slate-800/90 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">Subscriber Name</label>
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="Full name"
+                  className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">Mobile Number *</label>
+                <input
+                  type="tel"
+                  required
+                  value={newMobile}
+                  onChange={(e) => setNewMobile(e.target.value)}
+                  placeholder="10-digit mobile"
+                  className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">Subscription Plan</label>
+                <select
+                  value={newPlan}
+                  onChange={(e) => setNewPlan(e.target.value as SubscriptionPlanCode)}
+                  className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
+                >
+                  <option value="MONTHLY">1-Month Plan</option>
+                  <option value="QUARTERLY">3-Month Plan</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={addingSub}
+                className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+              >
+                {addingSub ? 'Saving...' : 'Approve & Assign'}
+              </button>
+            </form>
+          )}
+
+          {/* Filter & Mobile Search Bar */}
+          <div className="px-5 py-3 border-b border-slate-800/90 bg-[#0F182B]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:max-w-xs">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by mobile number or name..."
+                className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {(['ALL', 'ACTIVE', 'PENDING', 'EXPIRED', 'DEACTIVATED'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-2.5 py-1 rounded-md font-medium cursor-pointer border transition-colors ${
+                    statusFilter === st
+                      ? 'bg-orange-500/20 border-orange-500/50 text-orange-300'
+                      : 'bg-[#070D19] border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  {st === 'ALL' ? 'All' : st.charAt(0) + st.slice(1).toLowerCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
+                  <th className="py-2.5 px-4">Subscriber</th>
+                  <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-4">Plan &amp; Expiry</th>
+                  <th className="py-2.5 px-4">Assign Plan</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {loading && filteredSubscribers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-slate-400">
+                      Loading subscribers...
+                    </td>
+                  </tr>
+                ) : filteredSubscribers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-slate-400">
+                      No matching subscribers found.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredSubscribers.map((rec) => {
+                    const state = deriveSubscriberState(rec);
+                    const sub = rec.latestSubscription;
+                    const label = rec.fullName || rec.mobileNumber || rec.email;
+                    return (
+                      <tr key={rec.id} className="hover:bg-[#0F182B]/60 transition-colors">
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-white">
+                            {rec.fullName || 'Subscriber'}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-400">
+                            {rec.mobileNumber || rec.email}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              state === 'ACTIVE'
+                                ? 'text-emerald-400'
+                                : state === 'PENDING'
+                                ? 'text-orange-400'
+                                : 'text-rose-400'
+                            }`}
+                          >
+                            {state === 'ACTIVE'
+                              ? 'Active'
+                              : state === 'PENDING'
+                              ? 'Pending'
+                              : state === 'EXPIRED'
+                              ? 'Expired'
+                              : 'Deactivated'}
+                          </span>
+                          {rec.sessionInfo?.isOnline && (
+                            <div className="text-[10px] text-emerald-400 font-mono flex items-center gap-1 mt-0.5">
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                              <span>Online</span>
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          {sub ? (
+                            <div>
+                              <div className="font-medium text-slate-200">{sub.planName}</div>
+                              <div className="text-[11px] font-mono text-slate-400">
+                                Ends {formatDateShort(sub.expiryDate)} ({sub.daysRemaining}d left)
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">No active plan</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyId === `plan-${rec.id}-MONTHLY`}
+                              onClick={() => handleAssignPlan(rec, 'MONTHLY')}
+                              className="px-2 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              1 Month
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `plan-${rec.id}-QUARTERLY`}
+                              onClick={() => handleAssignPlan(rec, 'QUARTERLY')}
+                              className="px-2 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              3 Months
+                            </button>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {rec.subscriberId && (
+                              <button
+                                type="button"
+                                onClick={() => onViewSubscriberTrades(rec.subscriberId!, label)}
+                                className="px-2.5 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <History size={12} />
+                                <span>Trades</span>
+                              </button>
+                            )}
+                            {state === 'DEACTIVATED' ? (
+                              <button
+                                type="button"
+                                disabled={busyId === `toggle-${rec.id}`}
+                                onClick={() => handleToggleActive(rec, true)}
+                                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <UserCheck size={12} />
+                                <span>Activate</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === `toggle-${rec.id}`}
+                                onClick={() => handleToggleActive(rec, false)}
+                                className="px-2.5 py-1 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <UserX size={12} />
+                                <span>Deactivate</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyId === `logout-${rec.id}`}
+                              onClick={() => handleForceLogout(rec)}
+                              title="Force logout subscriber"
+                              className="p-1.5 rounded border border-slate-700 bg-[#0F182B] text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              <LogOut size={12} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 3. SUBSCRIPTION APPROVAL
+  // =========================================================================
+  if (section === 'approvals') {
+    const allRequests = data?.subscriptionRequests || [];
+    const pendingRequests = allRequests.filter((r) => r.status === 'PENDING');
+    const historyRequests = allRequests.filter((r) => r.status !== 'PENDING');
+
+    return (
+      <div className="space-y-5 pb-fade-in">
+        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-start gap-3">
+            <IconBadge
+              icon={ClipboardCheck}
+              tone={pendingRequests.length > 0 ? 'orange' : 'green'}
+              size="md"
+              className="mt-0.5"
+            />
+            <div>
+              <h2 className="font-display text-base font-bold text-white">
+                Pending Subscription Requests ({pendingRequests.length})
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Choose a 1-month or 3-month plan and approve or reject incoming subscriber requests.
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
+                  <th className="py-2.5 px-4">Mobile &amp; Name</th>
+                  <th className="py-2.5 px-4">Requested At</th>
+                  <th className="py-2.5 px-4">Assign Plan</th>
+                  <th className="py-2.5 px-4 text-right">Decision</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {pendingRequests.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 size={15} className="text-emerald-400" />
+                        <span>All caught up — no pending approval requests.</span>
+                      </span>
+                    </td>
+                  </tr>
+                ) : (
+                  pendingRequests.map((req) => {
+                    const chosenPlan = reqPlanMap[req.id] || req.selectedPlanCode || 'MONTHLY';
+                    return (
+                      <tr key={req.id} className="hover:bg-[#0F182B]/60 transition-colors">
+                        <td className="py-3 px-4">
+                          <div className="font-mono font-semibold text-white">
+                            {req.mobileNumber}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {req.subscriberName || req.email || 'New Subscriber'}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-300">
+                          {formatDateTimeShort(req.requestedAt)}
+                        </td>
+                        <td className="py-3 px-4">
+                          <select
+                            value={chosenPlan}
+                            onChange={(e) =>
+                              setReqPlanMap((prev) => ({
+                                ...prev,
+                                [req.id]: e.target.value as SubscriptionPlanCode,
+                              }))
+                            }
+                            className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
+                          >
+                            <option value="MONTHLY">1-Month Plan</option>
+                            <option value="QUARTERLY">3-Month Plan</option>
+                          </select>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busyId === `approve-${req.id}`}
+                              onClick={() => handleApproveRequest(req)}
+                              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              <CheckCircle2 size={12} />
+                              <span>Approve</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `reject-${req.id}`}
+                              onClick={() => handleRejectRequest(req)}
+                              className="px-3 py-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              <XCircle size={12} />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {historyRequests.length > 0 && (
+          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90">
+              <h3 className="text-sm font-bold text-white">
+                Recent Approval Decisions ({historyRequests.length})
+              </h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
+                    <th className="py-2 px-4">Mobile</th>
+                    <th className="py-2 px-4">Plan</th>
+                    <th className="py-2 px-4">Decision</th>
+                    <th className="py-2 px-4">Validity</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {historyRequests.slice(0, 15).map((req) => (
+                    <tr key={req.id} className="hover:bg-[#0F182B]/50 transition-colors">
+                      <td className="py-2.5 px-4 font-mono text-white">{req.mobileNumber}</td>
+                      <td className="py-2.5 px-4 text-slate-300">{req.selectedPlanName || '—'}</td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`font-semibold ${
+                            req.status === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {req.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-slate-400">
+                        {req.expiryDate ? `Until ${formatDateShort(req.expiryDate)}` : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 4. SUBSCRIPTION PLANS
+  // =========================================================================
+  return (
+    <div className="space-y-5 pb-fade-in">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {(data?.plans || []).map((plan) => (
+          <div key={plan.id} className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <IconBadge
+                  icon={CreditCard}
+                  tone={plan.validityMonths > 1 ? 'orange' : 'blue'}
+                  size="sm"
+                />
+                <h3 className="font-display text-sm font-bold text-white">{plan.name}</h3>
+              </div>
+              <span className="font-mono text-xs font-semibold text-emerald-400">
+                {plan.validityMonths} Month{plan.validityMonths > 1 ? 's' : ''}
+              </span>
+            </div>
+            <div className="mt-2.5 font-mono text-2xl font-bold text-white tabular-nums">
+              {formatInrCompact(plan.priceInr)}
+            </div>
+            <p className="text-xs text-slate-400 mt-1.5">{plan.description}</p>
+          </div>
+        ))}
+      </div>
+
+      <form
+        onSubmit={handleSavePlans}
+        className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex items-start gap-3">
+          <IconBadge icon={CreditCard} tone="orange" size="md" className="mt-0.5" />
+          <div>
+            <h2 className="font-display text-base font-bold text-white">Update Plan Pricing</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Configure the 1-Month and 3-Month subscription prices shown to subscribers.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                1-Month Plan Price (₹)
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={monthlyPrice}
+                onChange={(e) => setMonthlyPrice(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                1-Month Description
+              </label>
+              <input
+                type="text"
+                value={monthlyDesc}
+                onChange={(e) => setMonthlyDesc(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                3-Month Plan Price (₹)
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={quarterlyPrice}
+                onChange={(e) => setQuarterlyPrice(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                3-Month Description
+              </label>
+              <input
+                type="text"
+                value={quarterlyDesc}
+                onChange={(e) => setQuarterlyDesc(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-3 border-t border-slate-800/90">
+          <button
+            type="submit"
+            disabled={savingPlans}
+            className="min-h-[38px] px-5 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+          >
+            {savingPlans ? 'Saving...' : 'Save Plan Pricing'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

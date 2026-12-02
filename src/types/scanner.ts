@@ -1,0 +1,1442 @@
+export type NiftyCandleStatus = 'GREEN' | 'RED' | 'DOJI' | 'PENDING';
+export type MarketSessionStatus = 'OPEN' | 'PRE_MARKET' | 'CLOSED' | 'WEEKEND';
+export type OIQualification = 'QUALIFIED' | 'NOT QUALIFIED' | 'DATA UNAVAILABLE';
+export type TradingBias = 'BULLISH WATCHLIST' | 'BEARISH WATCHLIST';
+export type AlertType = 'BUY CALL BREAKOUT' | 'BUY PUT BREAKDOWN';
+
+export interface StockQuote {
+  symbol: string;
+  name: string;
+  ltp: number;
+  open: number;
+  high: number;
+  low: number;
+  previousClose: number;
+  change: number;
+  changePercent: number;
+  volume: number;
+  turnoverCr: number;
+  
+  // Derivatives / OI data
+  oi: number; // in contracts or shares
+  oiChange: number;
+  oiChangePercent: number | null; // null if missing
+  oiQualification: OIQualification;
+
+  // Reference 10-min candle (9:15 - 9:25 AM IST)
+  referenceCandle: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    isConfirmed: boolean;
+  };
+
+  // Pipeline qualification flags
+  step1GainerRank?: number;
+  step1LoserRank?: number;
+  step2PriceQualified: boolean;
+  step3OiQualified: boolean;
+  step4NiftyQualified: boolean;
+  isFullyQualified: boolean;
+
+  // Top 2 Ranking Score (based on Price Momentum, OI Change %, Volume)
+  momentumScore: number;
+  rankCategory?: 'BULLISH' | 'BEARISH';
+  rankPosition?: number; // 1 or 2
+
+  // Breakout live state
+  breakoutStatus: 'NONE' | 'BUY_CALL_TRIGGERED' | 'BUY_PUT_TRIGGERED' | 'RESET_ARMED';
+  lastBreakoutPrice?: number;
+  lastBreakoutTime?: string;
+  breakoutDistancePct?: number; // % above ref high or below ref low
+
+  // ATM Option Metrics (Bullish: BUY CALL / Bearish: BUY PUT)
+  atmStrike?: number;
+  atmOptionType?: 'CE' | 'PE';
+  atmContractSymbol?: string;
+  atmEstimatedPremium?: number;
+  lotSize?: number;
+}
+
+export interface Nifty50Data {
+  ltp: number;
+  change: number;
+  changePercent: number;
+  open: number;
+  high: number;
+  low: number;
+  previousClose?: number;
+  candle915To925: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    isConfirmed: boolean;
+  };
+  candleStatus: NiftyCandleStatus;
+  marketDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'CONFIRMATION PENDING';
+}
+
+export interface BreakoutAlert {
+  id: string;
+  symbol: string;
+  name: string;
+  type: AlertType;
+  currentLtp: number;
+  referenceLevel: number;
+  breakoutPrice: number;
+  changePercent: number;
+  oiChangePercent: number;
+  breakoutTime: string;
+  isPriorityTop2: boolean;
+  mode: 'LTP_INSTANT' | 'CANDLE_CONFIRMED';
+  activeFlash: boolean;
+}
+
+export interface DailyPerformanceRecord {
+  id: string;
+  date: string;
+  symbol: string;
+  name: string;
+  bias: TradingBias;
+  alertType: AlertType;
+  alertTime: string;
+  alertPrice: number;
+  referenceLevel: number;
+  dayHigh: number;
+  dayLow: number;
+  maxFavorableGainPct: number;
+  closePrice: number;
+  quantity?: number;
+  pnl?: number;
+  outcome: 'TARGET HIT' | 'PARTIAL GAIN' | 'SCRATCH / STOP' | 'TRAILED';
+}
+
+export interface MarketSentimentData {
+  ratio: number; // Top 10 Gainers Vol / Top 10 Losers Vol
+  sentiment: 'STRONGLY BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONGLY BEARISH';
+  gainersVolume: number;
+  losersVolume: number;
+  gainersPercentage: number;
+  losersPercentage: number;
+  gainersTurnoverCr: number;
+  losersTurnoverCr: number;
+  dominantSide: 'BUYERS' | 'SELLERS' | 'BALANCED';
+}
+
+export interface AlgoTradeOrder {
+  id: string;
+  symbol: string;
+  name: string;
+  side: 'BUY' | 'SELL'; // BUY for Call Breakout, SELL for Put Breakdown
+  quantity: number;
+  entryPrice: number;
+  currentPrice: number;
+  targetPrice: number;
+  stopLossPrice: number;
+  status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF' | 'MANUAL_EXIT';
+  entryTime: string;
+  exitTime?: string;
+  exitPrice?: number;
+  pnl: number; // in INR
+  pnlPercent: number;
+  matchedCriteria: string[];
+  executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  brokerOrderId?: string;
+  brokerName?: string;
+  symbolToken?: string;
+
+  // ATM Option / Commodity F&O Contract Details
+  instrumentType?: 'ATM_OPTION' | 'EQUITY';
+  exchange?: 'NFO' | 'MCX' | 'NSE';
+  optionType?: 'CE' | 'PE' | 'FUT'; // CE = Call Option, PE = Put Option, FUT = Commodity/Index Future
+  strikePrice?: number; // ATM Strike (e.g. 1320)
+  optionSymbol?: string; // Formatted symbol: e.g. "RELIANCE 1320 CE" or "TITAN 3500 PE"
+  lotSize?: number;
+  numberOfLots?: number;
+  underlyingSpotPrice?: number;
+  liveSpotPrice?: number;
+  optionPremium?: number; // Entry option premium in ₹
+  currentOptionPremium?: number; // Live option premium in ₹
+  premiumTarget?: number; // Target price on option premium in ₹
+  premiumStopLoss?: number; // Stop Loss price on option premium in ₹
+  trailingHighWaterMark?: number; // Highest favorable premium/price achieved
+  trailingStopActivated?: boolean; // True once trailing SL has stepped up to lock/protect gains
+  profitProtectionTrailing?: boolean; // True when trailing under Daily Profit Protection Mode (max 10 pts)
+  trailingDistancePoints?: number; // Current distance in points between live/peak price and trailing SL
+  brokerSlOrderId?: string | null; // Angel One SmartAPI protective SL order ID
+  brokerSlSyncedAt?: string | null; // Last timestamp SL was synced with Angel One SmartAPI
+  brokerSlSyncStatus?: 'SYNCED' | 'SYNCING' | 'FAILED' | 'LOCAL';
+  riskRewardRatio?: number;
+  grossPnl?: number;
+  chargesTotal?: number;
+  netPnl?: number;
+  isRecoveryTrade?: boolean;
+  underlyingCategory?: FOInstrumentCategory;
+  productType?: 'INTRADAY';
+  priceUpdatedAt?: string;
+  orderBookStatus?: AngelOrderBookStatus;
+  orderBookSyncedAt?: string | null;
+  orderBookText?: string | null;
+}
+
+export interface AngelBrokerStatus {
+  brokerName: string;
+  apiKeyMasked: string;
+  isConnected: boolean;
+  clientCode?: string;
+  accountName?: string;
+  lastLoginTime?: string;
+  availableMargin?: number;
+  availableCash?: number;
+  collateral?: number;
+  marginUsed?: number;
+  isRealMoneyActive?: boolean;
+  isRealSessionAuthenticated?: boolean;
+  lastAuthError?: string | null;
+  scripMasterLoaded?: boolean;
+  lastFundsSyncTime?: string;
+  feedStatus?: 'CONNECTED' | 'DISCONNECTED';
+  message?: string;
+  serverOutboundIp?: string | null;
+  lastRejectedIp?: string | null;
+  usingStaticProxy?: boolean;
+  angelConnectivityStatus?: AngelApiConnectivityStatus;
+}
+
+export type StaticIpVerificationStatus = 'VERIFIED' | 'MISMATCH' | 'PENDING';
+
+export interface AngelIpVerificationAuditEntry {
+  id: string;
+  timestamp: string;
+  eventType: string;
+  endpoint: string | null;
+  activeIp: string | null;
+  approvedIps: string[];
+  matched: boolean;
+  actionTaken: 'ALLOWED' | 'BLOCKED' | 'VERIFIED' | 'ALERT';
+  detail: string;
+  actorEmail?: string | null;
+}
+
+export interface AngelOutboundIpHistoryEntry {
+  id: string;
+  oldIp: string | null;
+  newIp: string;
+  changedAt: string;
+  connectionStatus: 'CONNECTED' | 'RECONNECTING' | 'AWAITING_WHITELIST' | 'FAILED' | 'DISCONNECTED';
+  recoveryStatus: 'IDLE' | 'AUTO_RECOVERED' | 'AWAITING_ADMIN_APPROVAL' | 'FAILED';
+  approvalStatus: 'AUTO_ACTIVE' | 'PENDING_ADMIN_APPROVAL' | 'APPROVED_BY_ADMIN';
+  detail: string;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+}
+
+export interface AngelApiErrorLogEntry {
+  id: string;
+  timestamp: string;
+  operation: string;
+  endpoint: string | null;
+  activeIp: string | null;
+  errorCode: string | null;
+  message: string;
+  recoveryAction: string;
+}
+
+export type IpChangeDetectionStatus =
+  | 'STABLE'
+  | 'IP_CHANGED_AUTO_RECOVERED'
+  | 'IP_CHANGED_RECONNECTING'
+  | 'WHITELIST_REQUIRED'
+  | 'DETECTING';
+
+export type AutoReconnectStatus =
+  | 'IDLE'
+  | 'RECONNECTING'
+  | 'RECOVERED'
+  | 'AWAITING_IP_WHITELIST'
+  | 'FAILED';
+
+export interface CloudStaticIpCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface CloudStaticIpDeploymentReport {
+  generatedAt: string;
+  verdict: 'VERIFIED_PERMANENT_STATIC_IP' | 'NOT_VERIFIED_ORDERS_BLOCKED';
+  verified: boolean;
+  enforcementMode: 'PERMANENT_SINGLE_STATIC_IP';
+  autoIpSwitchingDisabled: true;
+  reservedStaticIp: string | null;
+  reservedStaticIpSource: 'ENV' | 'ADMIN_DB' | 'UNCONFIGURED';
+  verifiedOutboundIp: string | null;
+  ipExactMatch: boolean;
+  ipProbeSource: string | null;
+  lastVerifiedAt: string | null;
+  liveOrdersBlocked: boolean;
+  blockReason: string | null;
+  cloudRun: {
+    serviceName: string | null;
+    revision: string | null;
+    region: string;
+    runtimeDetected: boolean;
+  };
+  vpc: {
+    egressMode: string;
+    egressAllTrafficVerified: boolean;
+    network: string | null;
+    subnet: string | null;
+    connector: string | null;
+    routingType: 'DIRECT_VPC_EGRESS' | 'SERVERLESS_VPC_CONNECTOR' | 'STATIC_PROXY' | 'UNCONFIGURED';
+  };
+  cloudNat: {
+    status: 'ACTIVE_MANUAL_STATIC_IP' | 'ACTIVE_STATIC_PROXY' | 'NOT_CONFIGURED' | 'MISMATCH_DETECTED';
+    allocationMode: 'MANUAL_ONLY' | 'UNCONFIGURED';
+    routerName: string | null;
+    natName: string | null;
+    staticIpResourceName: string | null;
+  };
+  angelSmartApi: {
+    connectionStatus: 'CONNECTED' | 'DISCONNECTED';
+    clientCode: string | null;
+    credentialsServerSideOnly: true;
+    unifiedEgressRoute: boolean;
+    edgeReachable: boolean | null;
+    edgeLatencyMs: number | null;
+    endpointsCovered: string[];
+  };
+  checks: CloudStaticIpCheckItem[];
+  remediationSteps: string[];
+}
+
+export interface AngelApiConnectivityStatus {
+  apiConnectionStatus: 'CONNECTED' | 'DISCONNECTED';
+  brokerClientCode: string | null;
+  enforcementMode?: 'PERMANENT_SINGLE_STATIC_IP';
+  autoIpSwitchingDisabled?: boolean;
+  reservedStaticIp?: string | null;
+  reservedStaticIpSource?: 'ENV' | 'ADMIN_DB' | 'UNCONFIGURED';
+  registeredStaticIp: string;
+  registeredSecondaryIp?: string | null;
+  approvedOutboundIps: string[];
+  ipLockEnforced: boolean;
+  actualOutgoingIp: string | null;
+  previousOutgoingIp?: string | null;
+  ipChangeDetectionStatus?: IpChangeDetectionStatus;
+  lastIpChangeAt?: string | null;
+  lastSuccessfulApiConnectionAt?: string | null;
+  autoReconnectStatus?: AutoReconnectStatus;
+  autoReconnectAttempts?: number;
+  lastAutoReconnectAt?: string | null;
+  lastAutoReconnectDetail?: string | null;
+  pendingIpApprovalRequired?: boolean;
+  pendingApprovalIp?: string | null;
+  duplicateOrdersPreventedCount?: number;
+  staticIpVerificationStatus: StaticIpVerificationStatus;
+  natGatewayStatus:
+    | 'ACTIVE_STATIC_PROXY'
+    | 'DIRECT_CLOUD_EGRESS_VERIFIED'
+    | 'DYNAMIC_CLOUD_EGRESS_UNROUTED'
+    | 'VERIFICATION_PENDING';
+  natGatewayDetail: string;
+  lastIpVerificationAt: string | null;
+  lastSuccessfulIpVerificationAt: string | null;
+  lastOrderApiResponse: {
+    received: boolean;
+    status: boolean | null;
+    errorCode: string | null;
+    message: string | null;
+    orderId: string | null;
+    timestamp: string | null;
+  };
+  ipMismatchErrorDetails: string | null;
+  liveOrdersBlocked: boolean;
+  circuitBreakerTripped: boolean;
+  periodicMonitorIntervalSec: number;
+  cloudRunService?: string | null;
+  cloudRunRevision?: string | null;
+  cloudRegion?: string | null;
+  vpcNetwork?: string | null;
+  vpcSubnet?: string | null;
+  vpcEgressMode?: string | null;
+  cloudRouterName?: string | null;
+  cloudNatName?: string | null;
+  cloudNatAllocationMode?: string | null;
+  staticProxyConfigured?: boolean;
+  staticProxyMasked?: string | null;
+  staticProxySource?: 'ENV' | 'ADMIN_DB' | null;
+  isPermanentStaticIp?: boolean;
+  deploymentReport?: CloudStaticIpDeploymentReport;
+  ipVerificationAuditLog?: AngelIpVerificationAuditEntry[];
+  ipHistoryLog?: AngelOutboundIpHistoryEntry[];
+  apiErrorLogs?: AngelApiErrorLogEntry[];
+}
+
+export type AngelOrderBookStatus =
+  | 'OPEN'
+  | 'COMPLETE'
+  | 'REJECTED'
+  | 'CANCELLED'
+  | 'PARTIALLY FILLED'
+  | 'NOT_FOUND'
+  | 'NOT_CHECKED';
+
+export interface AutoTradingDiagnosticField {
+  status: 'PASS' | 'WARN' | 'FAIL' | 'IDLE';
+  value: string;
+  detail: string;
+}
+
+export interface AutoTradingDiagnosticReport {
+  checkedAt: string;
+  isConfirmedAutoTradingActive: boolean;
+  brokerSessionVerified: boolean;
+  executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  verdict: 'AUTO TRADING ACTIVE' | 'SIGNAL ONLY — NOT EXECUTING LIVE' | 'PAPER TRADING MODE' | 'BROKER NOT AUTHENTICATED';
+  summary: string;
+  manualBlockers: string[];
+  fields: {
+    scannerStatus: AutoTradingDiagnosticField;
+    signalGenerated: AutoTradingDiagnosticField;
+    autoExecutionFunctionTriggered: AutoTradingDiagnosticField;
+    angelOneApiRequestSent: AutoTradingDiagnosticField;
+    angelOneApiResponse: AutoTradingDiagnosticField;
+    orderId: AutoTradingDiagnosticField;
+    orderBookStatus: AutoTradingDiagnosticField;
+    tradeBookExecution: AutoTradingDiagnosticField;
+    stopLossAutomation: AutoTradingDiagnosticField;
+    targetAutomation: AutoTradingDiagnosticField;
+    automaticExitStatus: AutoTradingDiagnosticField;
+  };
+  lastOrderSnapshot?: {
+    orderId: string | null;
+    tradingsymbol: string | null;
+    symboltoken: string | null;
+    exchange: string | null;
+    side: 'BUY' | 'SELL' | null;
+    quantity: number | null;
+    apiStatus: string | null;
+    orderBookStatus: AngelOrderBookStatus;
+    executedQuantity: number | null;
+    averagePrice: number | null;
+    rejectionReason: string | null;
+    timestamp: string | null;
+  } | null;
+}
+
+export interface AlgoDecisionLog {
+  id: string;
+  timestamp: string;
+  symbol: string;
+  action: 'ORDER_PLACED' | 'TARGET_REACHED' | 'SL_TRIGGERED' | 'EVALUATING' | 'REJECTED_RISK' | 'AUTO_SQUAREOFF' | 'MANUAL_EXIT';
+  message: string;
+  details: string;
+}
+
+export interface SmartApiRoutingContract {
+  variety: 'NORMAL' | 'STOPLOSS' | 'AMO' | 'ROBO';
+  exchange: 'AUTO' | 'NFO' | 'NSE' | 'BSE' | 'BFO' | 'MCX';
+  producttype: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
+  ordertype: 'MARKET' | 'LIMIT' | 'STOPLOSS_LIMIT' | 'STOPLOSS_MARKET';
+  duration: 'DAY' | 'IOC';
+}
+
+export interface AlgoEngineState {
+  isEnabled: boolean; // Auto-trading active or paused
+  executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  useRealAccountMoney?: boolean;
+  realMoneyBalance?: number;
+  realMoneyAllocatedPct?: number;
+  initialCapital: number;
+  availableCapital: number;
+  usedMargin: number;
+  totalRealizedPnl: number;
+  totalUnrealizedPnl: number;
+  maxOpenPositions: number;
+  capitalPerTrade: number;
+  targetPct: number;
+  stopLossPct: number;
+  trailingStopLossEnabled: boolean;
+  routingContract?: SmartApiRoutingContract;
+  brokerStatus: AngelBrokerStatus;
+  activePositions: AlgoTradeOrder[];
+  tradeHistory: AlgoTradeOrder[];
+  decisionLogs: AlgoDecisionLog[];
+  foDashboard?: FOTradingDashboardData;
+  autoTradingDiagnostic?: AutoTradingDiagnosticReport;
+}
+
+export interface ScannerState {
+  timestamp: string;
+  istTime: string;
+  marketStatus: MarketSessionStatus;
+  lastRefreshTime: string;
+  screeningActive: boolean; // >= 9:20 AM IST
+  niftyConfirmed: boolean; // >= 9:25 AM IST
+  mode: 'LIVE' | 'REPLAY';
+  activeSimulationTime?: string;
+  
+  nifty50: Nifty50Data;
+  bankNifty?: Nifty50Data;
+  marketSentiment: MarketSentimentData;
+  algoEngine: AlgoEngineState;
+  
+  // Step 1: Top 10 Gainers and Losers
+  step1Gainers: StockQuote[];
+  step1Losers: StockQuote[];
+  
+  // Step 2: 2% Price Filter
+  step2QualifiedGainers: StockQuote[];
+  step2QualifiedLosers: StockQuote[];
+  
+  // Step 3: OI Spurt Filter (>7%)
+  step3QualifiedList: StockQuote[];
+  
+  // Step 4 & 5: Final Shortlist Dashboard
+  finalShortlist: StockQuote[];
+  
+  // Step 6: Top 2 Selections
+  top2Bullish: StockQuote[];
+  top2Bearish: StockQuote[];
+  
+  // Step 7: Live Breakout Alerts
+  activeAlerts: BreakoutAlert[];
+  alertHistory: BreakoutAlert[];
+  
+  // Technical / Data source status
+  dataSource: {
+    provider: string;
+    status: 'CONNECTED' | 'RECONNECTING' | 'STALE' | 'OFFLINE';
+    latencyMs: number;
+    feedType: 'NSE REAL-TIME DERIVATIVES' | 'OFFLINE SIMULATOR';
+    lastHeartbeat: string;
+  };
+}
+
+export type SubscriptionPlanCode = 'MONTHLY' | 'QUARTERLY';
+export type ApprovedEmailStatus = 'APPROVED' | 'BLOCKED' | 'PENDING' | 'REJECTED';
+export type UserSubscriptionStatus = 'ACTIVE' | 'EXPIRED' | 'SUSPENDED' | 'CANCELLED';
+export type UserAccessLevel =
+  | 'ADMIN_FULL'
+  | 'ACTIVE_FULL'
+  | 'APPROVED_NO_SUBSCRIPTION'
+  | 'APPROVED_EXPIRED'
+  | 'UNAPPROVED_DENIED';
+
+export interface SubscriberLatestSubscriptionSummary {
+  id: string;
+  planCode: SubscriptionPlanCode;
+  planName: string;
+  validityMonths: 1 | 3;
+  status: UserSubscriptionStatus;
+  startDate: string;
+  expiryDate: string;
+  daysRemaining: number;
+}
+
+export interface SubscriberSessionSummary {
+  isOnline: boolean;
+  activeSessionId: string | null;
+  activeDeviceId: string | null;
+  activeDeviceLabel: string | null;
+  sessionStartedAt: string | null;
+  sessionExpiresAt: string | null;
+  lastLoginAt: string | null;
+  lastSeenAt: string | null;
+  lastLoginIp: string | null;
+  lastTerminatedReason: string | null;
+  lastTerminatedAt: string | null;
+}
+
+export interface ApprovedEmailRecord {
+  id: string;
+  subscriberId?: string | null;
+  email: string;
+  mobileNumber?: string | null;
+  fullName: string | null;
+  status: ApprovedEmailStatus;
+  isActive: boolean;
+  approvedAt: string | null;
+  addedBy: string;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+  latestSubscription?: SubscriberLatestSubscriptionSummary | null;
+  sessionInfo?: SubscriberSessionSummary | null;
+}
+
+export type SubscriptionRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface SubscriptionRequestRecord {
+  id: string;
+  mobileNumber: string;
+  subscriberName: string | null;
+  email: string | null;
+  status: SubscriptionRequestStatus;
+  selectedPlanCode: SubscriptionPlanCode | null;
+  selectedPlanName: string | null;
+  validityMonths: 1 | 3 | null;
+  requestedAt: string;
+  approvalDate: string | null;
+  startDate: string | null;
+  expiryDate: string | null;
+  reviewedByAdminId: string | null;
+  reviewedByAdminEmail: string | null;
+  rejectionReason: string | null;
+  notes: string | null;
+  subscriptionId: string | null;
+  approvalPopupAcknowledged: boolean;
+  approvalPopupAcknowledgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriberApprovalPopupData {
+  requestId: string;
+  subscriptionId: string | null;
+  mobileNumber: string;
+  planCode: SubscriptionPlanCode;
+  planLabel: '1 Month' | '3 Months';
+  planName: string;
+  startDate: string;
+  expiryDate: string;
+  approvalDate: string;
+  status: 'Active';
+}
+
+export interface SubscriptionActivityLogRecord {
+  id: string;
+  mobileNumber: string;
+  requestId: string | null;
+  subscriptionId: string | null;
+  action: string;
+  previousStatus: string | null;
+  newStatus: string | null;
+  planCode: string | null;
+  actorId: string | null;
+  actorEmail: string | null;
+  actorRole: string;
+  detailsJson: string | null;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+export interface MobileAccessStatusResponse {
+  mobileNumber: string | null;
+  approvalStatus: ApprovedEmailStatus | 'NOT_LISTED';
+  isActive: boolean;
+  fullName: string | null;
+  approvedAt: string | null;
+  subscriptionStatus: UserSubscriptionStatus | 'NONE';
+  planCode: SubscriptionPlanCode | null;
+  planName: string | null;
+  startDate: string | null;
+  expiryDate: string | null;
+  daysRemaining: number;
+  hasActiveSubscription: boolean;
+  canAccess: boolean;
+  accessMessage: string;
+  pendingRequest?: SubscriptionRequestRecord | null;
+  latestRequest?: SubscriptionRequestRecord | null;
+  approvalPopup?: SubscriberApprovalPopupData | null;
+}
+
+export type InviteTargetPlan = 'ALL' | 'MONTHLY' | 'QUARTERLY';
+
+export interface SubscriberInviteLinkRecord {
+  id: string;
+  code: string;
+  campaignName: string;
+  targetPlan: InviteTargetPlan;
+  targetMobile: string | null;
+  welcomeNote: string | null;
+  isActive: boolean;
+  clicksCount: number;
+  approvalRequestsCount: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicInviteContext {
+  code: string;
+  campaignName: string;
+  targetPlan: InviteTargetPlan;
+  targetMobile: string | null;
+  welcomeNote: string | null;
+}
+
+export interface SubscriptionPlanRecord {
+  id: string;
+  code: SubscriptionPlanCode;
+  name: string;
+  validityMonths: 1 | 3;
+  priceInr: number;
+  description: string;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export interface UserSubscriptionRecord {
+  id: string;
+  userId: string;
+  email: string;
+  mobileNumber?: string | null;
+  fullName?: string;
+  planId: string;
+  planCode: SubscriptionPlanCode;
+  planName: string;
+  validityMonths: 1 | 3;
+  status: UserSubscriptionStatus;
+  startDate: string;
+  expiryDate: string;
+  daysRemaining: number;
+  paymentId: string | null;
+  transactionId: string | null;
+  amountPaid: number;
+  createdBy: string;
+  approvedByAdminId?: string | null;
+  approvalDate?: string | null;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  userId: string;
+  email: string;
+  planId: string;
+  planCode: SubscriptionPlanCode;
+  amountInr: number;
+  currency: string;
+  gateway: string;
+  paymentLink: string;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+  transactionId: string | null;
+  invoiceNumber: string;
+  status: 'CREATED' | 'PAID' | 'FAILED' | 'DUPLICATE_IGNORED';
+  failureReason: string | null;
+  createdAt: string;
+  verifiedAt: string | null;
+}
+
+export interface SubscriptionNotificationRecord {
+  id: string;
+  userId: string | null;
+  email: string;
+  subscriptionId: string | null;
+  notificationType: string;
+  subject: string;
+  body: string;
+  channel: 'SMTP' | 'OUTBOX_LOG';
+  deliveryStatus: 'SENT' | 'LOGGED' | 'FAILED';
+  errorMessage: string | null;
+  sentAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  targetEmail: string | null;
+  entityType: string;
+  entityId: string | null;
+  detailsJson: string;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+export type SubscriberBrokerConnectionStatus = 'SAVED' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
+
+export interface SubscriberBrokerApiConfig {
+  id: string;
+  brokerName: string;
+  clientCode: string;
+  apiKeyMasked: string;
+  hasMpin: boolean;
+  hasTotpSecret: boolean;
+  connectionStatus: SubscriberBrokerConnectionStatus;
+  lastStatusMessage: string | null;
+  lastTestedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SubscriberLanguageCode = 'en' | 'hi' | 'mr' | 'gu' | 'ta';
+
+export interface SubscriptionSessionResponse {
+  authenticated: boolean;
+  subscriberId?: string | null;
+  role: 'ADMIN' | 'SUBSCRIBER';
+  accessLevel: UserAccessLevel;
+  email: string;
+  mobileNumber?: string | null;
+  fullName: string;
+  approvedStatus: ApprovedEmailStatus | 'NONE';
+  isMobileActive?: boolean;
+  preferredLanguage?: SubscriberLanguageCode;
+  sessionId?: string | null;
+  deviceId?: string | null;
+  deviceLabel?: string | null;
+  sessionStartedAt?: string | null;
+  sessionExpiresAt?: string | null;
+  activeSubscription: UserSubscriptionRecord | null;
+  latestSubscription: UserSubscriptionRecord | null;
+  plans: SubscriptionPlanRecord[];
+  payments: PaymentRecord[];
+  razorpayBaseLink: string;
+  brokerApiConfig?: SubscriberBrokerApiConfig | null;
+  latestDisclaimerVersion?: string | null;
+  acceptedDisclaimerVersion?: string | null;
+  disclaimerAccepted?: boolean;
+  disclaimerAcceptedAt?: string | null;
+  activeDisclaimer?: DisclaimerVersionRecord | null;
+  pendingApprovalPopup?: SubscriberApprovalPopupData | null;
+  pendingRenewalRequest?: SubscriptionRequestRecord | null;
+}
+
+export interface DisclaimerSection {
+  id: string;
+  number?: number;
+  title: string;
+  content: string;
+}
+
+export interface DisclaimerVersionRecord {
+  id: string;
+  version: string;
+  title: string;
+  subtitle?: string;
+  sections: DisclaimerSection[];
+  footerNote?: string;
+  mandatoryCheckboxText: string;
+  publishedBy: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DisclaimerAcceptanceRecord {
+  id: string;
+  subscriberId?: string | null;
+  userId: string;
+  email: string;
+  mobileNumber?: string | null;
+  subscriberName?: string | null;
+  disclaimerVersionId: string;
+  disclaimerVersion: string;
+  status: 'ACCEPTED';
+  acceptedAt: string;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  createdAt: string;
+}
+
+export interface AdminSubscriptionSummary {
+  totalApprovedEmails: number;
+  pendingApprovalCount: number;
+  blockedEmailCount: number;
+  rejectedCount: number;
+  activeMobileCount: number;
+  inactiveMobileCount: number;
+  activeSessionCount: number;
+  activeSubscriptionsCount: number;
+  monthlyActiveCount: number;
+  quarterlyActiveCount: number;
+  expiringSoonCount: number;
+  expiredSubscriptionsCount: number;
+  suspendedOrCancelledCount: number;
+  totalRevenueInr: number;
+  failedPaymentsCount: number;
+  pendingRequestsCount: number;
+  rejectedRequestsCount: number;
+}
+
+export interface AdminDashboardData {
+  adminEmail: string;
+  razorpayBaseLink: string;
+  smtpConfigured: boolean;
+  razorpayKeysConfigured: boolean;
+  plans: SubscriptionPlanRecord[];
+  approvedEmails: ApprovedEmailRecord[];
+  inviteLinks: SubscriberInviteLinkRecord[];
+  subscriptions: UserSubscriptionRecord[];
+  subscriptionRequests: SubscriptionRequestRecord[];
+  subscriptionActivityLog: SubscriptionActivityLogRecord[];
+  payments: PaymentRecord[];
+  notifications: SubscriptionNotificationRecord[];
+  auditLogs: AuditLogRecord[];
+  summary: AdminSubscriptionSummary;
+}
+
+export type TradeDirectionType = 'BUY' | 'SELL';
+export type TradePnlFilterType = 'ALL' | 'PROFIT' | 'LOSS' | 'BREAKEVEN';
+
+export interface SubscriberTradeRecord {
+  id: string;
+  subscriberId: string;
+  subscriberName: string;
+  subscriberEmail?: string | null;
+  subscriberMobile?: string | null;
+  symbol: string;
+  stockName: string;
+  optionSymbol?: string | null;
+  tradeType: TradeDirectionType;
+  quantity: number;
+  entryPrice: number;
+  exitPrice: number | null;
+  pnl: number;
+  pnlPercent: number;
+  tradeDate: string;
+  tradeTime: string;
+  tradeStatus: string;
+  executionMode: string;
+  brokerOrderId?: string | null;
+  instrumentType?: string | null;
+  optionType?: string | null;
+  isArchivedPreReset: boolean;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TradingHistorySummary {
+  totalTrades: number;
+  openTrades: number;
+  closedTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  totalPnl: number;
+}
+
+export interface AdminTradeHistoryFilter {
+  search?: string;
+  subscriberId?: string;
+  symbol?: string;
+  tradeType?: 'ALL' | TradeDirectionType;
+  dateFrom?: string;
+  dateTo?: string;
+  pnlFilter?: TradePnlFilterType;
+}
+
+export interface AdminTradeHistorySubscriberOption {
+  subscriberId: string;
+  subscriberName: string;
+  mobileNumber?: string | null;
+}
+
+export interface AdminTradeHistoryResponse {
+  trades: SubscriberTradeRecord[];
+  summary: TradingHistorySummary;
+  subscribers: AdminTradeHistorySubscriberOption[];
+  symbols: string[];
+}
+
+export type FOInstrumentCategory = 'NIFTY' | 'BANKNIFTY' | 'FO_STOCK' | 'COMMODITY';
+
+export type DailyTradingStatus =
+  | 'READY'
+  | 'ACTIVE'
+  | 'RECOVERY MODE'
+  | 'LOSS RECOVERED'
+  | 'PROFIT LOCKED'
+  | 'DAILY LOSS LIMIT'
+  | 'SQUARE-OFF'
+  | 'DAY CLOSED';
+
+export type DailySessionTradingStatus = DailyTradingStatus;
+
+export interface FOStrategyConfig {
+  id: string;
+  isAutoEnabled: boolean;
+  scannerEnabled: boolean;
+  executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  instruments: {
+    NIFTY: boolean;
+    BANKNIFTY: boolean;
+    FO_STOCKS: boolean;
+    COMMODITY: boolean;
+  };
+  riskRewardRatio: number;
+  fixedLots: number;
+  riskAmountPerTradeInr: number;
+  maxOpenPositions: number;
+  stopLossPct: number;
+  targetPct: number;
+  dailyLossLimitInr: number;
+  dailyProfitTargetInr: number;
+  maxNormalTrades: number;
+  maxRecoveryTrades: number;
+  noRecoveryAveraging: boolean;
+  emergencyStopActive: boolean;
+  emergencyStoppedAt?: string | null;
+  emergencyStoppedBy?: string | null;
+  squareOffTime: string;
+  commodityStartTime?: string;
+  commoditySquareOffTime?: string;
+  trailingSlEnabled: boolean;
+  intradayOnly: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface FOPreLiveTestCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface FOPreLiveTestingStatus {
+  historicalBacktestPassed: boolean;
+  paperTradingPassed: boolean;
+  cePeExecutionPassed: boolean;
+  partialRejectApiPassed: boolean;
+  targetSlPassed: boolean;
+  riskEmergencyPassed: boolean;
+  allPassed: boolean;
+  lastRunAt: string | null;
+  lastRunBy: string | null;
+  checks: FOPreLiveTestCheckItem[];
+}
+
+export interface FOOrderExecutionLogEntry {
+  id: string;
+  tradeId: string | null;
+  subscriberId: string;
+  optionSymbol: string;
+  exchange: string;
+  side: string;
+  requestedQty: number;
+  executedQty: number;
+  averagePrice: number;
+  brokerOrderId: string | null;
+  orderStatus: string;
+  eventType: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface MarketApiHealthStatus {
+  status: 'CONNECTED' | 'DEGRADED' | 'DISCONNECTED';
+  provider: string;
+  lastSuccessAt: string | null;
+  lastCheckedAt: string;
+  consecutiveFailures: number;
+  validInstrumentsCount: number;
+  brokerConnected: boolean;
+  brokerFeedStatus: 'CONNECTED' | 'DISCONNECTED';
+  newTradesBlocked: boolean;
+  protectiveOrdersActive: number;
+  reason: string;
+}
+
+export interface FOSignal {
+  signalId: string;
+  symbol: string;
+  name: string;
+  category: FOInstrumentCategory;
+  exchange?: 'NFO' | 'MCX';
+  contractType?: 'OPTION' | 'FUTURE';
+  commodityUnit?: string;
+  optionType: 'CE' | 'PE' | 'FUT';
+  tradeSide: 'BUY' | 'SELL';
+  actionLabel: string;
+  strikePrice: number;
+  optionSymbol: string;
+  lotSize: number;
+  fixedLots: number;
+  quantity: number;
+  underlyingSpot: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  sellStopLossPrice?: number;
+  sellTargetPrice?: number;
+  riskRewardRatio: number;
+  isValidSignal: boolean;
+  reason: string;
+  generatedAt: string;
+  // High-volume, 1m/5m momentum & liquidity qualification metrics
+  volume?: number;
+  optionVolume?: number;
+  openInterest?: number;
+  oiChangePercent?: number | null;
+  bidAskSpreadPct?: number;
+  priceMovePct?: number;
+  momentum1mPct?: number;
+  momentum5mPct?: number;
+  momentumScore?: number;
+  volumeSpikeRatio?: number;
+  premiumBreakoutConfirmed?: boolean;
+  oiConfirmed?: boolean;
+  spreadAcceptable?: boolean;
+  riskRewardValidated?: boolean;
+  suggestedRiskLots?: number;
+  trendConfirmed?: boolean;
+  liquidityScore?: number;
+  abnormalSpikeRejected?: boolean;
+  isTop2HighVolume?: boolean;
+  volumeRank?: 1 | 2 | null;
+  qualificationNotes?: string[];
+  // Fast-Moving ATM F&O Options Momentum Scanner fields
+  moneyness?: 'ATM' | 'ITM' | 'OTM';
+  premiumMove1mPct?: number;
+  volumeIncreasePct?: number;
+  consecutive1mCandles?: number;
+  momentumStrength?: 'STRONG' | 'MODERATE' | 'WEAK';
+  buySignalStatus?: 'QUALIFIED BUY' | 'NO TRADE';
+  orderExecutionStatus?:
+    | 'EXECUTED'
+    | 'OPEN'
+    | 'READY'
+    | 'API_DISCONNECTED'
+    | 'BLOCKED'
+    | 'NOT_QUALIFIED';
+  comparisonStrikes?: {
+    strikeStep: number;
+    itmStrike: number;
+    atmStrike: number;
+    otmStrike: number;
+    itmPremium: number;
+    otmPremium: number;
+    atmLeadsComparison: boolean;
+  };
+}
+
+export type FOSignalCandidate = FOSignal;
+
+export type DailyTradeDisplayStatus = 'Open' | 'Target Hit' | 'Stop Loss' | 'Closed';
+
+export interface DailyTradingRecordItem {
+  id: string;
+  subscriberId: string;
+  subscriberName: string;
+  subscriberMobile: string | null;
+  tradeDate: string;
+  tradeTime: string;
+  entryTime: string;
+  exitTime: string | null;
+  instrumentCategory: 'NIFTY' | 'BANK NIFTY' | 'Stock F&O' | 'Commodity F&O';
+  instrumentName: string;
+  symbol: string;
+  optionSymbol: string | null;
+  optionType: 'CE' | 'PE' | 'FUT' | 'EQ';
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  exitPrice: number | null;
+  quantity: number;
+  lots: number;
+  lotSize: number;
+  tradeVolume: number;
+  targetPrice: number | null;
+  stopLossPrice: number | null;
+  pnl: number;
+  grossPnl: number;
+  chargesTotal: number;
+  pnlPercent: number;
+  riskRewardRatio: number;
+  tradeStatus: string;
+  displayStatus: DailyTradeDisplayStatus;
+  durationSeconds: number | null;
+  tradeDuration: string;
+  executionMode: string;
+  brokerOrderId: string | null;
+  exitBrokerOrderId: string | null;
+  exitBrokerVerified: boolean;
+  isTop2HighVolume: boolean;
+  volumeRank: number | null;
+  isRecoveredHistorical?: boolean;
+  orderBookStatus?: AngelOrderBookStatus | null;
+  orderBookSyncedAt?: string | null;
+  orderBookText?: string | null;
+}
+
+export interface PaperTradingDashboardResponse {
+  todayDate: string;
+  startingCapital: number;
+  usedMargin: number;
+  availableCapital: number;
+  totalRealizedPnl: number;
+  totalUnrealizedPnl: number;
+  netPnl: number;
+  winRatePct: number;
+  totalTrades: number;
+  openCount: number;
+  closedCount: number;
+  winningTrades: number;
+  losingTrades: number;
+  activePositions: AlgoTradeOrder[];
+  tradeHistory: AlgoTradeOrder[];
+  signals: FOSignal[];
+  fixedLots: number;
+  riskRewardRatio: number;
+  stopLossPct: number;
+  targetPct: number;
+}
+
+export interface DailyPerformanceSummaryMetrics {
+  period: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ALL';
+  dateLabel: string;
+  totalTrades: number;
+  openTrades: number;
+  closedTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  targetHitTrades: number;
+  stopLossTrades: number;
+  winRatePct: number;
+  totalProfit: number;
+  totalLoss: number;
+  netPnl: number;
+  avgRiskRewardRatio: number;
+  totalTradedVolume: number;
+}
+
+export interface PerformanceDayAggregate {
+  date: string;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  targetHits: number;
+  slHits: number;
+  winRatePct: number;
+  totalProfit: number;
+  totalLoss: number;
+  netPnl: number;
+  totalVolume: number;
+}
+
+export interface PerformanceDashboardResponse {
+  todayDate: string;
+  firstTradeDate: string | null;
+  period: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ALL';
+  selectedDate: string | null;
+  todaySummary: DailyPerformanceSummaryMetrics;
+  periodSummary: DailyPerformanceSummaryMetrics;
+  allTimeSummary: DailyPerformanceSummaryMetrics;
+  dailyBreakdown: PerformanceDayAggregate[];
+  records: DailyTradingRecordItem[];
+  apiHealth: MarketApiHealthStatus;
+  top2HighVolumeSignals: FOSignal[];
+}
+
+export interface DailyTradingSessionSummary {
+  subscriberId: string;
+  tradingDate: string;
+  status: DailyTradingStatus;
+  totalTrades: number;
+  targetHits: number;
+  slHits: number;
+  firstTradeOutcome: 'TARGET_HIT' | 'SL_HIT' | 'OTHER' | null;
+  recoveryModeActive: boolean;
+  recoveryTradesUsed: number;
+  maxRecoveryTrades: number;
+  recoveryTargetInr: number;
+  recoveryProgressPct: number;
+  remainingTrades: number;
+  lockedLots: number | null;
+  realizedGrossPnl: number;
+  realizedCharges: number;
+  realizedNetPnl: number;
+  unrealizedGrossPnl: number;
+  unrealizedCharges: number;
+  unrealizedNetPnl: number;
+  liveNetPnl: number;
+  dailyLossLimitInr: number;
+  dailyProfitTargetInr: number;
+  profitTargetAchieved: boolean;
+  profitTargetAchievedAt: string | null;
+  actualProfitAchieved: number | null;
+  profitTargetSquareOffStatus: 'IDLE' | 'IN_PROGRESS' | 'COMPLETED' | 'RETRYING' | 'FAILED';
+  profitTargetSquareOffTime: string | null;
+  profitProtectionActive: boolean;
+  trailingSlStatus: 'STANDBY' | 'ACTIVE' | 'TRIGGERED' | 'COMPLETED';
+  maxTrailingSlPoints: number;
+  protectedMinProfitInr: number;
+  trailingPeakNetPnl: number | null;
+  trailingTriggeredAt: string | null;
+  openPositionsCount: number;
+  finalRealizedNetPnl: number;
+  tradingLocked: boolean;
+  lockReason: string | null;
+  squareOffTime: string;
+  squareOffVerified: boolean;
+  squareOffVerifiedAt: string | null;
+  brokerOpenPositionsRemaining: number;
+  adminAlertSent: boolean;
+  updatedAt: string;
+}
+
+export interface BrokerLivePositionItem {
+  symbol: string;
+  tradingsymbol: string;
+  exchange: string;
+  producttype: string;
+  netqty: number;
+  averagePrice: number;
+  ltp: number;
+  pnl: number;
+}
+
+export interface BrokerPositionAlert {
+  id: string;
+  subscriberId: string;
+  subscriberName: string | null;
+  tradingDate: string;
+  symbol: string;
+  remainingQty: number;
+  severity: 'CRITICAL' | 'WARNING';
+  message: string;
+  isResolved: boolean;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface DailyProfitTargetHistoryEntry {
+  id: string;
+  scope: 'GLOBAL' | 'SUBSCRIBER';
+  subscriberId: string | null;
+  subscriberName: string | null;
+  previousTargetInr: number;
+  updatedTargetInr: number;
+  changedByRole: 'ADMIN' | 'SUBSCRIBER';
+  changedByIdentifier: string;
+  changeDate: string;
+  changeTime: string;
+  createdAt: string;
+}
+
+export interface FOTradingDashboardData {
+  tradingDate: string;
+  istTime: string;
+  config: FOStrategyConfig;
+  session: DailyTradingSessionSummary;
+  signals: FOSignal[];
+  top2HighVolumeSignals?: FOSignal[];
+  apiHealth?: MarketApiHealthStatus;
+  maxActiveTrades?: number;
+  openPositions: AlgoTradeOrder[];
+  todayTrades: SubscriberTradeRecord[];
+  brokerPositions: BrokerLivePositionItem[];
+  unresolvedAlerts: BrokerPositionAlert[];
+  orderExecutionLogs?: FOOrderExecutionLogEntry[];
+  preLiveTesting?: FOPreLiveTestingStatus;
+  autoTradingDiagnostic?: AutoTradingDiagnosticReport;
+  dailyProfitTargetHistory?: DailyProfitTargetHistoryEntry[];
+}
+
+export interface AdminSubscriberFOMonitorRow {
+  subscriberId: string;
+  subscriberName: string;
+  mobileNumber: string | null;
+  role: 'ADMIN' | 'SUBSCRIBER';
+  isMobileActive: boolean;
+  brokerConnected: boolean;
+  brokerClientCode: string | null;
+  session: DailyTradingSessionSummary;
+  openPositionsCount: number;
+  unresolvedAlertCount: number;
+}
+
+export interface AdminFOMonitorOverview {
+  tradingDate: string;
+  istTime: string;
+  config: FOStrategyConfig;
+  apiHealth?: MarketApiHealthStatus;
+  angelConnectivityStatus?: AngelApiConnectivityStatus;
+  top2HighVolumeSignals?: FOSignal[];
+  signals?: FOSignal[];
+  preLiveTesting?: FOPreLiveTestingStatus;
+  orderExecutionLogs?: FOOrderExecutionLogEntry[];
+  dailyProfitTargetHistory?: DailyProfitTargetHistoryEntry[];
+  subscribers: AdminSubscriberFOMonitorRow[];
+  unresolvedAlerts: BrokerPositionAlert[];
+  aggregate: {
+    activeAccounts: number;
+    openPositionsTotal: number;
+    recoveryModeCount: number;
+    lockedAccountsCount: number;
+    totalNetPnl: number;
+    unresolvedAlertsCount: number;
+    totalTradesToday?: number;
+    targetHitTradesToday?: number;
+    stopLossTradesToday?: number;
+    totalVolumeToday?: number;
+  };
+}
+
+export interface AngelOrderBookItem {
+  orderId: string;
+  uniqueOrderId?: string;
+  tradingsymbol: string;
+  symboltoken: string;
+  transactiontype: string;
+  exchange: string;
+  producttype: string;
+  ordertype: string;
+  variety?: string;
+  quantity: number;
+  filledShares: number;
+  unfilledShares: number;
+  averagePrice: number;
+  price: number;
+  triggerPrice: number;
+  status: AngelOrderBookStatus;
+  rawStatus: string;
+  text: string;
+  updateTime: string;
+}
+
+export interface AngelTradeBookItem {
+  orderId: string;
+  fillId: string;
+  tradingsymbol: string;
+  transactiontype: string;
+  exchange: string;
+  producttype: string;
+  fillSize: number;
+  fillPrice: number;
+  fillTime: string;
+}
+
+export interface AngelBookSnapshot {
+  connected: boolean;
+  isRealSessionAuthenticated: boolean;
+  brokerName: string;
+  clientCode: string | null;
+  accountName: string;
+  lastSyncedAt: string;
+  error: string | null;
+  funds: {
+    net: number;
+    availableCash: number;
+    collateral: number;
+    marginUsed: number;
+  };
+  orders: AngelOrderBookItem[];
+  trades: AngelTradeBookItem[];
+  positions: BrokerLivePositionItem[];
+  summary: {
+    totalOrders: number;
+    openOrders: number;
+    completeOrders: number;
+    rejectedOrders: number;
+    cancelledOrders: number;
+    partialOrders: number;
+    totalTrades: number;
+    openPositions: number;
+    totalPositionPnl: number;
+  };
+}
+
+
+
+

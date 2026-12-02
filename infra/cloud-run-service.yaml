@@ -1,0 +1,115 @@
+# ==============================================================================
+# PROFIT BULL — GOOGLE CLOUD RUN SERVICE MANIFEST (PERMANENT STATIC EGRESS IP)
+# ==============================================================================
+# Routes 100% of outbound traffic (ALL_TRAFFIC) through Direct VPC Egress ->
+# Cloud Router -> Cloud NAT (MANUAL_ONLY reserved Static External IPv4).
+# Replace <PROJECT_ID>, <IMAGE_URI>, and <RESERVED_STATIC_IP> before applying
+# via: gcloud run services replace infra/cloud-run-service.yaml --region=asia-south2
+# ==============================================================================
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: profit-bull
+  labels:
+    app: profit-bull
+    egress-policy: permanent-static-ip
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/execution-environment: gen2
+        # Direct VPC Egress routing 100% of outbound traffic through Cloud NAT
+        run.googleapis.com/network-interfaces: '[{"network":"profit-bull-vpc","subnetwork":"profit-bull-subnet"}]'
+        run.googleapis.com/vpc-access-egress: all-traffic
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      containers:
+        - image: asia-south2-docker.pkg.dev/<PROJECT_ID>/profit-bull/profit-bull:latest
+          ports:
+            - containerPort: 3000
+          resources:
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: GCP_REGION
+              value: asia-south2
+            - name: ANGEL_RESERVED_STATIC_IP
+              value: <RESERVED_STATIC_IP>
+            - name: ANGEL_REGISTERED_STATIC_IP
+              value: <RESERVED_STATIC_IP>
+            - name: ANGEL_PUBLIC_IP
+              value: <RESERVED_STATIC_IP>
+            - name: VPC_NETWORK
+              value: profit-bull-vpc
+            - name: VPC_SUBNET
+              value: profit-bull-subnet
+            - name: VPC_EGRESS_MODE
+              value: ALL_TRAFFIC
+            - name: CLOUD_ROUTER_NAME
+              value: profit-bull-nat-router
+            - name: CLOUD_NAT_NAME
+              value: profit-bull-cloud-nat
+            - name: CLOUD_NAT_ALLOCATION_MODE
+              value: MANUAL_ONLY
+            - name: CLOUD_NAT_STATIC_IP_RESOURCE
+              value: profit-bull-angel-static-ip
+            # Sensitive credentials injected exclusively from Google Secret Manager
+            - name: ANGEL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-angel-api-key
+            - name: ANGEL_CLIENT_CODE
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-angel-client-code
+            - name: ANGEL_PIN
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-angel-pin
+            - name: ANGEL_TOTP_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-angel-totp-key
+            - name: ADMIN_PASSCODE
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-admin-passcode
+            - name: SUBSCRIPTION_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-jwt-secret
+            - name: DATA_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-encryption-key
+            - name: DEPLOY_VERIFY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-deploy-verify-token
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12

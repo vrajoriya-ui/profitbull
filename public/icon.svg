@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070d1e"/>
+      <stop offset="50%" stop-color="#0b132b"/>
+      <stop offset="100%" stop-color="#050914"/>
+    </linearGradient>
+    <linearGradient id="bullGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="12" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <!-- Background Base -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)"/>
+  <rect width="504" height="504" x="4" y="4" rx="108" fill="none" stroke="#1e293b" stroke-width="6"/>
+
+  <!-- Candlestick Bar 1 (Green Bullish) -->
+  <line x1="150" y1="160" x2="150" y2="380" stroke="#10b981" stroke-width="8" stroke-linecap="round"/>
+  <rect x="130" y="220" width="40" height="110" rx="8" fill="url(#bullGrad)"/>
+
+  <!-- Candlestick Bar 2 (Cyan Middle) -->
+  <line x1="256" y1="120" x2="256" y2="360" stroke="#38bdf8" stroke-width="8" stroke-linecap="round"/>
+  <rect x="236" y="160" width="40" height="150" rx="8" fill="url(#accentGrad)"/>
+
+  <!-- Candlestick Bar 3 (Emerald Breakout) -->
+  <line x1="362" y1="90" x2="362" y2="320" stroke="#10b981" stroke-width="8" stroke-linecap="round"/>
+  <rect x="342" y="110" width="40" height="140" rx="8" fill="url(#bullGrad)"/>
+
+  <!-- Momentum Breakout Curve -->
+  <path d="M 110 370 Q 230 330 310 190 T 410 110" fill="none" stroke="#f59e0b" stroke-width="12" stroke-linecap="round" filter="url(#glow)"/>
+  <!-- Breakout Arrow Tip -->
+  <polygon points="418,98 424,136 392,124" fill="#f59e0b"/>
+
+  <!-- Pulse Dot at Breakout -->
+  <circle cx="410" cy="110" r="14" fill="#f59e0b" filter="url(#glow)"/>
+  <circle cx="410" cy="110" r="7" fill="#ffffff"/>
+
+  <!-- Subtle Badge Text at Bottom -->
+  <text x="256" y="440" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="34" font-weight="800" letter-spacing="8" fill="#94a3b8" text-anchor="middle">NSE INTRADAY</text>
+</svg>

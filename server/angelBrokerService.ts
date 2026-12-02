@@ -1,0 +1,6433 @@
+import crypto from 'crypto';
+import http from 'http';
+import https from 'https';
+import os from 'os';
+import tls from 'tls';
+import {
+  AngelApiConnectivityStatus,
+  AngelApiErrorLogEntry,
+  AngelBookSnapshot,
+  AngelBrokerStatus,
+  AngelIpVerificationAuditEntry,
+  AngelOrderBookStatus,
+  AngelOutboundIpHistoryEntry,
+  AutoReconnectStatus,
+  BrokerLivePositionItem,
+  CloudStaticIpCheckItem,
+  CloudStaticIpDeploymentReport,
+  IpChangeDetectionStatus,
+  SmartApiRoutingContract,
+  StaticIpVerificationStatus,
+} from '../src/types/scanner';
+import { getDb } from './db';
+import { decryptSensitivePayload, encryptSensitivePayload } from './security';
+import { isMcxCommoditySymbol, updateLiveOptionLotSizes } from '../src/utils/optionUtils';
+
+/**
+ * Optional fixed approved outbound IP addresses for Angel One SmartAPI.
+ * Empty by default (unfixed / dynamic outbound IP routing enabled).
+ */
+export const PERMANENT_APPROVED_OUTBOUND_IPS: readonly string[] = Object.freeze([]);
+
+// Official Angel One (Angel Broking) SmartAPI NSE Cash & Index Spot Tokens
+export const ANGEL_SYMBOL_TOKENS: Record<string, { symboltoken: string; tradingsymbol: string }> = {
+  NIFTY: { symboltoken: '99926000', tradingsymbol: 'NIFTY' },
+  'NIFTY 50': { symboltoken: '99926000', tradingsymbol: 'NIFTY' },
+  BANKNIFTY: { symboltoken: '99926009', tradingsymbol: 'BANKNIFTY' },
+  'BANK NIFTY': { symboltoken: '99926009', tradingsymbol: 'BANKNIFTY' },
+  RELIANCE: { symboltoken: '2885', tradingsymbol: 'RELIANCE-EQ' },
+  HDFCBANK: { symboltoken: '1333', tradingsymbol: 'HDFCBANK-EQ' },
+  ICICIBANK: { symboltoken: '4963', tradingsymbol: 'ICICIBANK-EQ' },
+  INFY: { symboltoken: '1594', tradingsymbol: 'INFY-EQ' },
+  TCS: { symboltoken: '11536', tradingsymbol: 'TCS-EQ' },
+  TATAMOTORS: { symboltoken: '3456', tradingsymbol: 'TMPV-EQ' },
+  TMPV: { symboltoken: '3456', tradingsymbol: 'TMPV-EQ' },
+  SBIN: { symboltoken: '3045', tradingsymbol: 'SBIN-EQ' },
+  BAJFINANCE: { symboltoken: '317', tradingsymbol: 'BAJFINANCE-EQ' },
+  BHARTIARTL: { symboltoken: '10604', tradingsymbol: 'BHARTIARTL-EQ' },
+  LT: { symboltoken: '11483', tradingsymbol: 'LT-EQ' },
+  AXISBANK: { symboltoken: '5900', tradingsymbol: 'AXISBANK-EQ' },
+  MARUTI: { symboltoken: '10999', tradingsymbol: 'MARUTI-EQ' },
+  TATASTEEL: { symboltoken: '3499', tradingsymbol: 'TATASTEEL-EQ' },
+  SUNPHARMA: { symboltoken: '3351', tradingsymbol: 'SUNPHARMA-EQ' },
+  ITC: { symboltoken: '1660', tradingsymbol: 'ITC-EQ' },
+  TITAN: { symboltoken: '3506', tradingsymbol: 'TITAN-EQ' },
+  ADANIENT: { symboltoken: '25', tradingsymbol: 'ADANIENT-EQ' },
+  NTPC: { symboltoken: '11630', tradingsymbol: 'NTPC-EQ' },
+  KOTAKBANK: { symboltoken: '1922', tradingsymbol: 'KOTAKBANK-EQ' },
+  HINDUNILVR: { symboltoken: '1394', tradingsymbol: 'HINDUNILVR-EQ' },
+  COALINDIA: { symboltoken: '20374', tradingsymbol: 'COALINDIA-EQ' },
+  POWERGRID: { symboltoken: '14977', tradingsymbol: 'POWERGRID-EQ' },
+  ONGC: { symboltoken: '2475', tradingsymbol: 'ONGC-EQ' },
+  'M&M': { symboltoken: '2031', tradingsymbol: 'M&M-EQ' },
+  TECHM: { symboltoken: '13538', tradingsymbol: 'TECHM-EQ' },
+  HCLTECH: { symboltoken: '7229', tradingsymbol: 'HCLTECH-EQ' },
+  BAJAJFINSV: { symboltoken: '16675', tradingsymbol: 'BAJAJFINSV-EQ' },
+  JSWSTEEL: { symboltoken: '11723', tradingsymbol: 'JSWSTEEL-EQ' },
+  WIPRO: { symboltoken: '3787', tradingsymbol: 'WIPRO-EQ' },
+  BEL: { symboltoken: '383', tradingsymbol: 'BEL-EQ' },
+  BHEL: { symboltoken: '438', tradingsymbol: 'BHEL-EQ' },
+  TRENT: { symboltoken: '1964', tradingsymbol: 'TRENT-EQ' },
+  HAL: { symboltoken: '2303', tradingsymbol: 'HAL-EQ' },
+  DIXON: { symboltoken: '21690', tradingsymbol: 'DIXON-EQ' },
+  INDUSINDBK: { symboltoken: '5258', tradingsymbol: 'INDUSINDBK-EQ' },
+  FEDERALBNK: { symboltoken: '1023', tradingsymbol: 'FEDERALBNK-EQ' },
+  CANBK: { symboltoken: '10794', tradingsymbol: 'CANBK-EQ' },
+  BANKBARODA: { symboltoken: '4668', tradingsymbol: 'BANKBARODA-EQ' },
+  PNB: { symboltoken: '10666', tradingsymbol: 'PNB-EQ' },
+  RECLTD: { symboltoken: '15355', tradingsymbol: 'RECLTD-EQ' },
+  PFC: { symboltoken: '14299', tradingsymbol: 'PFC-EQ' },
+  DLF: { symboltoken: '14732', tradingsymbol: 'DLF-EQ' },
+  VBL: { symboltoken: '17963', tradingsymbol: 'VBL-EQ' },
+  CHOLAFIN: { symboltoken: '685', tradingsymbol: 'CHOLAFIN-EQ' },
+  POLYCAB: { symboltoken: '9590', tradingsymbol: 'POLYCAB-EQ' },
+  PERSISTENT: { symboltoken: '18365', tradingsymbol: 'PERSISTENT-EQ' },
+};
+
+// Official Angel One SmartAPI Endpoints
+const SMARTAPI_LOGIN_URL =
+  'https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword';
+const SMARTAPI_REFRESH_TOKEN_URL =
+  'https://apiconnect.angelone.in/rest/auth/angelbroking/jwt/v1/generateTokens';
+const SMARTAPI_RMS_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getRMS';
+const SMARTAPI_PLACE_ORDER_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/placeOrder';
+const SMARTAPI_MODIFY_ORDER_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/modifyOrder';
+const SMARTAPI_CANCEL_ORDER_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/cancelOrder';
+const SMARTAPI_ORDER_BOOK_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getOrderBook';
+const SMARTAPI_TRADE_BOOK_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getTradeBook';
+const SMARTAPI_POSITION_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition';
+const SMARTAPI_LTP_DATA_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getLtpData';
+const SMARTAPI_MARKET_QUOTE_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/';
+const SMARTAPI_SEARCH_SCRIP_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/searchScrip';
+const SMARTAPI_SCRIP_MASTER_URL =
+  'https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json';
+
+/**
+ * Base32 decode for RFC 6238 TOTP generation
+ */
+function base32Decode(base32: string): Buffer {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = '';
+  const clean = base32.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  for (let i = 0; i < clean.length; i++) {
+    const val = alphabet.indexOf(clean[i]);
+    if (val === -1) continue;
+    bits += val.toString(2).padStart(5, '0');
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.substring(i, i + 8), 2));
+  }
+  return Buffer.from(bytes);
+}
+
+/**
+ * Calculate dynamic 6-digit TOTP from secret
+ */
+export function generateTOTPFromSecret(secret: string): string {
+  try {
+    const key = base32Decode(secret.trim());
+    if (key.length === 0) return '';
+    const epoch = Math.floor(Date.now() / 1000);
+    const timeStep = Math.floor(epoch / 30);
+    const timeBuffer = Buffer.alloc(8);
+    timeBuffer.writeBigInt64BE(BigInt(timeStep));
+
+    const hmac = crypto.createHmac('sha1', key).update(timeBuffer).digest();
+    const offset = hmac[hmac.length - 1] & 0xf;
+    const code =
+      ((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff);
+    return (code % 1000000).toString().padStart(6, '0');
+  } catch {
+    return '';
+  }
+}
+
+interface ScripMasterOptionEntry {
+  token: string;
+  symbol: string; // e.g. NIFTY26NOV2625700CE or CRUDEOIL19DEC266100CE
+  name: string; // e.g. NIFTY or CRUDEOIL
+  expiryMs: number;
+  expiryRaw: string;
+  strike: number; // actual strike in INR (scrip master stores strike * 100)
+  lotsize: number;
+  optionType: 'CE' | 'PE' | 'FUT';
+  instrumenttype: 'OPTIDX' | 'OPTSTK' | 'FUTIDX' | 'FUTSTK' | 'OPTFUT' | 'OPTCOM' | 'FUTCOM';
+  tickSize: number; // in INR (scrip master stores paise, e.g. 5.0 -> 0.05)
+  freezeQty: number;
+  exch_seg: string;
+}
+
+export interface AngelBrokerSessionContext {
+  subscriberEmail?: string | null;
+  role?: 'ADMIN' | 'SUBSCRIBER';
+}
+
+export interface SubscriberLiveBrokerSession {
+  email: string;
+  brokerName: string;
+  apiKey: string;
+  apiKeyMasked: string;
+  clientCode: string;
+  accountName: string;
+  jwtToken: string;
+  refreshToken: string | null;
+  feedToken: string | null;
+  lastLoginTime: string;
+  availableMargin: number;
+  availableCash: number;
+  collateral: number;
+  marginUsed: number;
+  lastFundsSyncTime: string;
+}
+
+export interface AngelOrderPayload {
+  symbol: string;
+  symboltoken?: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  lots?: number;
+  price?: number;
+  triggerprice?: number;
+  variety?: 'NORMAL' | 'STOPLOSS' | 'AMO' | 'ROBO';
+  exchange?: 'AUTO' | 'NFO' | 'NSE' | 'BSE' | 'BFO' | 'MCX';
+  ordertype?: 'MARKET' | 'LIMIT' | 'STOPLOSS_LIMIT' | 'STOPLOSS_MARKET';
+  producttype?: 'INTRADAY' | 'DELIVERY' | 'CARRYFORWARD';
+  duration?: 'DAY' | 'IOC';
+  source?: 'FO_ENGINE' | 'LEGACY';
+  orderPurpose?: 'ENTRY' | 'TARGET_EXIT' | 'SL_EXIT' | 'PROTECTIVE_SL' | 'SQUARE_OFF' | 'MANUAL_EXIT';
+  idempotencyKey?: string;
+}
+
+export interface AngelOrderResult {
+  success: boolean;
+  isRealBrokerOrder: boolean;
+  orderId: string;
+  uniqueOrderId?: string;
+  symbol: string;
+  tradingsymbol: string;
+  symboltoken: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  variety: string;
+  exchange: string;
+  producttype: string;
+  ordertype: string;
+  duration: string;
+  executionPrice: number;
+  timestamp: string;
+  errorCode?: string;
+  message: string;
+  httpStatus?: number;
+  rawResponse?: any;
+}
+
+export interface AngelOrderBookEntry {
+  orderId: string;
+  uniqueOrderId?: string;
+  tradingsymbol: string;
+  symboltoken: string;
+  transactiontype: string;
+  exchange: string;
+  producttype: string;
+  ordertype: string;
+  variety?: string;
+  quantity: number;
+  filledShares: number;
+  unfilledShares: number;
+  averagePrice: number;
+  price: number;
+  triggerPrice: number;
+  status: AngelOrderBookStatus;
+  rawStatus: string;
+  text: string;
+  updateTime: string;
+}
+
+export interface AngelTradeBookEntry {
+  orderId: string;
+  fillId: string;
+  tradingsymbol: string;
+  transactiontype: string;
+  exchange: string;
+  producttype: string;
+  fillSize: number;
+  fillPrice: number;
+  fillTime: string;
+}
+
+export interface AngelExecutionTelemetry {
+  lastAutoTrigger: {
+    triggered: boolean;
+    functionName: string | null;
+    signalSymbol: string | null;
+    outcome: string | null;
+    timestamp: string | null;
+  };
+  lastApiRequest: {
+    sent: boolean;
+    endpoint: string | null;
+    method: string | null;
+    tradingsymbol: string | null;
+    symboltoken: string | null;
+    exchange: string | null;
+    side: 'BUY' | 'SELL' | null;
+    quantity: number | null;
+    ordertype: string | null;
+    purpose: string | null;
+    timestamp: string | null;
+  };
+  lastApiResponse: {
+    received: boolean;
+    httpStatus: number | null;
+    status: boolean | null;
+    message: string | null;
+    errorCode: string | null;
+    orderId: string | null;
+    timestamp: string | null;
+  };
+  lastOrderId: string | null;
+  lastOrderBookCheck: {
+    checked: boolean;
+    orderId: string | null;
+    status: AngelOrderBookStatus;
+    filledShares: number | null;
+    averagePrice: number | null;
+    rejectionReason: string | null;
+    checkedAt: string | null;
+  };
+  lastTradeBookCheck: {
+    checked: boolean;
+    orderId: string | null;
+    executedQuantity: number | null;
+    averagePrice: number | null;
+    fillId: string | null;
+    checkedAt: string | null;
+  };
+  lastStopLossOrder: {
+    placed: boolean;
+    isBrokerOrder: boolean;
+    orderId: string | null;
+    tradingsymbol: string | null;
+    triggerPrice: number | null;
+    status: string | null;
+    timestamp: string | null;
+  };
+  lastAutomaticExit: {
+    triggered: boolean;
+    triggerType: 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF' | 'RECOVERY_LOCK' | null;
+    isBrokerOrder: boolean;
+    orderId: string | null;
+    tradingsymbol: string | null;
+    exitPrice: number | null;
+    orderBookStatus: AngelOrderBookStatus;
+    timestamp: string | null;
+  };
+}
+
+function normalizeAngelOrderStatus(raw: unknown): AngelOrderBookStatus {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (!s) return 'NOT_CHECKED';
+  if (s === 'complete' || s === 'completed' || s === 'executed' || s === 'traded') return 'COMPLETE';
+  if (s === 'rejected' || s === 'validation failed') return 'REJECTED';
+  if (s === 'cancelled' || s === 'canceled') return 'CANCELLED';
+  if (s.includes('partial')) return 'PARTIALLY FILLED';
+  if (
+    s === 'open' ||
+    s === 'trigger pending' ||
+    s === 'put order req received' ||
+    s === 'validation pending' ||
+    s === 'open pending' ||
+    s === 'modify pending' ||
+    s === 'after market order req received'
+  ) {
+    return 'OPEN';
+  }
+  return 'OPEN';
+}
+
+function parseAngelExpiryToMs(raw: string): number {
+  const s = String(raw || '').trim().toUpperCase();
+  // Format: "26NOV2026" or "28NOV2024"
+  const m = s.match(/^(\d{2})([A-Z]{3})(\d{4})$/);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  const months: Record<string, number> = {
+    JAN: 0,
+    FEB: 1,
+    MAR: 2,
+    APR: 3,
+    MAY: 4,
+    JUN: 5,
+    JUL: 6,
+    AUG: 7,
+    SEP: 8,
+    OCT: 9,
+    NOV: 10,
+    DEC: 11,
+  };
+  const monthIdx = months[m[2]];
+  if (monthIdx === undefined) return Number.MAX_SAFE_INTEGER;
+  // End of trading day in IST (15:30 IST = 10:00 UTC)
+  return Date.UTC(Number(m[3]), monthIdx, Number(m[1]), 10, 0, 0);
+}
+
+export class AngelBrokerService {
+  // Read strictly from environment variables — never fabricate active sessions with hardcoded placeholders
+  private apiKey: string = (process.env.ANGEL_API_KEY || '').trim();
+  private clientCode: string = (process.env.ANGEL_CLIENT_CODE || '').trim().toUpperCase();
+  private mpin: string = (process.env.ANGEL_PIN || process.env.ANGEL_PASSWORD || '').trim();
+  private totpSecret: string = (process.env.ANGEL_TOTP_KEY || process.env.ANGEL_TOTP_SECRET || '').trim();
+
+  // Isolated per-subscriber live Angel One SmartAPI sessions (strictly keyed by normalized email)
+  private subscriberSessions: Map<string, SubscriberLiveBrokerSession> = new Map();
+  private subscriberSessionRestorer: ((email: string) => Promise<boolean>) | null = null;
+
+  private isConnected: boolean = false;
+  private isRealSessionAuthenticated: boolean = false;
+  private jwtToken: string | null = null;
+  private refreshToken: string | null = null;
+  private feedToken: string | null = null;
+  private lastLoginTime: string | null = null;
+  private lastAuthError: string | null =
+    'Angel One SmartAPI is not authenticated. Connect with valid API Key, Client Code, MPIN, and 6-digit TOTP to enable real live execution.';
+  private accountName: string = 'Angel One (Not Connected)';
+  private availableMargin: number = 0;
+  private availableCash: number = 0;
+  private collateral: number = 0;
+  private marginUsed: number = 0;
+  private isRealMoneyActive: boolean = false;
+  private lastFundsSyncTime: string = '';
+
+  private placedOrdersHistory: AngelOrderResult[] = [];
+  private intradayNetPositions: Map<string, BrokerLivePositionItem> = new Map();
+  private simulatedOpenPositions: Map<string, BrokerLivePositionItem> = new Map();
+  private protectiveStopLossOrders: Map<
+    string,
+    {
+      orderId: string;
+      tradeId: string;
+      tradingsymbol: string;
+      side: 'BUY' | 'SELL';
+      quantity: number;
+      triggerStopLoss: number;
+      targetPrice: number;
+      isBrokerOrder: boolean;
+      createdAt: string;
+    }
+  > = new Map();
+
+  // Cached Angel One Scrip Master indexes
+  // 1) "UNDERLYING|STRIKE|CE" -> nearest-first option contracts (NFO)
+  private nfoOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  // 2) Exact NFO/MCX tradingsymbol (e.g. "NIFTY29DEC2625700CE" or "CRUDEOIL19DEC26FUT") -> entry
+  private nfoByTradingSymbol: Map<string, ScripMasterOptionEntry> = new Map();
+  // 3) MCX Commodity options ("CRUDEOIL|6100|CE") and futures ("CRUDEOIL") -> nearest-first contracts
+  private mcxOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  private mcxFutureIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  // 4) NSE equity symbol ("RELIANCE" or "RELIANCE-EQ") -> { token, symbol }
+  private nseEqBySymbol: Map<string, { token: string; symbol: string }> = new Map();
+  private scripMasterLoadedAt: number = 0;
+  private scripMasterLoadingPromise: Promise<void> | null = null;
+  private scripMasterLastError: string | null = null;
+  // Short read-only cache to respect Angel One's 1 req/sec getOrderBook limit across rapid UI polls
+  private orderBookCache: Map<
+    string,
+    { fetchedAt: number; orders: AngelOrderBookEntry[] }
+  > = new Map();
+
+  private routingContract: SmartApiRoutingContract = {
+    variety: 'NORMAL',
+    exchange: 'AUTO',
+    producttype: 'INTRADAY',
+    ordertype: 'MARKET',
+    duration: 'DAY',
+  };
+
+  private telemetry: AngelExecutionTelemetry = {
+    lastAutoTrigger: {
+      triggered: false,
+      functionName: null,
+      signalSymbol: null,
+      outcome: null,
+      timestamp: null,
+    },
+    lastApiRequest: {
+      sent: false,
+      endpoint: null,
+      method: null,
+      tradingsymbol: null,
+      symboltoken: null,
+      exchange: null,
+      side: null,
+      quantity: null,
+      ordertype: null,
+      purpose: null,
+      timestamp: null,
+    },
+    lastApiResponse: {
+      received: false,
+      httpStatus: null,
+      status: null,
+      message: null,
+      errorCode: null,
+      orderId: null,
+      timestamp: null,
+    },
+    lastOrderId: null,
+    lastOrderBookCheck: {
+      checked: false,
+      orderId: null,
+      status: 'NOT_CHECKED',
+      filledShares: null,
+      averagePrice: null,
+      rejectionReason: null,
+      checkedAt: null,
+    },
+    lastTradeBookCheck: {
+      checked: false,
+      orderId: null,
+      executedQuantity: null,
+      averagePrice: null,
+      fillId: null,
+      checkedAt: null,
+    },
+    lastStopLossOrder: {
+      placed: false,
+      isBrokerOrder: false,
+      orderId: null,
+      tradingsymbol: null,
+      triggerPrice: null,
+      status: null,
+      timestamp: null,
+    },
+    lastAutomaticExit: {
+      triggered: false,
+      triggerType: null,
+      isBrokerOrder: false,
+      orderId: null,
+      tradingsymbol: null,
+      exitPrice: null,
+      orderBookStatus: 'NOT_CHECKED',
+      timestamp: null,
+    },
+  };
+
+  private subscriberTelemetry: Map<string, AngelExecutionTelemetry> = new Map();
+
+  private createFreshTelemetry(): AngelExecutionTelemetry {
+    return {
+      lastAutoTrigger: {
+        triggered: false,
+        functionName: null,
+        signalSymbol: null,
+        outcome: null,
+        timestamp: null,
+      },
+      lastApiRequest: {
+        sent: false,
+        endpoint: null,
+        method: null,
+        tradingsymbol: null,
+        symboltoken: null,
+        exchange: null,
+        side: null,
+        quantity: null,
+        ordertype: null,
+        purpose: null,
+        timestamp: null,
+      },
+      lastApiResponse: {
+        received: false,
+        httpStatus: null,
+        status: null,
+        message: null,
+        errorCode: null,
+        orderId: null,
+        timestamp: null,
+      },
+      lastOrderId: null,
+      lastOrderBookCheck: {
+        checked: false,
+        orderId: null,
+        status: 'NOT_CHECKED',
+        filledShares: null,
+        averagePrice: null,
+        rejectionReason: null,
+        checkedAt: null,
+      },
+      lastTradeBookCheck: {
+        checked: false,
+        orderId: null,
+        executedQuantity: null,
+        averagePrice: null,
+        fillId: null,
+        checkedAt: null,
+      },
+      lastStopLossOrder: {
+        placed: false,
+        isBrokerOrder: false,
+        orderId: null,
+        tradingsymbol: null,
+        triggerPrice: null,
+        status: null,
+        timestamp: null,
+      },
+      lastAutomaticExit: {
+        triggered: false,
+        triggerType: null,
+        isBrokerOrder: false,
+        orderId: null,
+        tradingsymbol: null,
+        exitPrice: null,
+        orderBookStatus: 'NOT_CHECKED',
+        timestamp: null,
+      },
+    };
+  }
+
+  private getMutableTelemetry(ctx?: AngelBrokerSessionContext): AngelExecutionTelemetry {
+    if (ctx && ctx.role === 'SUBSCRIBER') {
+      const email = this.normalizeSubEmail(ctx.subscriberEmail);
+      if (email) {
+        let existing = this.subscriberTelemetry.get(email);
+        if (!existing) {
+          existing = this.createFreshTelemetry();
+          this.subscriberTelemetry.set(email, existing);
+        }
+        return existing;
+      }
+    }
+    return this.telemetry;
+  }
+
+  private approvedOutboundIps: string[] = [];
+  // Permanent single-static-IP policy is ALWAYS fail-closed: never auto-allocate or switch to Google's shared IP pool
+  private ipLockEnforced: boolean = true;
+  private persistedPrimaryIp: string | null = null;
+  private persistedSecondaryIp: string | null = null;
+  private persistedProxyUrl: string | null = null;
+  private detectedPublicIp: string | null = null;
+  private lastIpProbeSource: string | null = null;
+  private lastEdgeReachable: boolean | null = null;
+  private lastEdgeLatencyMs: number | null = null;
+  private previousPublicIp: string | null = null;
+  private lastKnownPersistedIp: string | null = null;
+  private detectedPublicIpAt = 0;
+  private lastIpChangeAt = 0;
+  private lastSuccessfulIpVerificationAt = 0;
+  private lastSuccessfulApiConnectionAt = 0;
+  private ipChangeDetectionStatus: IpChangeDetectionStatus = 'DETECTING';
+  private autoReconnectStatus: AutoReconnectStatus = 'IDLE';
+  private autoReconnectAttempts = 0;
+  private lastAutoReconnectAt = 0;
+  private lastAutoReconnectDetail: string | null = null;
+  private pendingApprovalIp: string | null = null;
+  private recoveryInFlight: Promise<AngelApiConnectivityStatus> | null = null;
+  private inFlightOrderIdempotencyKeys: Set<string> = new Set();
+  private duplicateOrdersPreventedCount = 0;
+  private lastAuditLoggedIp: string | null = null;
+  private lastAuditLoggedMatched: boolean | null = null;
+  private publicIpDetectInFlight: Promise<AngelApiConnectivityStatus> | null = null;
+  private lastRejectedIp: string | null = null;
+  private staticIpVerificationStatus: StaticIpVerificationStatus = 'PENDING';
+  private ipMismatchErrorDetails: string | null = null;
+  private ipCircuitBreakerTripped = false;
+  private staticIpMonitorTimer: NodeJS.Timeout | null = null;
+  private readonly STATIC_IP_MONITOR_INTERVAL_MS = 60_000; // Periodic 1-minute static outbound IP watchdog
+
+  constructor() {
+    // 0. Load any Admin-saved Primary/Secondary Registered Static IPs from SQLite
+    this.loadPersistedStaticIpConfig();
+
+    // 1. Run real outbound public IPv4 verification shortly after startup without delaying server boot
+    const initialIpCheckTimer = setTimeout(() => {
+      this.verifyStaticOutboundIp(true).catch(() => {});
+    }, 3_000);
+    initialIpCheckTimer.unref?.();
+
+    // 2. Start periodic outbound IP health monitoring (auto-blocks orders on drift, resumes on verified match)
+    this.startStaticIpHealthMonitor();
+
+    // Only auto-connect on boot if ALL 4 real SmartAPI credentials are supplied via environment variables
+    if (this.apiKey && this.clientCode && this.mpin && this.totpSecret) {
+      this.connect({
+        apiKey: this.apiKey,
+        clientCode: this.clientCode,
+        mpin: this.mpin,
+        totpSecret: this.totpSecret,
+      }).catch((err) => {
+        console.warn('[Angel One] Auto-connect from env failed:', err?.message || err);
+      });
+    }
+  }
+
+  private startStaticIpHealthMonitor(): void {
+    if (this.staticIpMonitorTimer) return;
+    this.staticIpMonitorTimer = setInterval(() => {
+      this.verifyStaticOutboundIp(true).catch(() => {});
+    }, this.STATIC_IP_MONITOR_INTERVAL_MS);
+    this.staticIpMonitorTimer.unref?.();
+  }
+
+  private isValidIpv4(ip?: string | null): boolean {
+    if (!ip) return false;
+    const trimmed = ip.trim();
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(trimmed)) return false;
+    return trimmed.split('.').every((octet) => {
+      const n = Number(octet);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+
+  private parseAndValidateProxyUrl(rawInput?: string | null): URL | null {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      // Block loopback, private RFC1918, link-local, and cloud metadata endpoints (SSRF guard)
+      if (
+        !host ||
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host === 'metadata.google.internal' ||
+        host.endsWith('.internal') ||
+        host.startsWith('127.') ||
+        host.startsWith('0.') ||
+        host.startsWith('10.') ||
+        host.startsWith('169.254.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private getValidatedProxyUrl(): URL | null {
+    if (this.persistedProxyUrl) {
+      const parsedDb = this.parseAndValidateProxyUrl(this.persistedProxyUrl);
+      if (parsedDb) return parsedDb;
+    }
+    return this.parseAndValidateProxyUrl(process.env.ANGEL_PROXY_URL || '');
+  }
+
+  private getStaticProxySource(): 'ADMIN_DB' | 'ENV' | null {
+    if (this.persistedProxyUrl && this.parseAndValidateProxyUrl(this.persistedProxyUrl)) {
+      return 'ADMIN_DB';
+    }
+    if (this.parseAndValidateProxyUrl(process.env.ANGEL_PROXY_URL || '')) {
+      return 'ENV';
+    }
+    return null;
+  }
+
+  private getMaskedProxyUrl(): string | null {
+    const parsed = this.getValidatedProxyUrl();
+    if (!parsed) return null;
+    const authPart = parsed.username || parsed.password ? '***@' : '';
+    const portPart = parsed.port ? `:${parsed.port}` : '';
+    return `${parsed.protocol}//${authPart}${parsed.hostname}${portPart}`;
+  }
+
+  private getEffectiveLocalIp(): string {
+    const envLocal = (process.env.ANGEL_LOCAL_IP || '').trim();
+    if (this.isValidIpv4(envLocal)) return envLocal;
+    try {
+      const nets = os.networkInterfaces();
+      for (const iface of Object.values(nets)) {
+        if (!iface) continue;
+        for (const addr of iface) {
+          if (addr.family === 'IPv4' && !addr.internal && this.isValidIpv4(addr.address)) {
+            return addr.address;
+          }
+        }
+      }
+    } catch {
+      // Ignore interface enumeration failures
+    }
+    return '127.0.0.1';
+  }
+
+  private ensureStaticIpConfigTable(): void {
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Angel_Static_IP_Config (
+        id TEXT PRIMARY KEY,
+        primary_ip TEXT NOT NULL,
+        secondary_ip TEXT,
+        approved_ips_json TEXT,
+        ip_lock_enforced INTEGER NOT NULL DEFAULT 1,
+        proxy_url_encrypted TEXT,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const alterCols = [
+      'ALTER TABLE Angel_Static_IP_Config ADD COLUMN proxy_url_encrypted TEXT',
+      'ALTER TABLE Angel_Static_IP_Config ADD COLUMN approved_ips_json TEXT',
+      'ALTER TABLE Angel_Static_IP_Config ADD COLUMN ip_lock_enforced INTEGER NOT NULL DEFAULT 1',
+    ];
+    for (const stmt of alterCols) {
+      try {
+        db.exec(stmt);
+      } catch {
+        // Column already exists
+      }
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Angel_IP_Verification_Audit_Log (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        endpoint TEXT,
+        active_ip TEXT,
+        approved_ips_json TEXT NOT NULL,
+        matched INTEGER NOT NULL,
+        action_taken TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        actor_email TEXT
+      )
+    `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Angel_Outbound_IP_History (
+        id TEXT PRIMARY KEY,
+        old_ip TEXT,
+        new_ip TEXT NOT NULL,
+        changed_at TEXT NOT NULL,
+        connection_status TEXT NOT NULL,
+        recovery_status TEXT NOT NULL,
+        approval_status TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        approved_by TEXT,
+        approved_at TEXT
+      )
+    `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Angel_API_Error_Logs (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        endpoint TEXT,
+        active_ip TEXT,
+        error_code TEXT,
+        message TEXT NOT NULL,
+        recovery_action TEXT NOT NULL
+      )
+    `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Angel_Order_Idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        actor_email TEXT NOT NULL,
+        tradingsymbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        quantity INTEGER NOT NULL,
+        order_purpose TEXT NOT NULL,
+        status TEXT NOT NULL,
+        broker_order_id TEXT,
+        active_ip TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  public recordOutboundIpChange(params: {
+    oldIp: string | null;
+    newIp: string;
+    connectionStatus: AngelOutboundIpHistoryEntry['connectionStatus'];
+    recoveryStatus: AngelOutboundIpHistoryEntry['recoveryStatus'];
+    approvalStatus: AngelOutboundIpHistoryEntry['approvalStatus'];
+    detail: string;
+    approvedBy?: string | null;
+    approvedAt?: string | null;
+  }): string | null {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const id = `ip_hist_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO Angel_Outbound_IP_History
+         (id, old_ip, new_ip, changed_at, connection_status, recovery_status, approval_status, detail, approved_by, approved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        params.oldIp || null,
+        params.newIp,
+        nowIso,
+        params.connectionStatus,
+        params.recoveryStatus,
+        params.approvalStatus,
+        params.detail,
+        params.approvedBy || null,
+        params.approvedAt || null
+      );
+      db.prepare(
+        `DELETE FROM Angel_Outbound_IP_History
+         WHERE id NOT IN (
+           SELECT id FROM Angel_Outbound_IP_History ORDER BY changed_at DESC LIMIT 100
+         )`
+      ).run();
+      return id;
+    } catch {
+      return null;
+    }
+  }
+
+  private updateLatestIpHistoryForIp(
+    ip: string,
+    updates: {
+      connectionStatus: AngelOutboundIpHistoryEntry['connectionStatus'];
+      recoveryStatus: AngelOutboundIpHistoryEntry['recoveryStatus'];
+      approvalStatus?: AngelOutboundIpHistoryEntry['approvalStatus'];
+      detail: string;
+      approvedBy?: string | null;
+      approvedAt?: string | null;
+    }
+  ): void {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const latest = db
+        .prepare(
+          `SELECT id, new_ip FROM Angel_Outbound_IP_History ORDER BY changed_at DESC LIMIT 1`
+        )
+        .get() as { id?: string; new_ip?: string } | undefined;
+      if (latest?.id && latest.new_ip === ip) {
+        db.prepare(
+          `UPDATE Angel_Outbound_IP_History
+           SET connection_status = ?,
+               recovery_status = ?,
+               approval_status = COALESCE(?, approval_status),
+               detail = ?,
+               approved_by = COALESCE(?, approved_by),
+               approved_at = COALESCE(?, approved_at)
+           WHERE id = ?`
+        ).run(
+          updates.connectionStatus,
+          updates.recoveryStatus,
+          updates.approvalStatus || null,
+          updates.detail,
+          updates.approvedBy || null,
+          updates.approvedAt || null,
+          latest.id
+        );
+      } else {
+        this.recordOutboundIpChange({
+          oldIp: this.previousPublicIp,
+          newIp: ip,
+          connectionStatus: updates.connectionStatus,
+          recoveryStatus: updates.recoveryStatus,
+          approvalStatus: updates.approvalStatus || 'AUTO_ACTIVE',
+          detail: updates.detail,
+          approvedBy: updates.approvedBy || null,
+          approvedAt: updates.approvedAt || null,
+        });
+      }
+    } catch {
+      // Non-fatal history update
+    }
+  }
+
+  public getOutboundIpHistory(limit = 20): AngelOutboundIpHistoryEntry[] {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const rows = db
+        .prepare(
+          `SELECT id, old_ip, new_ip, changed_at, connection_status, recovery_status, approval_status, detail, approved_by, approved_at
+           FROM Angel_Outbound_IP_History
+           ORDER BY changed_at DESC
+           LIMIT ?`
+        )
+        .all(safeLimit) as Array<{
+        id: string;
+        old_ip: string | null;
+        new_ip: string;
+        changed_at: string;
+        connection_status: AngelOutboundIpHistoryEntry['connectionStatus'];
+        recovery_status: AngelOutboundIpHistoryEntry['recoveryStatus'];
+        approval_status: AngelOutboundIpHistoryEntry['approvalStatus'];
+        detail: string;
+        approved_by: string | null;
+        approved_at: string | null;
+      }>;
+      return rows.map((r) => ({
+        id: r.id,
+        oldIp: r.old_ip || null,
+        newIp: r.new_ip,
+        changedAt: r.changed_at,
+        connectionStatus: r.connection_status,
+        recoveryStatus: r.recovery_status,
+        approvalStatus: r.approval_status,
+        detail: r.detail,
+        approvedBy: r.approved_by || null,
+        approvedAt: r.approved_at || null,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  public recordApiErrorLog(params: {
+    operation: string;
+    endpoint?: string | null;
+    activeIp?: string | null;
+    errorCode?: string | null;
+    message: string;
+    recoveryAction: string;
+  }): void {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const id = `api_err_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      // Sanitize message so no JWT/API secret ever leaks into logs
+      const safeMsg = String(params.message || 'Unknown SmartAPI error')
+        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+        .slice(0, 400);
+      db.prepare(
+        `INSERT INTO Angel_API_Error_Logs
+         (id, created_at, operation, endpoint, active_ip, error_code, message, recovery_action)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        nowIso,
+        params.operation,
+        params.endpoint || null,
+        params.activeIp || this.detectedPublicIp || null,
+        params.errorCode || null,
+        safeMsg,
+        params.recoveryAction
+      );
+      db.prepare(
+        `DELETE FROM Angel_API_Error_Logs
+         WHERE id NOT IN (
+           SELECT id FROM Angel_API_Error_Logs ORDER BY created_at DESC LIMIT 150
+         )`
+      ).run();
+    } catch {
+      // Non-fatal error log write
+    }
+  }
+
+  public getRecentApiErrorLogs(limit = 15): AngelApiErrorLogEntry[] {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const rows = db
+        .prepare(
+          `SELECT id, created_at, operation, endpoint, active_ip, error_code, message, recovery_action
+           FROM Angel_API_Error_Logs
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(safeLimit) as Array<{
+        id: string;
+        created_at: string;
+        operation: string;
+        endpoint: string | null;
+        active_ip: string | null;
+        error_code: string | null;
+        message: string;
+        recovery_action: string;
+      }>;
+      return rows.map((r) => ({
+        id: r.id,
+        timestamp: r.created_at,
+        operation: r.operation,
+        endpoint: r.endpoint || null,
+        activeIp: r.active_ip || null,
+        errorCode: r.error_code || null,
+        message: r.message,
+        recoveryAction: r.recovery_action,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  private buildOrderIdempotencyKey(params: {
+    explicitKey?: string;
+    actorEmail: string;
+    tradingsymbol: string;
+    side: 'BUY' | 'SELL';
+    quantity: number;
+    orderPurpose: string;
+  }): string {
+    if (params.explicitKey && params.explicitKey.trim()) {
+      return params.explicitKey.trim().slice(0, 120);
+    }
+    // Deterministic 90-second dedup window prevents duplicate submission during reconnect/retry storms
+    const bucket = Math.floor(Date.now() / 90_000);
+    const raw = `${params.actorEmail.toLowerCase()}|${params.tradingsymbol}|${params.side}|${params.quantity}|${params.orderPurpose}|${bucket}`;
+    return `idem_${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24)}`;
+  }
+
+  private checkOrderIdempotency(idempotencyKey: string): {
+    isDuplicate: boolean;
+    status?: string;
+    brokerOrderId?: string | null;
+  } {
+    if (this.inFlightOrderIdempotencyKeys.has(idempotencyKey)) {
+      return { isDuplicate: true, status: 'IN_FLIGHT', brokerOrderId: null };
+    }
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const row = db
+        .prepare(
+          `SELECT status, broker_order_id, updated_at
+           FROM Angel_Order_Idempotency
+           WHERE idempotency_key = ?`
+        )
+        .get(idempotencyKey) as
+        | { status?: string; broker_order_id?: string | null; updated_at?: string }
+        | undefined;
+      if (!row?.status) return { isDuplicate: false };
+      const ageMs = row.updated_at ? Date.now() - Date.parse(row.updated_at) : 0;
+      if ((row.status === 'IN_FLIGHT' || row.status === 'CONFIRMED') && ageMs < 150_000) {
+        return {
+          isDuplicate: true,
+          status: row.status,
+          brokerOrderId: row.broker_order_id || null,
+        };
+      }
+      return { isDuplicate: false };
+    } catch {
+      return { isDuplicate: false };
+    }
+  }
+
+  private upsertOrderIdempotency(params: {
+    idempotencyKey: string;
+    actorEmail: string;
+    tradingsymbol: string;
+    side: 'BUY' | 'SELL';
+    quantity: number;
+    orderPurpose: string;
+    status: 'IN_FLIGHT' | 'CONFIRMED' | 'REJECTED' | 'UNKNOWN_NETWORK';
+    brokerOrderId?: string | null;
+  }): void {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO Angel_Order_Idempotency
+         (idempotency_key, actor_email, tradingsymbol, side, quantity, order_purpose, status, broker_order_id, active_ip, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(idempotency_key) DO UPDATE SET
+           status = excluded.status,
+           broker_order_id = COALESCE(excluded.broker_order_id, Angel_Order_Idempotency.broker_order_id),
+           active_ip = excluded.active_ip,
+           updated_at = excluded.updated_at`
+      ).run(
+        params.idempotencyKey,
+        params.actorEmail,
+        params.tradingsymbol,
+        params.side,
+        params.quantity,
+        params.orderPurpose,
+        params.status,
+        params.brokerOrderId || null,
+        this.detectedPublicIp || null,
+        nowIso,
+        nowIso
+      );
+      // Retain recent 300 idempotency records
+      db.prepare(
+        `DELETE FROM Angel_Order_Idempotency
+         WHERE idempotency_key NOT IN (
+           SELECT idempotency_key FROM Angel_Order_Idempotency ORDER BY updated_at DESC LIMIT 300
+         )`
+      ).run();
+    } catch {
+      // Non-fatal idempotency record write
+    }
+  }
+
+  private async findMatchingRecentBrokerOrder(
+    tradingsymbol: string,
+    side: 'BUY' | 'SELL',
+    quantity: number,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{ orderId: string; status: string } | null> {
+    try {
+      const book = await this.fetchOrderBook(ctx, true);
+      if (!book.success || !Array.isArray(book.orders) || book.orders.length === 0) {
+        return null;
+      }
+      const match = book.orders.find((o) => {
+        const symMatch = String(o.tradingsymbol || '').toUpperCase() === tradingsymbol.toUpperCase();
+        const sideMatch = String(o.transactiontype || '').toUpperCase() === side;
+        const qtyMatch = Number(o.quantity || 0) === quantity;
+        const st = String(o.status || '').toUpperCase();
+        const notRejectedOrCancelled = !/REJECT|CANCEL/.test(st);
+        return symMatch && sideMatch && qtyMatch && notRejectedOrCancelled;
+      });
+      if (match && match.orderId) {
+        return {
+          orderId: String(match.orderId),
+          status: String(match.status || 'OPEN'),
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  public recordIpVerificationAudit(params: {
+    eventType: string;
+    endpoint?: string | null;
+    activeIp?: string | null;
+    matched: boolean;
+    actionTaken: 'ALLOWED' | 'BLOCKED' | 'VERIFIED' | 'ALERT';
+    detail: string;
+    actorEmail?: string | null;
+  }): void {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const id = `ip_aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO Angel_IP_Verification_Audit_Log
+         (id, created_at, event_type, endpoint, active_ip, approved_ips_json, matched, action_taken, detail, actor_email)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        nowIso,
+        params.eventType,
+        params.endpoint || null,
+        params.activeIp || null,
+        JSON.stringify(this.approvedOutboundIps),
+        params.matched ? 1 : 0,
+        params.actionTaken,
+        params.detail,
+        params.actorEmail || null
+      );
+      // Keep audit table compact (latest 200 entries)
+      db.prepare(
+        `DELETE FROM Angel_IP_Verification_Audit_Log
+         WHERE id NOT IN (
+           SELECT id FROM Angel_IP_Verification_Audit_Log ORDER BY created_at DESC LIMIT 200
+         )`
+      ).run();
+    } catch {
+      // Non-fatal audit write failure
+    }
+  }
+
+  public getRecentIpVerificationAuditLog(limit = 20): AngelIpVerificationAuditEntry[] {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const rows = db
+        .prepare(
+          `SELECT id, created_at, event_type, endpoint, active_ip, approved_ips_json, matched, action_taken, detail, actor_email
+           FROM Angel_IP_Verification_Audit_Log
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(safeLimit) as Array<{
+        id: string;
+        created_at: string;
+        event_type: string;
+        endpoint: string | null;
+        active_ip: string | null;
+        approved_ips_json: string;
+        matched: number;
+        action_taken: string;
+        detail: string;
+        actor_email: string | null;
+      }>;
+      return rows.map((r) => {
+        let parsedIps: string[] = [...this.approvedOutboundIps];
+        try {
+          const arr = JSON.parse(r.approved_ips_json);
+          if (Array.isArray(arr) && arr.length > 0) {
+            parsedIps = arr.map((x) => String(x));
+          }
+        } catch {
+          // Use current approved list
+        }
+        return {
+          id: r.id,
+          timestamp: r.created_at,
+          eventType: r.event_type,
+          endpoint: r.endpoint || null,
+          activeIp: r.active_ip || null,
+          approvedIps: parsedIps,
+          matched: Boolean(r.matched),
+          actionTaken:
+            r.action_taken === 'ALLOWED' ||
+            r.action_taken === 'BLOCKED' ||
+            r.action_taken === 'VERIFIED' ||
+            r.action_taken === 'ALERT'
+              ? r.action_taken
+              : r.matched
+              ? 'VERIFIED'
+              : 'BLOCKED',
+          detail: r.detail,
+          actorEmail: r.actor_email || null,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  private loadPersistedStaticIpConfig(): void {
+    try {
+      this.ensureStaticIpConfigTable();
+      const db = getDb();
+      const nowIso = new Date().toISOString();
+      const row = db
+        .prepare(
+          'SELECT primary_ip, secondary_ip, approved_ips_json, ip_lock_enforced, proxy_url_encrypted, updated_by FROM Angel_Static_IP_Config WHERE id = ?'
+        )
+        .get('global') as
+        | {
+            primary_ip?: string | null;
+            secondary_ip?: string | null;
+            approved_ips_json?: string | null;
+            ip_lock_enforced?: number | null;
+            proxy_url_encrypted?: string | null;
+            updated_by?: string | null;
+          }
+        | undefined;
+
+      // Clear any legacy auto-detected dynamic IP or legacy 3-IP system restriction rows
+      const UNFIXED_LEGACY_IPS = new Set(['34.34.244.89', '34.34.244.47', '34.34.244.155']);
+      const isLegacyOrDynamicAutoRow =
+        Boolean(row?.updated_by === 'SYSTEM_PERMANENT_LOCK') ||
+        Boolean(row?.updated_by === 'DYNAMIC_IP_AUTO_DETECT') ||
+        (Boolean(row?.primary_ip) && UNFIXED_LEGACY_IPS.has(String(row?.primary_ip).trim()));
+
+      if (isLegacyOrDynamicAutoRow && row) {
+        db.prepare(
+          `UPDATE Angel_Static_IP_Config
+           SET primary_ip = '',
+               secondary_ip = NULL,
+               approved_ips_json = '[]',
+               ip_lock_enforced = 1,
+               updated_by = 'PERMANENT_STATIC_IP_POLICY',
+               updated_at = ?
+           WHERE id = 'global'`
+        ).run(nowIso);
+      }
+
+      // Priority 1: Cloud Run / Infrastructure environment variable (preserved across every redeploy, restart & scale event)
+      const envReserved = this.getEnvReservedStaticIp();
+      if (envReserved) {
+        this.persistedPrimaryIp = envReserved;
+        this.persistedSecondaryIp = null;
+        this.approvedOutboundIps = [envReserved];
+        this.ipLockEnforced = true;
+      } else if (
+        row &&
+        !isLegacyOrDynamicAutoRow &&
+        Boolean(row.ip_lock_enforced) &&
+        row.primary_ip &&
+        this.isValidIpv4(row.primary_ip)
+      ) {
+        // Priority 2: Explicitly Admin-locked single reserved IPv4 stored in SQLite
+        const adminIp = row.primary_ip.trim();
+        this.persistedPrimaryIp = adminIp;
+        this.persistedSecondaryIp = null;
+        this.approvedOutboundIps = [adminIp];
+        this.ipLockEnforced = true;
+      } else {
+        // Strict fail-closed: no reserved static IP configured yet; live orders stay blocked until configured & verified
+        this.persistedPrimaryIp = null;
+        this.persistedSecondaryIp = null;
+        this.approvedOutboundIps = [];
+        this.ipLockEnforced = true;
+      }
+
+      if (row?.proxy_url_encrypted) {
+        try {
+          const decrypted = decryptSensitivePayload(row.proxy_url_encrypted);
+          if (this.parseAndValidateProxyUrl(decrypted)) {
+            this.persistedProxyUrl = decrypted.trim();
+          }
+        } catch {
+          this.persistedProxyUrl = null;
+        }
+      }
+
+      // Hydrate previous/last-known outbound IP across restarts from SQLite IP history
+      const latestHist = db
+        .prepare(
+          `SELECT old_ip, new_ip, changed_at
+           FROM Angel_Outbound_IP_History
+           ORDER BY changed_at DESC
+           LIMIT 1`
+        )
+        .get() as { old_ip?: string | null; new_ip?: string | null; changed_at?: string | null } | undefined;
+      if (latestHist?.new_ip && this.isValidIpv4(latestHist.new_ip)) {
+        this.lastKnownPersistedIp = latestHist.new_ip;
+        if (latestHist.old_ip && this.isValidIpv4(latestHist.old_ip)) {
+          this.previousPublicIp = latestHist.old_ip;
+        }
+        if (latestHist.changed_at) {
+          const parsedChangeMs = Date.parse(latestHist.changed_at);
+          if (Number.isFinite(parsedChangeMs) && parsedChangeMs > 0) {
+            this.lastIpChangeAt = parsedChangeMs;
+          }
+        }
+      }
+
+      // Hydrate last successful verification timestamp from audit log across restarts
+      const lastOk = db
+        .prepare(
+          `SELECT created_at FROM Angel_IP_Verification_Audit_Log
+           WHERE matched = 1
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+        .get() as { created_at?: string } | undefined;
+      if (lastOk?.created_at) {
+        const parsedMs = Date.parse(lastOk.created_at);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          this.lastSuccessfulIpVerificationAt = parsedMs;
+        }
+      }
+    } catch {
+      this.approvedOutboundIps = [];
+      this.ipLockEnforced = true;
+      this.persistedPrimaryIp = null;
+      this.persistedSecondaryIp = null;
+    }
+  }
+
+  public getApprovedOutboundIps(): string[] {
+    return [...this.approvedOutboundIps];
+  }
+
+  public async updateStaticProxyConfig(params: {
+    proxyUrl?: string | null;
+    clearProxy?: boolean;
+    actorEmail?: string;
+  }): Promise<AngelApiConnectivityStatus> {
+    this.ensureStaticIpConfigTable();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+
+    if (params.clearProxy) {
+      this.persistedProxyUrl = null;
+      db.prepare(
+        `UPDATE Angel_Static_IP_Config
+         SET proxy_url_encrypted = NULL, updated_by = ?, updated_at = ?
+         WHERE id = 'global'`
+      ).run(params.actorEmail || 'admin', nowIso);
+      this.recordIpVerificationAudit({
+        eventType: 'STATIC_PROXY_CLEARED',
+        activeIp: this.detectedPublicIp,
+        matched: true,
+        actionTaken: 'VERIFIED',
+        detail: 'Administrator cleared Static Egress Proxy; re-verifying direct live outbound IP.',
+        actorEmail: params.actorEmail || 'admin',
+      });
+      return this.verifyStaticOutboundIp(true);
+    }
+
+    const rawUrl = String(params.proxyUrl || '').trim();
+    const parsedProxy = this.parseAndValidateProxyUrl(rawUrl);
+    if (!parsedProxy) {
+      throw new Error(
+        'Invalid Static Egress Proxy URL. Enter a public http:// or https:// proxy URL (e.g., http://username:password@static-proxy-host:8080).'
+      );
+    }
+
+    // Live-test the candidate Static Proxy BEFORE saving
+    const endpoints = ['https://api.ipify.org?format=json', 'https://ifconfig.me/ip'];
+    let verifiedStaticIp: string | null = null;
+    let lastErr = '';
+    for (const endpoint of endpoints) {
+      try {
+        const res = await this.httpRequestThroughOptionalProxy(
+          endpoint,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json, text/plain' },
+            timeoutMs: 6000,
+          },
+          true,
+          parsedProxy
+        );
+        if (!res.ok) {
+          lastErr = `Proxy test returned HTTP ${res.status}`;
+          continue;
+        }
+        const raw = res.rawText.trim();
+        let candidate = raw;
+        if (raw.startsWith('{')) {
+          try {
+            candidate = String(JSON.parse(raw)?.ip || '').trim();
+          } catch {
+            candidate = '';
+          }
+        }
+        if (this.isValidIpv4(candidate)) {
+          verifiedStaticIp = candidate;
+          break;
+        }
+        lastErr = 'Proxy did not return a valid public IPv4 address';
+      } catch (err: any) {
+        lastErr = err?.message || 'Unable to connect through Static Egress Proxy';
+      }
+    }
+
+    if (!verifiedStaticIp) {
+      throw new Error(
+        `Static Egress Proxy verification failed (${lastErr || 'connection error'}). Check host, port, and proxy credentials and try again.`
+      );
+    }
+
+    const existingReserved = this.getReservedStaticIpInfo().ip;
+    if (existingReserved && existingReserved !== verifiedStaticIp) {
+      throw new Error(
+        `Static Egress Proxy outbound IP (${verifiedStaticIp}) does not match permanently reserved Static IPv4 (${existingReserved}). Profit Bull will not automatically switch IPs.`
+      );
+    }
+
+    const encryptedProxy = encryptSensitivePayload(rawUrl);
+    const persistedPrimaryValue = existingReserved || '';
+    db.prepare(
+      `INSERT INTO Angel_Static_IP_Config
+       (id, primary_ip, secondary_ip, approved_ips_json, ip_lock_enforced, proxy_url_encrypted, updated_by, updated_at)
+       VALUES ('global', ?, NULL, ?, 1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         proxy_url_encrypted = excluded.proxy_url_encrypted,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).run(
+      persistedPrimaryValue,
+      JSON.stringify(this.approvedOutboundIps),
+      encryptedProxy,
+      params.actorEmail || 'admin',
+      nowIso
+    );
+
+    this.persistedProxyUrl = rawUrl;
+    this.recordIpVerificationAudit({
+      eventType: 'STATIC_PROXY_CONNECTED',
+      activeIp: verifiedStaticIp,
+      matched: Boolean(existingReserved && existingReserved === verifiedStaticIp),
+      actionTaken: existingReserved && existingReserved === verifiedStaticIp ? 'VERIFIED' : 'ALERT',
+      detail: `Connected Static Egress Proxy (${this.getMaskedProxyUrl()}) with live outbound IP ${verifiedStaticIp}.`,
+      actorEmail: params.actorEmail || 'admin',
+    });
+
+    console.log(
+      `[Angel Static Proxy] Connected outbound Static IP ${verifiedStaticIp} via ${this.getMaskedProxyUrl()}.`
+    );
+    return this.verifyStaticOutboundIp(true);
+  }
+
+  private getEnvReservedStaticIp(): string | null {
+    const candidates = [
+      process.env.ANGEL_RESERVED_STATIC_IP,
+      process.env.ANGEL_REGISTERED_STATIC_IP,
+      process.env.ANGEL_PUBLIC_IP,
+    ];
+    for (const raw of candidates) {
+      const trimmed = String(raw || '').trim();
+      if (this.isValidIpv4(trimmed)) {
+        return trimmed;
+      }
+    }
+    return null;
+  }
+
+  public getReservedStaticIpInfo(): {
+    ip: string | null;
+    source: 'ENV' | 'ADMIN_DB' | 'UNCONFIGURED';
+  } {
+    const envIp = this.getEnvReservedStaticIp();
+    if (envIp) {
+      return { ip: envIp, source: 'ENV' };
+    }
+    if (this.persistedPrimaryIp && this.isValidIpv4(this.persistedPrimaryIp)) {
+      return { ip: this.persistedPrimaryIp, source: 'ADMIN_DB' };
+    }
+    return { ip: null, source: 'UNCONFIGURED' };
+  }
+
+  public getRegisteredPrimaryIp(): string {
+    return this.getReservedStaticIpInfo().ip || '';
+  }
+
+  public getRegisteredSecondaryIp(): string | null {
+    return null;
+  }
+
+  public isIpRegistered(ip?: string | null): boolean {
+    if (!ip || !this.isValidIpv4(ip)) return false;
+    const reserved = this.getReservedStaticIpInfo().ip;
+    if (!reserved) return false;
+    return ip.trim() === reserved;
+  }
+
+  /**
+   * Explicit Administrator-only control for setting or clearing the single permanently reserved Static External IPv4.
+   * Profit Bull NEVER automatically allocates or switches to another outbound IP.
+   */
+  public async updateRegisteredStaticIps(params: {
+    reservedStaticIp?: string | null;
+    approvedIps?: string[];
+    primaryIp?: string | null;
+    secondaryIp?: string | null;
+    useCurrentOutgoingIp?: boolean;
+    clearFixedIps?: boolean;
+    explicitAdminAuthorization?: boolean;
+    actorEmail?: string;
+  }): Promise<AngelApiConnectivityStatus> {
+    if (!params.explicitAdminAuthorization) {
+      throw new Error(
+        'Explicit administrator authorization is required to modify the permanently reserved Static Outbound IP.'
+      );
+    }
+
+    this.ensureStaticIpConfigTable();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+
+    if (params.clearFixedIps) {
+      const envIp = this.getEnvReservedStaticIp();
+      if (envIp) {
+        throw new Error(
+          `Reserved Static IP ${envIp} is locked via server environment variable (ANGEL_RESERVED_STATIC_IP). Update Cloud Run deployment configuration to change it.`
+        );
+      }
+      this.approvedOutboundIps = [];
+      this.ipLockEnforced = true;
+      this.persistedPrimaryIp = null;
+      this.persistedSecondaryIp = null;
+      this.ipCircuitBreakerTripped = true;
+      this.staticIpVerificationStatus = 'MISMATCH';
+      this.ipMismatchErrorDetails =
+        'PERMANENT STATIC IP NOT CONFIGURED: Reserved static IP was cleared by Admin. Live order placement is blocked until a permanently reserved Google Cloud Static IPv4 is configured and verified.';
+      db.prepare(
+        `INSERT INTO Angel_Static_IP_Config
+         (id, primary_ip, secondary_ip, approved_ips_json, ip_lock_enforced, updated_by, updated_at)
+         VALUES ('global', '', NULL, '[]', 1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           primary_ip = '',
+           secondary_ip = NULL,
+           approved_ips_json = '[]',
+           ip_lock_enforced = 1,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`
+      ).run(params.actorEmail || 'admin', nowIso);
+
+      this.recordIpVerificationAudit({
+        eventType: 'RESERVED_STATIC_IP_CLEARED',
+        activeIp: this.detectedPublicIp,
+        matched: false,
+        actionTaken: 'BLOCKED',
+        detail: `Admin (${params.actorEmail || 'admin'}) cleared reserved static IP; live order placement is blocked fail-closed until a reserved IP is locked.`,
+        actorEmail: params.actorEmail || 'admin',
+      });
+      return this.verifyStaticOutboundIp(true);
+    }
+
+    if (params.useCurrentOutgoingIp) {
+      throw new Error(
+        'Automatic switching to dynamic outbound IP is disabled. Enter the exact Google Cloud reserved Static External IPv4 explicitly.'
+      );
+    }
+
+    const rawSingleIp =
+      (typeof params.reservedStaticIp === 'string' && params.reservedStaticIp.trim()) ||
+      (typeof params.primaryIp === 'string' && params.primaryIp.trim()) ||
+      (Array.isArray(params.approvedIps) && params.approvedIps.length === 1
+        ? String(params.approvedIps[0] || '').trim()
+        : '');
+
+    if (!rawSingleIp || !this.isValidIpv4(rawSingleIp)) {
+      throw new Error(
+        'Provide exactly ONE valid Google Cloud reserved Static External IPv4 address (e.g., 34.131.xx.xx).'
+      );
+    }
+
+    const envIp = this.getEnvReservedStaticIp();
+    if (envIp && envIp !== rawSingleIp) {
+      throw new Error(
+        `Server environment variable ANGEL_RESERVED_STATIC_IP is locked to ${envIp}. Update your Cloud Run deployment environment variable to change the reserved IP.`
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO Angel_Static_IP_Config
+       (id, primary_ip, secondary_ip, approved_ips_json, ip_lock_enforced, updated_by, updated_at)
+       VALUES ('global', ?, NULL, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         primary_ip = excluded.primary_ip,
+         secondary_ip = NULL,
+         approved_ips_json = excluded.approved_ips_json,
+         ip_lock_enforced = 1,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).run(rawSingleIp, JSON.stringify([rawSingleIp]), params.actorEmail || 'admin', nowIso);
+
+    this.approvedOutboundIps = [rawSingleIp];
+    this.ipLockEnforced = true;
+    this.persistedPrimaryIp = rawSingleIp;
+    this.persistedSecondaryIp = null;
+    this.lastRejectedIp = null;
+
+    this.recordIpVerificationAudit({
+      eventType: 'ADMIN_RESERVED_STATIC_IP_LOCKED',
+      activeIp: this.detectedPublicIp,
+      matched: this.detectedPublicIp === rawSingleIp,
+      actionTaken: 'ALERT',
+      detail: `Admin (${params.actorEmail || 'admin'}) locked single permanent reserved Static IPv4 to ${rawSingleIp}.`,
+      actorEmail: params.actorEmail || 'admin',
+    });
+    return this.verifyStaticOutboundIp(true);
+  }
+
+  public getEffectivePublicIp(): string {
+    if (this.isValidIpv4(this.detectedPublicIp)) {
+      return this.detectedPublicIp!;
+    }
+    return this.getRegisteredPrimaryIp() || '127.0.0.1';
+  }
+
+  public isStaticIpVerified(): boolean {
+    if (this.ipCircuitBreakerTripped) return false;
+    const reserved = this.getReservedStaticIpInfo().ip;
+    if (!reserved) return false;
+    return Boolean(
+      this.staticIpVerificationStatus === 'VERIFIED' &&
+        this.isValidIpv4(this.detectedPublicIp) &&
+        this.detectedPublicIp === reserved
+    );
+  }
+
+  private markOutboundIpAcceptedByBroker(): void {
+    const reserved = this.getReservedStaticIpInfo().ip;
+    if (!reserved || !this.detectedPublicIp || this.detectedPublicIp !== reserved) {
+      // Never mark verified if the active outbound IP does not match the permanently reserved static IP
+      this.ipCircuitBreakerTripped = true;
+      this.staticIpVerificationStatus = 'MISMATCH';
+      return;
+    }
+    this.ipCircuitBreakerTripped = false;
+    this.lastRejectedIp = null;
+    this.ipMismatchErrorDetails = null;
+    this.staticIpVerificationStatus = 'VERIFIED';
+    this.lastSuccessfulIpVerificationAt = Date.now();
+  }
+
+  /**
+   * STRICT FAIL-CLOSED PRE-ORDER STATIC IP GATE:
+   * Called before EVERY Angel One SmartAPI BUY, SELL, MODIFY, CANCEL, and SQUARE-OFF request.
+   * Live order placement is permitted ONLY when a single reserved Static External IPv4 is configured
+   * AND the backend's live verified outbound IP matches it byte-for-byte.
+   * Never falls back to Google's shared dynamic outbound IP pool.
+   */
+  public async verifyApprovedOutboundIpForOrder(params: {
+    actionLabel: string;
+    endpoint: string;
+    symbol?: string;
+    actorEmail?: string | null;
+  }): Promise<{
+    allowed: boolean;
+    activeIp: string | null;
+    approvedIps: string[];
+    errorCode?: string;
+    message?: string;
+  }> {
+    const stale =
+      !this.isValidIpv4(this.detectedPublicIp) ||
+      Date.now() - this.detectedPublicIpAt > 60_000 ||
+      this.staticIpVerificationStatus === 'PENDING';
+    if (stale) {
+      await this.verifyStaticOutboundIp(true).catch(() => null);
+    }
+
+    const activeIp = this.detectedPublicIp;
+    const reservedIp = this.getReservedStaticIpInfo().ip;
+    const approvedIps = reservedIp ? [reservedIp] : [];
+
+    if (!reservedIp) {
+      this.ipCircuitBreakerTripped = true;
+      this.staticIpVerificationStatus = 'MISMATCH';
+      const blockMsg =
+        `PERMANENT STATIC IP NOT CONFIGURED: No reserved Google Cloud Static External IPv4 is locked. ` +
+        `Live Angel One ${params.actionLabel}${params.symbol ? ` for ${params.symbol}` : ''} was BLOCKED (active egress ${activeIp || 'unknown'} is unverified shared/dynamic IP).`;
+      this.ipMismatchErrorDetails = blockMsg;
+      this.recordIpVerificationAudit({
+        eventType: `ORDER_API_${params.actionLabel}`,
+        endpoint: params.endpoint,
+        activeIp,
+        matched: false,
+        actionTaken: 'BLOCKED',
+        detail: blockMsg,
+        actorEmail: params.actorEmail || null,
+      });
+      console.error(`[Angel Static IP Gate] BLOCKED ${params.actionLabel}: ${blockMsg}`);
+      return {
+        allowed: false,
+        activeIp,
+        approvedIps,
+        errorCode: 'STATIC_IP_UNCONFIGURED',
+        message: blockMsg,
+      };
+    }
+
+    const matched = this.isStaticIpVerified();
+    if (matched && activeIp && activeIp === reservedIp) {
+      this.recordIpVerificationAudit({
+        eventType: `ORDER_API_${params.actionLabel}`,
+        endpoint: params.endpoint,
+        activeIp,
+        matched: true,
+        actionTaken: 'ALLOWED',
+        detail: `${params.actionLabel}${params.symbol ? ` (${params.symbol})` : ''} authorized via permanently reserved Static IP ${activeIp}.`,
+        actorEmail: params.actorEmail || null,
+      });
+      return {
+        allowed: true,
+        activeIp,
+        approvedIps,
+      };
+    }
+
+    this.ipCircuitBreakerTripped = true;
+    this.staticIpVerificationStatus = 'MISMATCH';
+    const blockMsg =
+      this.ipMismatchErrorDetails ||
+      `STATIC IP VERIFICATION FAILED: Backend outbound IP (${activeIp || 'unverified'}) does not match permanently reserved Static IP (${reservedIp}). ` +
+        `Angel One ${params.actionLabel}${params.symbol ? ` for ${params.symbol}` : ''} was BLOCKED immediately. Profit Bull will NOT auto-switch IPs.`;
+    this.ipMismatchErrorDetails = blockMsg;
+
+    this.recordIpVerificationAudit({
+      eventType: `ORDER_API_${params.actionLabel}`,
+      endpoint: params.endpoint,
+      activeIp,
+      matched: false,
+      actionTaken: 'BLOCKED',
+      detail: blockMsg,
+      actorEmail: params.actorEmail || null,
+    });
+
+    console.error(`[Angel Static IP Gate] BLOCKED ${params.actionLabel}: ${blockMsg}`);
+    return {
+      allowed: false,
+      activeIp,
+      approvedIps,
+      errorCode: 'STATIC_IP_MISMATCH',
+      message: blockMsg,
+    };
+  }
+
+  public extractUnregisteredIp(text?: string | null): string | null {
+    if (!text) return null;
+    const explicitMatch = text.match(
+      /\b((?:\d{1,3}\.){3}\d{1,3})\b[^.\n]*not\s+a\s+registered\s+ip/i
+    );
+    if (explicitMatch && this.isValidIpv4(explicitMatch[1])) {
+      return explicitMatch[1];
+    }
+    if (/not\s+a\s+registered\s+ip|check\s+your\s+registered\s+ip|unregistered\s+ip|ip\s+not\s+whitelisted/i.test(text)) {
+      const anyIp = text.match(/\b((?:\d{1,3}\.){3}\d{1,3})\b/);
+      if (anyIp && this.isValidIpv4(anyIp[1])) return anyIp[1];
+      return this.detectedPublicIp || this.getEffectivePublicIp();
+    }
+    return null;
+  }
+
+  public isUnregisteredIpError(text?: string | null): boolean {
+    if (!text) return false;
+    return /not\s+a\s+registered\s+ip|check\s+your\s+registered\s+ip|unregistered\s+ip|ip\s+not\s+whitelisted|static_ip_mismatch|unapproved\s+outbound\s+ip/i.test(
+      text
+    );
+  }
+
+  public formatUnregisteredIpMessage(rawMessage: string, fallbackIp?: string | null): string {
+    const actualIp =
+      this.extractUnregisteredIp(rawMessage) ||
+      fallbackIp ||
+      this.detectedPublicIp ||
+      null;
+    this.ipCircuitBreakerTripped = true;
+    this.staticIpVerificationStatus = 'MISMATCH';
+    this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+    this.autoReconnectStatus = 'AWAITING_IP_WHITELIST';
+    if (actualIp && this.isValidIpv4(actualIp)) {
+      this.lastRejectedIp = actualIp;
+      this.pendingApprovalIp = actualIp;
+      if (this.detectedPublicIp && this.detectedPublicIp !== actualIp) {
+        this.previousPublicIp = this.detectedPublicIp;
+        this.lastIpChangeAt = Date.now();
+      }
+      this.detectedPublicIp = actualIp;
+      this.detectedPublicIpAt = Date.now();
+      const detail = `Angel One SmartAPI rejected outbound IP ${actualIp} ("${rawMessage.trim()}"). Automated orders halted. Whitelist ${actualIp} in Angel One SmartAPI Portal (smartapi.angelbroking.com → My Apps → Edit App) and click "Approve New IP & Reconnect" in Admin Monitor.`;
+      this.ipMismatchErrorDetails = detail;
+      this.lastAutoReconnectDetail = detail;
+      this.recordIpVerificationAudit({
+        eventType: 'BROKER_IP_REJECTION',
+        activeIp: actualIp,
+        matched: false,
+        actionTaken: 'BLOCKED',
+        detail,
+      });
+      this.recordApiErrorLog({
+        operation: 'SMARTAPI_IP_WHITELIST',
+        endpoint: SMARTAPI_PLACE_ORDER_URL,
+        activeIp: actualIp,
+        errorCode: 'IP_NOT_WHITELISTED',
+        message: rawMessage.trim(),
+        recoveryAction: 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL',
+      });
+      this.updateLatestIpHistoryForIp(actualIp, {
+        connectionStatus: 'AWAITING_WHITELIST',
+        recoveryStatus: 'AWAITING_ADMIN_APPROVAL',
+        approvalStatus: 'PENDING_ADMIN_APPROVAL',
+        detail,
+      });
+      return detail;
+    }
+    const fallbackDetail = `Angel One SmartAPI rejected outbound IP ("${rawMessage.trim()}"). Automated orders halted until Admin approves active IP in SmartAPI Portal.`;
+    this.ipMismatchErrorDetails = fallbackDetail;
+    this.lastAutoReconnectDetail = fallbackDetail;
+    this.recordIpVerificationAudit({
+      eventType: 'BROKER_IP_REJECTION',
+      activeIp: this.detectedPublicIp,
+      matched: false,
+      actionTaken: 'BLOCKED',
+      detail: fallbackDetail,
+    });
+    this.recordApiErrorLog({
+      operation: 'SMARTAPI_IP_WHITELIST',
+      endpoint: SMARTAPI_PLACE_ORDER_URL,
+      activeIp: this.detectedPublicIp,
+      errorCode: 'IP_NOT_WHITELISTED',
+      message: rawMessage.trim(),
+      recoveryAction: 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL',
+    });
+    return fallbackDetail;
+  }
+
+  /**
+   * Verifies actual HTTPS network reachability to Angel One SmartAPI over the exact same outbound route.
+   */
+  public async verifyAngelNetworkReachability(): Promise<{
+    reachable: boolean;
+    httpStatus: number | null;
+    latencyMs: number;
+    detail: string;
+  }> {
+    const start = Date.now();
+    try {
+      const res = await this.httpRequestThroughOptionalProxy(
+        'https://apiconnect.angelone.in/',
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json, text/html' },
+          timeoutMs: 4500,
+        },
+        true
+      );
+      const latencyMs = Date.now() - start;
+      // Any HTTP response (even 403/404 from Angel One edge) confirms TCP+TLS network path is live
+      const reachable = res.status > 0;
+      this.lastEdgeReachable = reachable;
+      this.lastEdgeLatencyMs = latencyMs;
+      return {
+        reachable,
+        httpStatus: res.status,
+        latencyMs,
+        detail: reachable
+          ? `Angel One SmartAPI edge reachable (HTTP ${res.status}, ${latencyMs}ms) via ${this.detectedPublicIp || 'active egress'}.`
+          : `Angel One SmartAPI edge unreachable after ${latencyMs}ms.`,
+      };
+    } catch (err: any) {
+      const latencyMs = Date.now() - start;
+      this.lastEdgeReachable = false;
+      this.lastEdgeLatencyMs = latencyMs;
+      return {
+        reachable: false,
+        httpStatus: null,
+        latencyMs,
+        detail: `Network connectivity check to apiconnect.angelone.in failed (${err?.message || 'timeout'}, ${latencyMs}ms).`,
+      };
+    }
+  }
+
+  /**
+   * 5-STEP AUTOMATIC SMARTAPI RECOVERY PIPELINE:
+   * 1. Detect connection failure or outbound IP change
+   * 2. Probe current public outbound egress IP
+   * 3. Verify HTTPS network connectivity to Angel One SmartAPI
+   * 4. Re-establish SmartAPI connection (Admin + persisted subscriber sessions)
+   * 5. Verify authentication & API health (RMS / profile check)
+   * Never bypasses Angel One IP whitelisting — if broker rejects new IP, stops auto orders & alerts Admin.
+   */
+  public async recoverSmartApiConnectivity(
+    reason: string = 'AUTOMATIC_RECOVERY',
+    options?: { adminApproved?: boolean; actorEmail?: string | null; skipIpProbe?: boolean }
+  ): Promise<AngelApiConnectivityStatus> {
+    if (this.recoveryInFlight) {
+      return this.recoveryInFlight;
+    }
+
+    const executeRecovery = async (): Promise<AngelApiConnectivityStatus> => {
+      const nowIso = new Date().toISOString();
+      this.autoReconnectStatus = 'RECONNECTING';
+      this.autoReconnectAttempts += 1;
+      this.lastAutoReconnectAt = Date.now();
+      this.lastAutoReconnectDetail = `Step 1/5: Recovery triggered (${reason})...`;
+
+      try {
+        // Step 2: Check current public outbound egress IP
+        if (!options?.skipIpProbe) {
+          await this.verifyStaticOutboundIp(true, { suppressAutoRecover: true });
+        }
+        const activeIp = this.detectedPublicIp;
+
+        // Step 3: Verify network connectivity to Angel One SmartAPI
+        this.lastAutoReconnectDetail = `Step 3/5: Verifying HTTPS connectivity to apiconnect.angelone.in via ${activeIp || 'egress'}...`;
+        const netCheck = await this.verifyAngelNetworkReachability();
+        if (!netCheck.reachable) {
+          this.autoReconnectStatus = 'FAILED';
+          this.lastAutoReconnectDetail = netCheck.detail;
+          this.recordApiErrorLog({
+            operation: `AUTO_RECOVERY_${reason}`,
+            endpoint: 'https://apiconnect.angelone.in/',
+            activeIp,
+            errorCode: 'NETWORK_UNREACHABLE',
+            message: netCheck.detail,
+            recoveryAction: 'RETRY_ON_NEXT_MONITOR_CYCLE',
+          });
+          if (activeIp) {
+            this.updateLatestIpHistoryForIp(activeIp, {
+              connectionStatus: 'FAILED',
+              recoveryStatus: 'FAILED',
+              detail: netCheck.detail,
+            });
+          }
+          return this.getConnectivityStatus();
+        }
+
+        // Step 4: Re-establish SmartAPI connection (Admin session + active subscriber sessions)
+        this.lastAutoReconnectDetail = `Step 4/5: Re-establishing SmartAPI session via ${activeIp || 'active IP'}...`;
+        let ipRejectedDuringReconnect = false;
+        let reconnectErrorMessage: string | null = null;
+        let anySessionVerified = false;
+
+        if (this.apiKey && this.clientCode && this.mpin && this.totpSecret) {
+          const refreshed = this.refreshToken
+            ? await this.refreshAccessToken(undefined).catch(() => false)
+            : false;
+          if (!refreshed) {
+            const relogin = await this.connect({
+              apiKey: this.apiKey,
+              clientCode: this.clientCode,
+              mpin: this.mpin,
+              totpSecret: this.totpSecret,
+            });
+            if (!relogin.success) {
+              reconnectErrorMessage = relogin.message;
+              if (this.isUnregisteredIpError(relogin.message) || relogin.data?.unregisteredIp) {
+                ipRejectedDuringReconnect = true;
+              }
+            }
+          }
+        }
+
+        // Also re-verify / reconnect any persisted subscriber sessions
+        const subEmails = Array.from(this.subscriberSessions.keys());
+        for (const subEmail of subEmails) {
+          try {
+            const ok = await this.ensureSubscriberSessionLive(subEmail);
+            if (ok) anySessionVerified = true;
+          } catch (subErr: any) {
+            const subMsg = subErr?.message || '';
+            if (this.isUnregisteredIpError(subMsg)) {
+              ipRejectedDuringReconnect = true;
+              reconnectErrorMessage = subMsg;
+            }
+          }
+        }
+
+        if (ipRejectedDuringReconnect) {
+          this.autoReconnectStatus = 'AWAITING_IP_WHITELIST';
+          this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+          this.ipCircuitBreakerTripped = true;
+          this.staticIpVerificationStatus = 'MISMATCH';
+          if (activeIp) this.pendingApprovalIp = activeIp;
+          this.lastAutoReconnectDetail =
+            reconnectErrorMessage ||
+            `Angel One rejected active outbound IP ${activeIp}. Whitelist it in SmartAPI Portal and click Approve New IP & Reconnect.`;
+          return this.getConnectivityStatus();
+        }
+
+        // Step 5: Verify authentication and API health (RMS balance check on live session)
+        this.lastAutoReconnectDetail = `Step 5/5: Verifying SmartAPI authentication & API health via ${activeIp || 'active IP'}...`;
+        if (this.hasVerifiedLiveSession()) {
+          const rms = await this.fetchRMSBalance();
+          if (rms.fetched) {
+            anySessionVerified = true;
+          } else if (
+            this.ipCircuitBreakerTripped ||
+            this.isUnregisteredIpError(this.ipMismatchErrorDetails) ||
+            this.isUnregisteredIpError(this.lastAuthError)
+          ) {
+            this.autoReconnectStatus = 'AWAITING_IP_WHITELIST';
+            this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+            this.ipCircuitBreakerTripped = true;
+            this.staticIpVerificationStatus = 'MISMATCH';
+            if (activeIp) this.pendingApprovalIp = activeIp;
+            this.lastAutoReconnectDetail =
+              this.ipMismatchErrorDetails ||
+              this.lastAuthError ||
+              `Angel One SmartAPI rejected outbound IP ${activeIp}. Whitelist it in SmartAPI Portal and click Approve New IP & Reconnect.`;
+            return this.getConnectivityStatus();
+          } else {
+            reconnectErrorMessage =
+              this.lastAuthError || 'SmartAPI RMS health check did not return a verified balance response.';
+          }
+        }
+
+        if (anySessionVerified || this.hasVerifiedLiveSession()) {
+          this.lastSuccessfulApiConnectionAt = Date.now();
+          this.markOutboundIpAcceptedByBroker();
+          this.pendingApprovalIp = null;
+          this.autoReconnectStatus = 'RECOVERED';
+          this.ipChangeDetectionStatus =
+            this.previousPublicIp && activeIp && this.previousPublicIp !== activeIp
+              ? 'IP_CHANGED_AUTO_RECOVERED'
+              : 'STABLE';
+          this.lastAutoReconnectDetail = `Verified SmartAPI session & network health over outbound IP ${activeIp} (${netCheck.latencyMs}ms).`;
+          if (activeIp) {
+            this.updateLatestIpHistoryForIp(activeIp, {
+              connectionStatus: 'CONNECTED',
+              recoveryStatus: 'AUTO_RECOVERED',
+              approvalStatus: options?.adminApproved ? 'APPROVED_BY_ADMIN' : 'AUTO_ACTIVE',
+              detail: this.lastAutoReconnectDetail,
+              approvedBy: options?.adminApproved ? options.actorEmail || 'admin' : null,
+              approvedAt: options?.adminApproved ? nowIso : null,
+            });
+          }
+          this.recordIpVerificationAudit({
+            eventType: options?.adminApproved ? 'ADMIN_IP_APPROVED_RECONNECTED' : `AUTO_RECOVERY_${reason}`,
+            activeIp,
+            matched: true,
+            actionTaken: 'VERIFIED',
+            detail: this.lastAutoReconnectDetail,
+            actorEmail: options?.actorEmail || null,
+          });
+        } else if (reconnectErrorMessage) {
+          this.autoReconnectStatus = 'FAILED';
+          this.lastAutoReconnectDetail = `Network OK (${netCheck.latencyMs}ms), but SmartAPI auth failed: ${reconnectErrorMessage}`;
+          this.recordApiErrorLog({
+            operation: `AUTO_RECOVERY_${reason}`,
+            endpoint: SMARTAPI_LOGIN_URL,
+            activeIp,
+            errorCode: 'RECONNECT_AUTH_FAILED',
+            message: reconnectErrorMessage,
+            recoveryAction: 'AWAITING_CREDENTIALS_OR_RETRY',
+          });
+          if (activeIp) {
+            this.updateLatestIpHistoryForIp(activeIp, {
+              connectionStatus: 'FAILED',
+              recoveryStatus: 'FAILED',
+              detail: this.lastAutoReconnectDetail,
+            });
+          }
+        } else {
+          // Network reachable, check whether live outbound IP strictly matches the permanently reserved Static IP
+          const reservedCheck = this.getReservedStaticIpInfo().ip;
+          const strictIpMatched = Boolean(reservedCheck && activeIp && activeIp === reservedCheck);
+          if (strictIpMatched) {
+            this.autoReconnectStatus = 'RECOVERED';
+            this.pendingApprovalIp = null;
+            this.ipCircuitBreakerTripped = false;
+            this.lastRejectedIp = null;
+            this.ipMismatchErrorDetails = null;
+            this.staticIpVerificationStatus = 'VERIFIED';
+            this.ipChangeDetectionStatus = 'STABLE';
+            this.lastAutoReconnectDetail = `Reserved Static IP ${activeIp} & Angel One edge (${netCheck.latencyMs}ms) verified. Connect SmartAPI credentials to activate live orders.`;
+            if (activeIp) {
+              this.updateLatestIpHistoryForIp(activeIp, {
+                connectionStatus: 'DISCONNECTED',
+                recoveryStatus: 'AUTO_RECOVERED',
+                approvalStatus: options?.adminApproved ? 'APPROVED_BY_ADMIN' : 'AUTO_ACTIVE',
+                detail: this.lastAutoReconnectDetail,
+                approvedBy: options?.adminApproved ? options.actorEmail || 'admin' : null,
+                approvedAt: options?.adminApproved ? nowIso : null,
+              });
+            }
+          } else {
+            this.autoReconnectStatus = 'AWAITING_IP_WHITELIST';
+            this.ipCircuitBreakerTripped = true;
+            this.staticIpVerificationStatus = 'MISMATCH';
+            this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+            this.pendingApprovalIp = activeIp;
+            this.lastAutoReconnectDetail = reservedCheck
+              ? `Angel One edge reachable (${netCheck.latencyMs}ms), but outbound IP (${activeIp || 'unknown'}) does not match reserved Static IP (${reservedCheck}). Live orders remain BLOCKED.`
+              : `Angel One edge reachable (${netCheck.latencyMs}ms), but no permanent reserved Static IP is configured. Live orders remain BLOCKED.`;
+          }
+        }
+
+        return this.getConnectivityStatus();
+      } catch (err: any) {
+        const errMsg = err?.message || 'Unexpected SmartAPI recovery error';
+        this.autoReconnectStatus = 'FAILED';
+        this.lastAutoReconnectDetail = errMsg;
+        this.recordApiErrorLog({
+          operation: `AUTO_RECOVERY_${reason}`,
+          endpoint: SMARTAPI_LOGIN_URL,
+          activeIp: this.detectedPublicIp,
+          errorCode: 'RECOVERY_EXCEPTION',
+          message: errMsg,
+          recoveryAction: 'LOGGED_FOR_ADMIN',
+        });
+        return this.getConnectivityStatus();
+      }
+    };
+
+    this.recoveryInFlight = executeRecovery().finally(() => {
+      this.recoveryInFlight = null;
+    });
+    return this.recoveryInFlight;
+  }
+
+  /**
+   * Re-verifies the permanently reserved Static External IPv4 and reconnects SmartAPI.
+   * NEVER switches or bypasses the reserved IP: if the live outbound IP does not match the reserved IP,
+   * live order placement remains strictly blocked.
+   */
+  public async approveDynamicOutboundIp(params: {
+    actorEmail?: string | null;
+  }): Promise<AngelApiConnectivityStatus> {
+    const actor = params.actorEmail || 'admin';
+    this.lastRejectedIp = null;
+    const status = await this.recoverSmartApiConnectivity('ADMIN_STATIC_IP_REVERIFY', {
+      adminApproved: true,
+      actorEmail: actor,
+    });
+    return status;
+  }
+
+  /**
+   * Probes the server's real public outbound IPv4 (via Cloud NAT Direct VPC Egress or optional Static Proxy)
+   * and verifies an EXACT match against the single permanently reserved Static External IPv4.
+   * NEVER automatically allocates, rotates, or switches to another IP.
+   * Fails closed (blocks live orders) on missing reserved IP, probe timeout, or any IP mismatch.
+   */
+  public async verifyStaticOutboundIp(
+    forceRefresh = true,
+    _options?: { suppressAutoRecover?: boolean }
+  ): Promise<AngelApiConnectivityStatus> {
+    const TTL_MS = 45_000;
+    if (
+      !forceRefresh &&
+      this.detectedPublicIp &&
+      Date.now() - this.detectedPublicIpAt < TTL_MS &&
+      this.staticIpVerificationStatus !== 'PENDING'
+    ) {
+      return this.getConnectivityStatus();
+    }
+    if (this.publicIpDetectInFlight) {
+      return this.publicIpDetectInFlight;
+    }
+
+    const runProbe = async (): Promise<AngelApiConnectivityStatus> => {
+      const endpoints = [
+        { url: 'https://api.ipify.org?format=json', label: 'api.ipify.org' },
+        { url: 'https://ifconfig.me/ip', label: 'ifconfig.me' },
+        { url: 'https://icanhazip.com', label: 'icanhazip.com' },
+      ];
+      let measuredIp: string | null = null;
+      let probeSource: string | null = null;
+      let lastProbeErr: string | null = null;
+
+      for (const endpoint of endpoints) {
+        try {
+          const res = await this.httpRequestThroughOptionalProxy(
+            endpoint.url,
+            {
+              method: 'GET',
+              headers: { Accept: 'application/json, text/plain' },
+              timeoutMs: 4000,
+            },
+            true
+          );
+          if (!res.ok) {
+            lastProbeErr = `IP probe ${endpoint.label} returned HTTP ${res.status}`;
+            continue;
+          }
+          const raw = res.rawText.trim();
+          let candidate = raw;
+          if (raw.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(raw);
+              candidate = String(parsed?.ip || '').trim();
+            } catch {
+              candidate = '';
+            }
+          }
+          if (this.isValidIpv4(candidate)) {
+            measuredIp = candidate;
+            probeSource = endpoint.label;
+            break;
+          }
+          lastProbeErr = `Unexpected non-IPv4 response from ${endpoint.label}`;
+        } catch (err: any) {
+          lastProbeErr = err?.message || `Unable to reach ${endpoint.label}`;
+        }
+      }
+
+      const nowMs = Date.now();
+      this.detectedPublicIpAt = nowMs;
+
+      if (!measuredIp) {
+        this.recordApiErrorLog({
+          operation: 'OUTBOUND_IP_PROBE',
+          endpoint: 'https://api.ipify.org',
+          activeIp: this.detectedPublicIp,
+          errorCode: 'IP_PROBE_TIMEOUT',
+          message: lastProbeErr || 'All public IP probe endpoints timed out',
+          recoveryAction: 'BLOCKED_LIVE_ORDERS_FAIL_CLOSED',
+        });
+        this.staticIpVerificationStatus = 'MISMATCH';
+        this.ipCircuitBreakerTripped = true;
+        this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+        this.ipMismatchErrorDetails = `STATIC IP VERIFICATION FAILED: Unable to verify backend outbound IP (${lastProbeErr || 'probe timeout'}). Live order placement is blocked fail-closed.`;
+        return this.getConnectivityStatus();
+      }
+
+      const priorIp = this.detectedPublicIp || this.lastKnownPersistedIp;
+      const ipChanged = Boolean(priorIp && priorIp !== measuredIp);
+      const isInitialDetection = !priorIp;
+
+      if (ipChanged) {
+        this.previousPublicIp = priorIp;
+        this.lastIpChangeAt = nowMs;
+      }
+
+      this.detectedPublicIp = measuredIp;
+      this.lastIpProbeSource = probeSource;
+      this.lastKnownPersistedIp = measuredIp;
+
+      const reservedInfo = this.getReservedStaticIpInfo();
+      const reservedIp = reservedInfo.ip;
+
+      // Record IP observation/drift in audit history WITHOUT auto-switching or mutating the reserved IP
+      if (ipChanged || isInitialDetection) {
+        const histDetail = !reservedIp
+          ? `Detected unverified outbound IP ${measuredIp} (no permanent reserved Static IP configured; live orders blocked).`
+          : measuredIp === reservedIp
+          ? `Verified backend outbound IP ${measuredIp} matches permanently reserved Static IP ${reservedIp}.`
+          : `ALERT: Outbound IP drift detected (${priorIp || 'initial'} → ${measuredIp}); does NOT match permanently reserved Static IP ${reservedIp}. Auto-switching is disabled — live orders BLOCKED.`;
+        this.recordOutboundIpChange({
+          oldIp: ipChanged ? priorIp : null,
+          newIp: measuredIp,
+          connectionStatus:
+            reservedIp && measuredIp === reservedIp
+              ? this.hasVerifiedLiveSession()
+                ? 'CONNECTED'
+                : 'DISCONNECTED'
+              : 'AWAITING_WHITELIST',
+          recoveryStatus: reservedIp && measuredIp === reservedIp ? 'AUTO_RECOVERED' : 'AWAITING_ADMIN_APPROVAL',
+          approvalStatus: reservedIp && measuredIp === reservedIp ? 'APPROVED_BY_ADMIN' : 'PENDING_ADMIN_APPROVAL',
+          detail: histDetail,
+        });
+      }
+
+      // Case 1: No permanently reserved Static External IPv4 configured -> fail closed
+      if (!reservedIp) {
+        this.staticIpVerificationStatus = 'MISMATCH';
+        this.ipCircuitBreakerTripped = true;
+        this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+        this.pendingApprovalIp = measuredIp;
+        this.ipMismatchErrorDetails =
+          `PERMANENT STATIC IP NOT CONFIGURED: Backend is egressing via unverified IP ${measuredIp} (shared/dynamic pool) because ANGEL_RESERVED_STATIC_IP is not set. ` +
+          `Live order placement is BLOCKED. Deploy Cloud Run with Direct VPC Egress (ALL_TRAFFIC) + Cloud NAT (MANUAL_ONLY reserved IPv4) and verify from the deployed backend.`;
+
+        if (forceRefresh || this.lastAuditLoggedMatched !== false || this.lastAuditLoggedIp !== measuredIp) {
+          this.lastAuditLoggedIp = measuredIp;
+          this.lastAuditLoggedMatched = false;
+          this.recordIpVerificationAudit({
+            eventType: forceRefresh ? 'STATIC_IP_UNCONFIGURED_MANUAL' : 'STATIC_IP_UNCONFIGURED_MONITOR',
+            activeIp: measuredIp,
+            matched: false,
+            actionTaken: 'BLOCKED',
+            detail: this.ipMismatchErrorDetails,
+          });
+        }
+        return this.getConnectivityStatus();
+      }
+
+      // Case 2: Exact match against permanently reserved Static External IPv4
+      if (measuredIp === reservedIp) {
+        if (this.lastRejectedIp && this.lastRejectedIp === measuredIp && !forceRefresh) {
+          this.staticIpVerificationStatus = 'MISMATCH';
+          this.ipCircuitBreakerTripped = true;
+          this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+          return this.getConnectivityStatus();
+        }
+        this.staticIpVerificationStatus = 'VERIFIED';
+        this.ipCircuitBreakerTripped = false;
+        this.lastRejectedIp = null;
+        this.pendingApprovalIp = null;
+        this.ipMismatchErrorDetails = null;
+        this.lastSuccessfulIpVerificationAt = nowMs;
+        this.ipChangeDetectionStatus = 'STABLE';
+
+        if (forceRefresh || this.lastAuditLoggedMatched !== true || this.lastAuditLoggedIp !== measuredIp) {
+          this.lastAuditLoggedIp = measuredIp;
+          this.lastAuditLoggedMatched = true;
+          this.recordIpVerificationAudit({
+            eventType: forceRefresh ? 'STATIC_IP_VERIFIED_MANUAL' : 'STATIC_IP_VERIFIED_MONITOR',
+            activeIp: measuredIp,
+            matched: true,
+            actionTaken: 'VERIFIED',
+            detail: `VERIFIED: Live backend outbound IP ${measuredIp} (via ${probeSource || 'probe'}) matches permanently reserved Static IPv4 ${reservedIp}.`,
+          });
+        }
+      } else {
+        // Case 3: Outbound IP MISMATCH -> BLOCK live orders immediately, NEVER auto-switch
+        this.staticIpVerificationStatus = 'MISMATCH';
+        this.ipCircuitBreakerTripped = true;
+        this.ipChangeDetectionStatus = 'WHITELIST_REQUIRED';
+        this.pendingApprovalIp = measuredIp;
+        this.ipMismatchErrorDetails =
+          `STATIC IP VERIFICATION FAILED: Live backend outbound IP (${measuredIp}) does not match permanently reserved Static IPv4 (${reservedIp}). ` +
+          `Live order placement is BLOCKED immediately. Profit Bull will NOT automatically allocate or switch IPs — verify Cloud Run VPC Egress (ALL_TRAFFIC) and Cloud NAT (MANUAL_ONLY).`;
+
+        if (forceRefresh || this.lastAuditLoggedMatched !== false || this.lastAuditLoggedIp !== measuredIp) {
+          this.lastAuditLoggedIp = measuredIp;
+          this.lastAuditLoggedMatched = false;
+          this.recordIpVerificationAudit({
+            eventType: forceRefresh ? 'STATIC_IP_MISMATCH_MANUAL' : 'STATIC_IP_MISMATCH_MONITOR',
+            activeIp: measuredIp,
+            matched: false,
+            actionTaken: 'BLOCKED',
+            detail: this.ipMismatchErrorDetails,
+          });
+        }
+      }
+
+      return this.getConnectivityStatus();
+    };
+
+    this.publicIpDetectInFlight = runProbe().finally(() => {
+      this.publicIpDetectInFlight = null;
+    });
+    return this.publicIpDetectInFlight;
+  }
+
+  public async detectOutboundPublicIp(forceRefresh = false): Promise<string | null> {
+    const status = await this.verifyStaticOutboundIp(forceRefresh);
+    return status.actualOutgoingIp;
+  }
+
+  public async ensureOutboundIpDetected(): Promise<string> {
+    if (!this.isValidIpv4(this.detectedPublicIp)) {
+      await this.verifyStaticOutboundIp(false).catch(() => null);
+    }
+    return this.getEffectivePublicIp();
+  }
+
+  /**
+   * Builds the live backend-verified Permanent Static Outbound IP Deployment Report.
+   * Never reports VERIFIED unless the deployed backend's real outbound IP matches the reserved static IP
+   * AND Cloud NAT (MANUAL_ONLY) + VPC Egress (ALL_TRAFFIC) configuration are confirmed.
+   */
+  public getDeploymentVerificationReport(): CloudStaticIpDeploymentReport {
+    const reservedInfo = this.getReservedStaticIpInfo();
+    const reservedStaticIp = reservedInfo.ip;
+    const actualOutgoingIp = this.detectedPublicIp;
+    const usingProxy = Boolean(this.getValidatedProxyUrl());
+    const ipExactMatch = Boolean(
+      reservedStaticIp && actualOutgoingIp && actualOutgoingIp === reservedStaticIp
+    );
+
+    const cloudRunService = (process.env.K_SERVICE || '').trim() || null;
+    const cloudRunRevision = (process.env.K_REVISION || '').trim() || null;
+    const cloudRegion = (process.env.GCP_REGION || process.env.CLOUD_RUN_REGION || 'asia-south2').trim();
+    const vpcNetwork = (process.env.VPC_NETWORK || '').trim() || null;
+    const vpcSubnet = (process.env.VPC_SUBNET || '').trim() || null;
+    const vpcConnector = (process.env.VPC_CONNECTOR || '').trim() || null;
+    const vpcEgressMode = (process.env.VPC_EGRESS_MODE || '').trim().toUpperCase() || 'UNCONFIGURED';
+    const cloudRouterName = (process.env.CLOUD_ROUTER_NAME || '').trim() || null;
+    const cloudNatName = (process.env.CLOUD_NAT_NAME || '').trim() || null;
+    const cloudNatStaticIpResource = (process.env.CLOUD_NAT_STATIC_IP_RESOURCE || '').trim() || null;
+    const rawNatMode = (process.env.CLOUD_NAT_ALLOCATION_MODE || '').trim().toUpperCase();
+    const cloudNatAllocationMode: 'MANUAL_ONLY' | 'UNCONFIGURED' =
+      rawNatMode === 'MANUAL_ONLY' ? 'MANUAL_ONLY' : 'UNCONFIGURED';
+
+    const vpcRoutingType: CloudStaticIpDeploymentReport['vpc']['routingType'] = vpcConnector
+      ? 'SERVERLESS_VPC_CONNECTOR'
+      : vpcNetwork && vpcSubnet
+      ? 'DIRECT_VPC_EGRESS'
+      : usingProxy
+      ? 'STATIC_PROXY'
+      : 'UNCONFIGURED';
+
+    const vpcAllTrafficVerified = Boolean(
+      vpcEgressMode === 'ALL_TRAFFIC' && (vpcConnector || (vpcNetwork && vpcSubnet))
+    );
+    const cloudNatManualConfigured = Boolean(
+      cloudNatAllocationMode === 'MANUAL_ONLY' && cloudNatName && cloudRouterName
+    );
+
+    let cloudNatStatus: CloudStaticIpDeploymentReport['cloudNat']['status'];
+    if (cloudNatManualConfigured && vpcAllTrafficVerified && ipExactMatch && !this.ipCircuitBreakerTripped) {
+      cloudNatStatus = 'ACTIVE_MANUAL_STATIC_IP';
+    } else if (usingProxy && ipExactMatch && !this.ipCircuitBreakerTripped) {
+      cloudNatStatus = 'ACTIVE_STATIC_PROXY';
+    } else if (reservedStaticIp && actualOutgoingIp && !ipExactMatch) {
+      cloudNatStatus = 'MISMATCH_DETECTED';
+    } else {
+      cloudNatStatus = 'NOT_CONFIGURED';
+    }
+
+    const liveOrdersBlocked = !this.isStaticIpVerified();
+    const fullyVerifiedPermanentCloudNat = Boolean(
+      reservedStaticIp &&
+        ipExactMatch &&
+        !liveOrdersBlocked &&
+        cloudNatManualConfigured &&
+        vpcAllTrafficVerified
+    );
+
+    const checks: CloudStaticIpCheckItem[] = [
+      {
+        key: 'reserved_static_ip_configured',
+        label: 'Single Reserved Static IPv4 Locked',
+        passed: Boolean(reservedStaticIp),
+        detail: reservedStaticIp
+          ? `Locked to ${reservedStaticIp} (source: ${reservedInfo.source})`
+          : 'No reserved Google Cloud Static External IPv4 configured (ANGEL_RESERVED_STATIC_IP is empty).',
+      },
+      {
+        key: 'live_outbound_ip_matches_reserved',
+        label: 'Live Backend Outbound IP Exact Match',
+        passed: ipExactMatch && !this.ipCircuitBreakerTripped,
+        detail: ipExactMatch
+          ? `Live egress IP ${actualOutgoingIp} (probed via ${this.lastIpProbeSource || 'HTTPS'}) matches reserved IP ${reservedStaticIp}.`
+          : actualOutgoingIp
+          ? `MISMATCH: Live backend egress IP is ${actualOutgoingIp}${reservedStaticIp ? ` (expected ${reservedStaticIp})` : ' — unverified shared pool IP'}.`
+          : 'Live outbound IP probe has not succeeded yet.',
+      },
+      {
+        key: 'vpc_egress_all_traffic',
+        label: 'Direct VPC Egress / Connector (ALL_TRAFFIC)',
+        passed: vpcAllTrafficVerified,
+        detail: vpcAllTrafficVerified
+          ? `${vpcRoutingType} active (${vpcConnector ? `connector=${vpcConnector}` : `network=${vpcNetwork}, subnet=${vpcSubnet}`}, egress=ALL_TRAFFIC).`
+          : 'VPC_EGRESS_MODE=ALL_TRAFFIC and VPC network/subnet are not yet attached to this runtime.',
+      },
+      {
+        key: 'cloud_nat_manual_only',
+        label: 'Cloud Router + Cloud NAT (MANUAL_ONLY)',
+        passed: cloudNatManualConfigured,
+        detail: cloudNatManualConfigured
+          ? `Cloud NAT ${cloudNatName} on router ${cloudRouterName} using MANUAL_ONLY static IP allocation${cloudNatStaticIpResource ? ` (${cloudNatStaticIpResource})` : ''}.`
+          : 'Cloud NAT MANUAL_ONLY metadata not present on this runtime (run Terraform or infra/setup-cloud-nat.sh in GCP).',
+      },
+      {
+        key: 'no_auto_ip_switching',
+        label: 'Zero Automatic IP Allocation / Switching',
+        passed: true,
+        detail: 'Permanent single-IP lock active; backend refuses to auto-adopt or switch to Google shared egress IPs.',
+      },
+      {
+        key: 'fail_closed_order_gate',
+        label: 'Fail-Closed Live Order Blocker',
+        passed: true,
+        detail: liveOrdersBlocked
+          ? 'Active: All live Angel One BUY/SELL/MODIFY/CANCEL/SQUARE-OFF orders are BLOCKED until static IP verification passes.'
+          : `Active: Pre-order IP verification gate passing on reserved Static IP ${reservedStaticIp}.`,
+      },
+      {
+        key: 'credentials_server_side_only',
+        label: 'Server-Side Angel One Credential Isolation',
+        passed: true,
+        detail: 'API key, MPIN, TOTP secret, and JWT/feed tokens are stored strictly on the backend and stripped from logs.',
+      },
+      {
+        key: 'angel_edge_reachability',
+        label: 'Angel One SmartAPI Edge Reachability',
+        passed: this.lastEdgeReachable === true,
+        detail:
+          this.lastEdgeReachable === true
+            ? `apiconnect.angelone.in reachable (${this.lastEdgeLatencyMs ?? 0}ms) over unified outbound route.`
+            : this.lastEdgeReachable === false
+            ? `apiconnect.angelone.in unreachable (${this.lastEdgeLatencyMs ?? 0}ms).`
+            : 'Click Verify Outbound IP or Run Recovery to test Angel One edge latency.',
+      },
+    ];
+
+    const remediationSteps: string[] = [];
+    if (!cloudNatManualConfigured || !vpcAllTrafficVerified) {
+      remediationSteps.push(
+        `Deploy Profit Bull to Google Cloud Run (${cloudRegion}) with Direct VPC Egress (ALL_TRAFFIC) and Cloud NAT (MANUAL_ONLY) using infra/terraform or infra/setup-cloud-nat.sh.`
+      );
+    }
+    if (!reservedStaticIp) {
+      remediationSteps.push(
+        'Bind the reserved Static External IPv4 via ANGEL_RESERVED_STATIC_IP on Cloud Run (or lock it explicitly below as Admin).'
+      );
+    } else if (!ipExactMatch) {
+      remediationSteps.push(
+        `Verify that 100% of Cloud Run outbound traffic routes via Cloud NAT so live outbound IP (${actualOutgoingIp || 'unknown'}) matches reserved IP (${reservedStaticIp}).`
+      );
+    }
+    if (reservedStaticIp) {
+      remediationSteps.push(
+        `Whitelist ${reservedStaticIp} as the Static IP in Angel One SmartAPI Portal (smartapi.angelbroking.com → My Apps) and run infra/verify-static-ip.sh against the deployed Cloud Run URL.`
+      );
+    }
+
+    return {
+      generatedAt: new Date().toISOString(),
+      verdict: fullyVerifiedPermanentCloudNat
+        ? 'VERIFIED_PERMANENT_STATIC_IP'
+        : 'NOT_VERIFIED_ORDERS_BLOCKED',
+      verified: fullyVerifiedPermanentCloudNat,
+      enforcementMode: 'PERMANENT_SINGLE_STATIC_IP',
+      autoIpSwitchingDisabled: true,
+      reservedStaticIp,
+      reservedStaticIpSource: reservedInfo.source,
+      verifiedOutboundIp: actualOutgoingIp,
+      ipExactMatch,
+      ipProbeSource: this.lastIpProbeSource,
+      lastVerifiedAt: this.detectedPublicIpAt ? new Date(this.detectedPublicIpAt).toISOString() : null,
+      liveOrdersBlocked,
+      blockReason: liveOrdersBlocked
+        ? this.ipMismatchErrorDetails ||
+          (!reservedStaticIp
+            ? 'No permanently reserved Static External IPv4 is configured.'
+            : `Live outbound IP (${actualOutgoingIp || 'unverified'}) does not match reserved Static IP (${reservedStaticIp}).`)
+        : null,
+      cloudRun: {
+        serviceName: cloudRunService,
+        revision: cloudRunRevision,
+        region: cloudRegion,
+        runtimeDetected: Boolean(cloudRunService),
+      },
+      vpc: {
+        egressMode: vpcEgressMode,
+        egressAllTrafficVerified: vpcAllTrafficVerified,
+        network: vpcNetwork,
+        subnet: vpcSubnet,
+        connector: vpcConnector,
+        routingType: vpcRoutingType,
+      },
+      cloudNat: {
+        status: cloudNatStatus,
+        allocationMode: cloudNatAllocationMode,
+        routerName: cloudRouterName,
+        natName: cloudNatName,
+        staticIpResourceName: cloudNatStaticIpResource,
+      },
+      angelSmartApi: {
+        connectionStatus: this.hasVerifiedLiveSession() ? 'CONNECTED' : 'DISCONNECTED',
+        clientCode: this.clientCode || null,
+        credentialsServerSideOnly: true,
+        unifiedEgressRoute: true,
+        edgeReachable: this.lastEdgeReachable,
+        edgeLatencyMs: this.lastEdgeLatencyMs,
+        endpointsCovered: [
+          'Login & Token Refresh',
+          'RMS Funds & Profile',
+          'Market Data / LTP / Quotes',
+          'Order Placement (BUY/SELL)',
+          'Modify / Cancel / Square-Off',
+          'Order Book, Trade Book & Positions',
+        ],
+      },
+      checks,
+      remediationSteps,
+    };
+  }
+
+  public getConnectivityStatus(): AngelApiConnectivityStatus {
+    const reservedInfo = this.getReservedStaticIpInfo();
+    const reservedStaticIp = reservedInfo.ip;
+    const approvedOutboundIps = reservedStaticIp ? [reservedStaticIp] : [];
+    const actualOutgoingIp = this.detectedPublicIp;
+    const usingProxy = Boolean(this.getValidatedProxyUrl());
+    const verified = this.isStaticIpVerified();
+    const report = this.getDeploymentVerificationReport();
+
+    const status: StaticIpVerificationStatus =
+      this.staticIpVerificationStatus === 'PENDING' && !actualOutgoingIp
+        ? 'PENDING'
+        : verified
+        ? 'VERIFIED'
+        : 'MISMATCH';
+
+    let natGatewayStatus: AngelApiConnectivityStatus['natGatewayStatus'];
+    let natGatewayDetail: string;
+    if (status === 'PENDING') {
+      natGatewayStatus = 'VERIFICATION_PENDING';
+      natGatewayDetail = 'Probing live backend outbound IPv4 address...';
+    } else if (report.cloudNat.status === 'ACTIVE_MANUAL_STATIC_IP') {
+      natGatewayStatus = 'DIRECT_CLOUD_EGRESS_VERIFIED';
+      natGatewayDetail = `Cloud NAT (${report.cloudNat.natName}, MANUAL_ONLY) verified on permanent Static IP ${actualOutgoingIp} (VPC ALL_TRAFFIC)`;
+    } else if (usingProxy && verified) {
+      natGatewayStatus = 'ACTIVE_STATIC_PROXY';
+      natGatewayDetail = `Static Egress Proxy active on locked Static IP ${actualOutgoingIp}`;
+    } else if (verified) {
+      natGatewayStatus = 'DIRECT_CLOUD_EGRESS_VERIFIED';
+      natGatewayDetail = `Outbound IP ${actualOutgoingIp} matches locked Static IP ${reservedStaticIp}`;
+    } else {
+      natGatewayStatus = 'DYNAMIC_CLOUD_EGRESS_UNROUTED';
+      natGatewayDetail =
+        report.blockReason ||
+        `Static IP verification failed (${actualOutgoingIp || 'unknown'} vs reserved ${reservedStaticIp || 'unset'}). Live orders blocked.`;
+    }
+
+    const sessionVerified = this.hasVerifiedLiveSession();
+    const lastResp = this.telemetry.lastApiResponse;
+    const liveBlocked = !verified;
+
+    return {
+      apiConnectionStatus: sessionVerified ? 'CONNECTED' : 'DISCONNECTED',
+      brokerClientCode: this.clientCode || null,
+      enforcementMode: 'PERMANENT_SINGLE_STATIC_IP',
+      autoIpSwitchingDisabled: true,
+      reservedStaticIp,
+      reservedStaticIpSource: reservedInfo.source,
+      registeredStaticIp: reservedStaticIp || '',
+      registeredSecondaryIp: null,
+      approvedOutboundIps,
+      ipLockEnforced: true,
+      actualOutgoingIp,
+      previousOutgoingIp: this.previousPublicIp,
+      ipChangeDetectionStatus: this.ipChangeDetectionStatus,
+      lastIpChangeAt: this.lastIpChangeAt ? new Date(this.lastIpChangeAt).toISOString() : null,
+      lastSuccessfulApiConnectionAt: this.lastSuccessfulApiConnectionAt
+        ? new Date(this.lastSuccessfulApiConnectionAt).toISOString()
+        : null,
+      autoReconnectStatus: this.autoReconnectStatus,
+      autoReconnectAttempts: this.autoReconnectAttempts,
+      lastAutoReconnectAt: this.lastAutoReconnectAt
+        ? new Date(this.lastAutoReconnectAt).toISOString()
+        : null,
+      lastAutoReconnectDetail: this.lastAutoReconnectDetail,
+      pendingIpApprovalRequired: Boolean(
+        liveBlocked ||
+          this.pendingApprovalIp ||
+          this.autoReconnectStatus === 'AWAITING_IP_WHITELIST' ||
+          this.ipChangeDetectionStatus === 'WHITELIST_REQUIRED'
+      ),
+      pendingApprovalIp: this.pendingApprovalIp || (liveBlocked ? actualOutgoingIp : null),
+      duplicateOrdersPreventedCount: this.duplicateOrdersPreventedCount,
+      staticIpVerificationStatus: status,
+      natGatewayStatus,
+      natGatewayDetail,
+      lastIpVerificationAt: this.detectedPublicIpAt
+        ? new Date(this.detectedPublicIpAt).toISOString()
+        : null,
+      lastSuccessfulIpVerificationAt: this.lastSuccessfulIpVerificationAt
+        ? new Date(this.lastSuccessfulIpVerificationAt).toISOString()
+        : null,
+      lastOrderApiResponse: {
+        received: Boolean(lastResp.received),
+        status: lastResp.status,
+        errorCode: lastResp.errorCode,
+        message: lastResp.message,
+        orderId: lastResp.orderId,
+        timestamp: lastResp.timestamp,
+      },
+      ipMismatchErrorDetails: liveBlocked ? report.blockReason : null,
+      liveOrdersBlocked: liveBlocked,
+      circuitBreakerTripped: this.ipCircuitBreakerTripped || liveBlocked,
+      periodicMonitorIntervalSec: Math.round(this.STATIC_IP_MONITOR_INTERVAL_MS / 1000),
+      cloudRunService: report.cloudRun.serviceName,
+      cloudRunRevision: report.cloudRun.revision,
+      cloudRegion: report.cloudRun.region,
+      vpcNetwork: report.vpc.network,
+      vpcSubnet: report.vpc.subnet,
+      vpcEgressMode: report.vpc.egressMode,
+      cloudRouterName: report.cloudNat.routerName,
+      cloudNatName: report.cloudNat.natName,
+      cloudNatAllocationMode: report.cloudNat.allocationMode,
+      staticProxyConfigured: usingProxy,
+      staticProxyMasked: this.getMaskedProxyUrl(),
+      staticProxySource: this.getStaticProxySource(),
+      isPermanentStaticIp: report.verified,
+      deploymentReport: report,
+      ipVerificationAuditLog: this.getRecentIpVerificationAuditLog(15),
+      ipHistoryLog: this.getOutboundIpHistory(15),
+      apiErrorLogs: this.getRecentApiErrorLogs(15),
+    };
+  }
+
+  public getOutboundIpInfo(): {
+    publicIp: string | null;
+    detectedIp: string | null;
+    actualOutgoingIp: string | null;
+    configuredStaticIp: string | null;
+    approvedOutboundIps: string[];
+    ipLockEnforced: boolean;
+    staticIpVerificationStatus: StaticIpVerificationStatus;
+    natGatewayStatus: AngelApiConnectivityStatus['natGatewayStatus'];
+    liveOrdersBlocked: boolean;
+    ipMismatchErrorDetails: string | null;
+    usingStaticProxy: boolean;
+    lastRejectedIp: string | null;
+    lastCheckedAt: string | null;
+    lastSuccessfulAt: string | null;
+  } {
+    const conn = this.getConnectivityStatus();
+    return {
+      publicIp: conn.actualOutgoingIp || conn.registeredStaticIp || null,
+      detectedIp: conn.actualOutgoingIp,
+      actualOutgoingIp: conn.actualOutgoingIp,
+      configuredStaticIp: conn.registeredStaticIp || null,
+      approvedOutboundIps: conn.approvedOutboundIps,
+      ipLockEnforced: conn.ipLockEnforced,
+      staticIpVerificationStatus: conn.staticIpVerificationStatus,
+      natGatewayStatus: conn.natGatewayStatus,
+      liveOrdersBlocked: conn.liveOrdersBlocked,
+      ipMismatchErrorDetails: conn.ipMismatchErrorDetails,
+      usingStaticProxy: Boolean(this.getValidatedProxyUrl()),
+      lastRejectedIp: this.lastRejectedIp,
+      lastCheckedAt: conn.lastIpVerificationAt,
+      lastSuccessfulAt: conn.lastSuccessfulIpVerificationAt,
+    };
+  }
+
+  /**
+   * Perform an HTTPS request to Angel One SmartAPI (or hardcoded IP echo endpoints),
+   * routing through server-configured `ANGEL_PROXY_URL` via HTTP CONNECT tunnel when present.
+   */
+  private async httpRequestThroughOptionalProxy(
+    targetUrlStr: string,
+    options: {
+      method?: 'GET' | 'POST';
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    },
+    allowIpEchoHost = false,
+    overrideProxyUrl?: URL | null
+  ): Promise<{ ok: boolean; status: number; rawText: string }> {
+    const targetUrl = new URL(targetUrlStr);
+    const allowedHosts = allowIpEchoHost
+      ? new Set(['apiconnect.angelone.in', 'api.ipify.org', 'ifconfig.me'])
+      : new Set(['apiconnect.angelone.in']);
+    if (targetUrl.protocol !== 'https:' || !allowedHosts.has(targetUrl.hostname.toLowerCase())) {
+      throw new Error(`Blocked disallowed SmartAPI outbound host: ${targetUrl.hostname}`);
+    }
+
+    const timeoutMs = options.timeoutMs || 8000;
+    const proxyUrl = overrideProxyUrl !== undefined ? overrideProxyUrl : this.getValidatedProxyUrl();
+
+    // Direct native fetch when no static proxy is configured
+    if (!proxyUrl) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer.unref?.();
+      try {
+        const res = await fetch(targetUrlStr, {
+          method: options.method || 'GET',
+          signal: controller.signal,
+          headers: options.headers,
+          body: options.body,
+        });
+        const rawText = await res.text();
+        return { ok: res.ok, status: res.status, rawText };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // Tunnel HTTPS request through env-configured static-IP HTTP/HTTPS proxy using CONNECT
+    return new Promise((resolve, reject) => {
+      const targetPort = Number(targetUrl.port || 443);
+      const proxyPort = Number(proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 8080));
+      const connectHeaders: Record<string, string> = {
+        Host: `${targetUrl.hostname}:${targetPort}`,
+      };
+      if (proxyUrl.username || proxyUrl.password) {
+        const authToken = Buffer.from(
+          `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`
+        ).toString('base64');
+        connectHeaders['Proxy-Authorization'] = `Basic ${authToken}`;
+      }
+
+      let settled = false;
+      const finish = (err?: Error, result?: { ok: boolean; status: number; rawText: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(overallTimer);
+        if (err) reject(err);
+        else resolve(result!);
+      };
+
+      const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+      const connectReq = proxyTransport.request({
+        host: proxyUrl.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: `${targetUrl.hostname}:${targetPort}`,
+        headers: connectHeaders,
+      });
+
+      const overallTimer = setTimeout(() => {
+        connectReq.destroy();
+        finish(new Error('Static proxy request timed out'));
+      }, timeoutMs);
+      overallTimer.unref?.();
+
+      connectReq.on('connect', (proxyRes, socket) => {
+        if (proxyRes.statusCode !== 200) {
+          socket.destroy();
+          finish(new Error(`Static proxy CONNECT rejected (HTTP ${proxyRes.statusCode})`));
+          return;
+        }
+
+        const tlsSocket = tls.connect({
+          socket,
+          servername: targetUrl.hostname,
+        });
+
+        const reqHeaders: Record<string, string> = {
+          ...(options.headers || {}),
+          Host: targetUrl.host,
+          Connection: 'close',
+        };
+        if (options.body !== undefined) {
+          reqHeaders['Content-Length'] = String(Buffer.byteLength(options.body));
+        }
+
+        const req = https.request(
+          {
+            hostname: targetUrl.hostname,
+            port: targetPort,
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            method: options.method || 'GET',
+            headers: reqHeaders,
+            createConnection: () => tlsSocket,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+            res.on('end', () => {
+              const status = res.statusCode || 0;
+              const rawText = Buffer.concat(chunks).toString('utf8');
+              finish(undefined, { ok: status >= 200 && status < 300, status, rawText });
+            });
+          }
+        );
+
+        req.on('error', (err) => {
+          tlsSocket.destroy();
+          finish(err);
+        });
+        if (options.body !== undefined) {
+          req.write(options.body);
+        }
+        req.end();
+      });
+
+      connectReq.on('error', (err) => finish(err));
+      connectReq.end();
+    });
+  }
+
+  public buildSmartApiHeaders(
+    includeAuth: boolean,
+    overrideCreds?: { apiKey: string; jwtToken?: string | null }
+  ): Record<string, string> {
+    const activeApiKey = overrideCreds ? overrideCreds.apiKey : this.apiKey;
+    const activeJwt = overrideCreds ? overrideCreds.jwtToken || null : this.jwtToken;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-UserType': 'USER',
+      'X-SourceID': 'WEB',
+      'X-ClientLocalIP': this.getEffectiveLocalIp(),
+      'X-ClientPublicIP': this.getEffectivePublicIp(),
+      'X-MACAddress': process.env.ANGEL_MAC_ADDRESS || 'fe80::216e:6507:4b83:3797',
+      'X-PrivateKey': activeApiKey,
+    };
+    if (includeAuth && activeJwt) {
+      const cleanToken = String(activeJwt).trim().replace(/^Bearer\s+/i, '');
+      headers.Authorization = `Bearer ${cleanToken}`;
+    }
+    return headers;
+  }
+
+  /**
+   * Shared real Angel One SmartAPI `loginByPassword` helper used by both Admin & Subscriber sessions.
+   * Ensures `X-ClientPublicIP` matches the live detected outbound IP (or ANGEL_PUBLIC_IP),
+   * routes through optional static proxy if configured, and surfaces clear IP-whitelist errors.
+   */
+  public async performSmartApiLogin(params: {
+    apiKey: string;
+    clientCode: string;
+    mpin: string;
+    totp: string;
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    json: any;
+    rawText: string;
+    unregisteredIp: string | null;
+    formattedError: string | null;
+  }> {
+    await this.ensureOutboundIpDetected();
+    const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_LOGIN_URL, {
+      method: 'POST',
+      timeoutMs: params.timeoutMs || 6500,
+      headers: this.buildSmartApiHeaders(false, { apiKey: params.apiKey.trim() }),
+      body: JSON.stringify({
+        clientcode: params.clientCode.trim().toUpperCase(),
+        password: params.mpin.trim(),
+        totp: params.totp.trim(),
+      }),
+    });
+
+    let json: any = null;
+    if (res.rawText && res.rawText.trim().startsWith('{')) {
+      try {
+        json = JSON.parse(res.rawText);
+      } catch {
+        json = null;
+      }
+    }
+
+    const rawMsg = String(json?.message || res.rawText || '');
+    const unregisteredIp = this.extractUnregisteredIp(rawMsg);
+    let formattedError: string | null = null;
+    if (json?.status === true && typeof json?.data?.jwtToken === 'string' && json.data.jwtToken.length > 20) {
+      this.markOutboundIpAcceptedByBroker();
+    } else if (unregisteredIp || this.isUnregisteredIpError(rawMsg)) {
+      formattedError = this.formatUnregisteredIpMessage(rawMsg, unregisteredIp);
+    }
+
+    return {
+      ok: res.ok,
+      status: res.status,
+      json,
+      rawText: res.rawText,
+      unregisteredIp,
+      formattedError,
+    };
+  }
+
+  private normalizeSubEmail(email?: string | null): string {
+    return String(email || '').trim().toLowerCase();
+  }
+
+  /**
+   * Resolve active SmartAPI credentials for the caller's role.
+   * Strict isolation: Subscribers NEVER inherit Admin's broker session and vice-versa.
+   */
+  private resolveActiveSessionAuth(ctx?: AngelBrokerSessionContext): {
+    isAdmin: boolean;
+    verified: boolean;
+    apiKey: string;
+    jwtToken: string | null;
+    clientCode: string;
+    accountName: string;
+    subscriberSession?: SubscriberLiveBrokerSession;
+    errorMessage: string;
+  } {
+    if (ctx && ctx.role === 'SUBSCRIBER') {
+      const email = this.normalizeSubEmail(ctx.subscriberEmail);
+      const sub = email ? this.subscriberSessions.get(email) : undefined;
+      const valid = Boolean(
+        sub &&
+          sub.apiKey &&
+          sub.jwtToken &&
+          sub.jwtToken.length > 20 &&
+          !sub.jwtToken.startsWith('mock-token-') &&
+          !sub.jwtToken.startsWith('live-jwt-token-')
+      );
+      return {
+        isAdmin: false,
+        verified: valid,
+        apiKey: sub?.apiKey || '',
+        jwtToken: valid ? sub!.jwtToken : null,
+        clientCode: sub?.clientCode || '',
+        accountName: sub?.accountName || 'Personal Broker API (Not Authenticated)',
+        subscriberSession: sub,
+        errorMessage: valid
+          ? ''
+          : 'Your personal Angel One SmartAPI session is not authenticated. Connect with your API Key, Client Code, MPIN, and 6-digit TOTP.',
+      };
+    }
+
+    const verified = this.hasVerifiedLiveSession();
+    return {
+      isAdmin: true,
+      verified,
+      apiKey: this.apiKey,
+      jwtToken: verified ? this.jwtToken : null,
+      clientCode: this.clientCode,
+      accountName: verified ? this.accountName : 'Angel One (Not Authenticated)',
+      errorMessage: verified
+        ? ''
+        : this.lastAuthError ||
+          'Angel One SmartAPI session is not authenticated. Connect with valid API Key, Client Code, MPIN, and 6-digit TOTP.',
+    };
+  }
+
+  public setSubscriberSession(params: {
+    email: string;
+    brokerName?: string;
+    apiKey: string;
+    apiKeyMasked: string;
+    clientCode: string;
+    accountName?: string;
+    jwtToken: string;
+    refreshToken?: string | null;
+    feedToken?: string | null;
+  }): SubscriberLiveBrokerSession {
+    const email = this.normalizeSubEmail(params.email);
+    const nowStr = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+    const existing = this.subscriberSessions.get(email);
+    const session: SubscriberLiveBrokerSession = {
+      email,
+      brokerName: params.brokerName || 'Angel One SmartAPI',
+      apiKey: params.apiKey.trim(),
+      apiKeyMasked: params.apiKeyMasked,
+      clientCode: params.clientCode.trim().toUpperCase(),
+      accountName: params.accountName || `Angel One (${params.clientCode.trim().toUpperCase()})`,
+      jwtToken: params.jwtToken,
+      refreshToken: params.refreshToken || null,
+      feedToken: params.feedToken || null,
+      lastLoginTime: nowStr,
+      availableMargin: existing?.availableMargin ?? 0,
+      availableCash: existing?.availableCash ?? 0,
+      collateral: existing?.collateral ?? 0,
+      marginUsed: existing?.marginUsed ?? 0,
+      lastFundsSyncTime: existing?.lastFundsSyncTime || '',
+    };
+    this.subscriberSessions.set(email, session);
+    // Successful Angel One SmartAPI login confirms the active outbound IP is accepted
+    this.ipCircuitBreakerTripped = false;
+    this.lastRejectedIp = null;
+    this.ipMismatchErrorDetails = null;
+    if (this.detectedPublicIp) {
+      this.staticIpVerificationStatus = 'VERIFIED';
+    }
+    // Reset stale pre-login error telemetry for this subscriber so diagnostic starts clean
+    const subTel = this.getMutableTelemetry({ role: 'SUBSCRIBER', subscriberEmail: email });
+    if (!subTel.lastApiResponse.status) {
+      subTel.lastApiResponse = {
+        received: false,
+        httpStatus: null,
+        status: null,
+        message: null,
+        errorCode: null,
+        orderId: null,
+        timestamp: null,
+      };
+    }
+    // Warm Scrip Master asynchronously for fast order token resolution
+    this.ensureScripMasterLoaded().catch(() => {});
+    return session;
+  }
+
+  public registerSubscriberSessionRestorer(fn: (email: string) => Promise<boolean>): void {
+    this.subscriberSessionRestorer = fn;
+  }
+
+  public async ensureSubscriberSessionLive(emailRaw?: string | null): Promise<boolean> {
+    const email = this.normalizeSubEmail(emailRaw);
+    if (!email) return false;
+    if (this.hasVerifiedSubscriberSession(email)) return true;
+    if (!this.subscriberSessionRestorer) return false;
+    try {
+      const restored = await this.subscriberSessionRestorer(email);
+      return restored && this.hasVerifiedSubscriberSession(email);
+    } catch {
+      return false;
+    }
+  }
+
+  public clearSubscriberSession(emailRaw: string): void {
+    const email = this.normalizeSubEmail(emailRaw);
+    if (email) {
+      this.subscriberSessions.delete(email);
+    }
+  }
+
+  public getSubscriberSession(emailRaw: string): SubscriberLiveBrokerSession | null {
+    const email = this.normalizeSubEmail(emailRaw);
+    if (!email) return null;
+    return this.subscriberSessions.get(email) || null;
+  }
+
+  public hasVerifiedSubscriberSession(emailRaw?: string | null): boolean {
+    const email = this.normalizeSubEmail(emailRaw);
+    if (!email) return false;
+    const sub = this.subscriberSessions.get(email);
+    return Boolean(
+      sub &&
+        sub.apiKey &&
+        sub.jwtToken &&
+        sub.jwtToken.length > 20 &&
+        !sub.jwtToken.startsWith('mock-token-') &&
+        !sub.jwtToken.startsWith('live-jwt-token-')
+    );
+  }
+
+  public hasVerifiedSessionForContext(ctx?: AngelBrokerSessionContext): boolean {
+    return this.resolveActiveSessionAuth(ctx).verified;
+  }
+
+  public getSessionContextSummary(ctx?: AngelBrokerSessionContext): {
+    verified: boolean;
+    clientCode: string;
+    accountName: string;
+    availableMargin: number;
+    availableCash: number;
+    lastAuthError: string | null;
+  } {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.isAdmin) {
+      return {
+        verified: auth.verified,
+        clientCode: auth.clientCode,
+        accountName: auth.accountName,
+        availableMargin: auth.subscriberSession?.availableMargin ?? 0,
+        availableCash: auth.subscriberSession?.availableCash ?? 0,
+        lastAuthError: auth.verified ? null : auth.errorMessage,
+      };
+    }
+    return {
+      verified: auth.verified,
+      clientCode: auth.clientCode,
+      accountName: auth.accountName,
+      availableMargin: this.availableMargin,
+      availableCash: this.availableCash,
+      lastAuthError: auth.verified ? null : this.lastAuthError || auth.errorMessage,
+    };
+  }
+
+  public hasVerifiedLiveSession(): boolean {
+    return Boolean(
+      this.isConnected &&
+        this.isRealSessionAuthenticated &&
+        this.apiKey &&
+        this.jwtToken &&
+        this.jwtToken.length > 20 &&
+        !this.jwtToken.startsWith('mock-token-') &&
+        !this.jwtToken.startsWith('live-jwt-token-')
+    );
+  }
+
+  public getApiKey(): string {
+    return this.apiKey;
+  }
+
+  public setApiKey(key: string): void {
+    this.apiKey = key && key.trim() ? key.trim() : '';
+  }
+
+  public getRoutingContract(): SmartApiRoutingContract {
+    return { ...this.routingContract };
+  }
+
+  public updateRoutingContract(updates: Partial<SmartApiRoutingContract>): SmartApiRoutingContract {
+    this.routingContract = {
+      ...this.routingContract,
+      ...updates,
+    };
+    return this.getRoutingContract();
+  }
+
+  public resetRoutingContract(): SmartApiRoutingContract {
+    this.routingContract = {
+      variety: 'NORMAL',
+      exchange: 'AUTO',
+      producttype: 'INTRADAY',
+      ordertype: 'MARKET',
+      duration: 'DAY',
+    };
+    return this.getRoutingContract();
+  }
+
+  public recordAutoTriggerEvent(functionName: string, signalSymbol: string, outcome: string): void {
+    this.telemetry.lastAutoTrigger = {
+      triggered: true,
+      functionName,
+      signalSymbol,
+      outcome,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  public recordAutomaticExitTelemetry(params: {
+    triggerType: 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF' | 'RECOVERY_LOCK';
+    isBrokerOrder: boolean;
+    orderId: string | null;
+    tradingsymbol: string;
+    exitPrice: number;
+    orderBookStatus: AngelOrderBookStatus;
+  }): void {
+    this.telemetry.lastAutomaticExit = {
+      triggered: true,
+      triggerType: params.triggerType,
+      isBrokerOrder: params.isBrokerOrder,
+      orderId: params.orderId,
+      tradingsymbol: params.tradingsymbol,
+      exitPrice: params.exitPrice,
+      orderBookStatus: params.orderBookStatus,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  public getExecutionTelemetry(ctx?: AngelBrokerSessionContext): AngelExecutionTelemetry {
+    return JSON.parse(JSON.stringify(this.getMutableTelemetry(ctx)));
+  }
+
+  /**
+   * Synchronize in-memory telemetry from a live Angel One Order Book entry
+   * (used on Audit Checks, Order Book sync, or after a server restart so live status is never stale).
+   */
+  public syncTelemetryFromOrderBookEntry(
+    entry: AngelOrderBookEntry,
+    ctx?: AngelBrokerSessionContext
+  ): void {
+    if (!entry?.orderId) return;
+    const tel = this.getMutableTelemetry(ctx);
+    const nowIso = new Date().toISOString();
+    const isRejected = entry.status === 'REJECTED' || entry.status === 'CANCELLED';
+
+    tel.lastOrderId = entry.orderId;
+    tel.lastApiRequest = {
+      sent: true,
+      endpoint: SMARTAPI_PLACE_ORDER_URL,
+      method: 'POST',
+      tradingsymbol: entry.tradingsymbol,
+      symboltoken: entry.symboltoken,
+      exchange: entry.exchange,
+      side: entry.transactiontype === 'SELL' ? 'SELL' : 'BUY',
+      quantity: entry.quantity,
+      ordertype: entry.ordertype,
+      purpose: tel.lastApiRequest.purpose || 'SYNCED_FROM_ORDER_BOOK',
+      timestamp: tel.lastApiRequest.timestamp || nowIso,
+    };
+
+    // Always synchronize lastApiResponse when no successful response is recorded yet,
+    // or when the Order Book entry matches the latest order ID.
+    if (
+      !tel.lastApiResponse.received ||
+      !tel.lastApiResponse.status ||
+      tel.lastApiResponse.orderId === entry.orderId ||
+      !tel.lastApiResponse.orderId
+    ) {
+      tel.lastApiResponse = {
+        received: true,
+        httpStatus: 200,
+        status: !isRejected,
+        message: isRejected
+          ? entry.text || `Order ${entry.status} on Angel One`
+          : `Order ${entry.orderId} ${entry.status} on Angel One${entry.averagePrice ? ` @ ₹${entry.averagePrice}` : ''}`,
+        errorCode: isRejected ? 'ORDER_BOOK_REJECTED' : null,
+        orderId: entry.orderId,
+        timestamp: nowIso,
+      };
+    }
+
+    tel.lastOrderBookCheck = {
+      checked: true,
+      orderId: entry.orderId,
+      status: entry.status,
+      filledShares: entry.filledShares,
+      averagePrice: entry.averagePrice,
+      rejectionReason: isRejected ? entry.text || entry.rawStatus : null,
+      checkedAt: nowIso,
+    };
+  }
+
+  /**
+   * Unified SmartAPI HTTP helper with automatic JWT refresh (HTTP 401 / AG8001 / AG8002 / AB1010)
+   * and Angel One rate-limit backoff retry (HTTP 403 / 429 / AB1004 / exceeding access rate).
+   */
+  private async smartApiFetchWithRecovery(
+    url: string,
+    init: { method?: 'GET' | 'POST'; body?: string; timeoutMs?: number },
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{ ok: boolean; status: number; json: any; rawText: string }> {
+    await this.ensureOutboundIpDetected();
+
+    const runOnce = async (activeAuth: { apiKey: string; jwtToken: string | null }) => {
+      const res = await this.httpRequestThroughOptionalProxy(url, {
+        method: init.method || 'GET',
+        timeoutMs: init.timeoutMs || 8000,
+        headers: this.buildSmartApiHeaders(true, {
+          apiKey: activeAuth.apiKey,
+          jwtToken: activeAuth.jwtToken,
+        }),
+        body: init.body,
+      });
+      const rawText = res.rawText;
+      let json: any = null;
+      if (rawText && rawText.trim().startsWith('{')) {
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+      }
+      return { ok: res.ok, status: res.status, json, rawText };
+    };
+
+    let auth = this.resolveActiveSessionAuth(ctx);
+    let result = await runOnce(auth);
+
+    const errCode = String(result.json?.errorcode || '').toUpperCase();
+    const errMsg = String(result.json?.message || result.rawText || '');
+
+    // Short-circuit immediately on Angel One Static IP whitelist rejection (never retry as rate limit)
+    if (this.isUnregisteredIpError(errMsg)) {
+      const formatted = this.formatUnregisteredIpMessage(errMsg);
+      if (result.json && typeof result.json === 'object') {
+        result.json = { ...result.json, message: formatted };
+      }
+      return result;
+    }
+
+    // Auto-recover expired JWT session
+    if (
+      result.status === 401 ||
+      errCode === 'AG8001' ||
+      errCode === 'AG8002' ||
+      errCode === 'AB1010' ||
+      /invalid token|token expired|session expired/i.test(errMsg)
+    ) {
+      let refreshed = await this.refreshAccessToken(ctx);
+      if (!refreshed && ctx?.role === 'SUBSCRIBER' && ctx.subscriberEmail) {
+        this.clearSubscriberSession(ctx.subscriberEmail);
+        refreshed = await this.ensureSubscriberSessionLive(ctx.subscriberEmail);
+      }
+      if (refreshed) {
+        auth = this.resolveActiveSessionAuth(ctx);
+        result = await runOnce(auth);
+      }
+    }
+
+    // Auto-recover Angel One per-second rate-limit throttling (HTTP 403 / 429 / AB1004)
+    const nextCode = String(result.json?.errorcode || '').toUpperCase();
+    const nextMsg = String(result.json?.message || result.rawText || '');
+    if (
+      !this.isUnregisteredIpError(nextMsg) &&
+      (result.status === 403 ||
+        result.status === 429 ||
+        nextCode === 'AB1004' ||
+        /exceeding access rate|rate limit|too many requests|access denied/i.test(nextMsg))
+    ) {
+      await new Promise((r) => setTimeout(r, 1100));
+      auth = this.resolveActiveSessionAuth(ctx);
+      result = await runOnce(auth);
+    }
+
+    return result;
+  }
+
+  public clearCredentials(): void {
+    this.apiKey = '';
+    this.clientCode = '';
+    this.mpin = '';
+    this.totpSecret = '';
+    this.isConnected = false;
+    this.isRealSessionAuthenticated = false;
+    this.jwtToken = null;
+    this.refreshToken = null;
+    this.feedToken = null;
+    this.lastLoginTime = null;
+    this.lastAuthError = 'Angel One credentials cleared. Disconnected.';
+    this.accountName = 'Angel One (Not Connected)';
+    this.availableMargin = 0;
+    this.availableCash = 0;
+    this.collateral = 0;
+    this.marginUsed = 0;
+    this.isRealMoneyActive = false;
+    this.lastFundsSyncTime = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+    this.placedOrdersHistory = [];
+    this.intradayNetPositions.clear();
+    this.simulatedOpenPositions.clear();
+    this.protectiveStopLossOrders.clear();
+  }
+
+  /**
+   * Real Angel One SmartAPI Login (strictly requires real JWT token from Angel One).
+   * Never fabricates a mock session on failure.
+   */
+  public async connect(params: {
+    apiKey?: string;
+    clientCode: string;
+    mpin: string;
+    totp?: string;
+    totpSecret?: string;
+  }): Promise<{ success: boolean; message: string; data?: any }> {
+    const { apiKey, clientCode, mpin, totp, totpSecret } = params;
+
+    if (apiKey && apiKey.trim()) {
+      this.apiKey = apiKey.trim();
+    }
+    if (!this.apiKey) {
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.lastAuthError = 'Angel One SmartAPI Key is required.';
+      return { success: false, message: this.lastAuthError };
+    }
+    if (!clientCode || !mpin) {
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.lastAuthError = 'Client Code and MPIN are required to connect Angel One SmartAPI.';
+      return { success: false, message: this.lastAuthError };
+    }
+
+    this.clientCode = clientCode.trim().toUpperCase();
+    this.mpin = mpin.trim();
+    if (totpSecret && totpSecret.trim()) {
+      this.totpSecret = totpSecret.trim();
+    }
+
+    let currentTotp = totp ? totp.replace(/\D/g, '').slice(0, 6) : '';
+    if (currentTotp.length !== 6 && this.totpSecret) {
+      currentTotp = generateTOTPFromSecret(this.totpSecret);
+    }
+    if (currentTotp.length !== 6) {
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.jwtToken = null;
+      this.isRealMoneyActive = false;
+      this.lastAuthError =
+        'A valid 6-digit TOTP (or Base32 TOTP Secret) is required for real Angel One SmartAPI login.';
+      return { success: false, message: this.lastAuthError };
+    }
+
+    try {
+      const loginRes = await this.performSmartApiLogin({
+        apiKey: this.apiKey,
+        clientCode: this.clientCode,
+        mpin: this.mpin,
+        totp: currentTotp,
+        timeoutMs: 6500,
+      });
+
+      const json = loginRes.json;
+      const nowStr = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+
+      if (json && json.status === true && typeof json.data?.jwtToken === 'string' && json.data.jwtToken.length > 20) {
+        this.jwtToken = json.data.jwtToken;
+        this.refreshToken = json.data.refreshToken || null;
+        this.feedToken = json.data.feedToken || null;
+        this.accountName = json.data.name || `Angel One Client (${this.clientCode})`;
+        this.isConnected = true;
+        this.isRealSessionAuthenticated = true;
+        this.isRealMoneyActive = true;
+        this.lastLoginTime = nowStr;
+        this.lastAuthError = null;
+        this.lastSuccessfulApiConnectionAt = Date.now();
+        this.markOutboundIpAcceptedByBroker();
+        this.pendingApprovalIp = null;
+        this.ipChangeDetectionStatus =
+          this.previousPublicIp && this.detectedPublicIp && this.previousPublicIp !== this.detectedPublicIp
+            ? 'IP_CHANGED_AUTO_RECOVERED'
+            : 'STABLE';
+        if (this.detectedPublicIp) {
+          this.updateLatestIpHistoryForIp(this.detectedPublicIp, {
+            connectionStatus: 'CONNECTED',
+            recoveryStatus: 'AUTO_RECOVERED',
+            detail: `Angel One SmartAPI session authenticated (${this.clientCode}) via ${this.detectedPublicIp}.`,
+          });
+        }
+
+        // Clear any stale pre-login error telemetry so diagnostic reflects the fresh authenticated session
+        if (!this.telemetry.lastApiResponse.status) {
+          this.telemetry.lastApiResponse = {
+            received: false,
+            httpStatus: null,
+            status: null,
+            message: null,
+            errorCode: null,
+            orderId: null,
+            timestamp: null,
+          };
+        }
+
+        // Warm up RMS balance & NFO Scrip Master asynchronously
+        await this.fetchRMSBalance();
+        this.ensureScripMasterLoaded().catch(() => {});
+
+        return {
+          success: true,
+          message: `Authenticated with Angel One SmartAPI for ${this.clientCode} (Real JWT session verified).`,
+          data: {
+            clientCode: this.clientCode,
+            name: this.accountName,
+            apiKeyMasked: this.getApiKeyMasked(),
+            status: 'CONNECTED',
+            serverOutboundIp: this.getEffectivePublicIp(),
+          },
+        };
+      }
+
+      // Honest rejection — DO NOT fall back to mock-token or isConnected = true
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.jwtToken = null;
+      this.refreshToken = null;
+      this.feedToken = null;
+      this.isRealMoneyActive = false;
+      const errCode = json?.errorcode ? ` [${json.errorcode}]` : '';
+      if (loginRes.formattedError) {
+        this.lastAuthError = `${loginRes.formattedError}${errCode}`;
+      } else {
+        const errMsg =
+          json?.message ||
+          (loginRes.ok
+            ? 'Angel One SmartAPI returned an empty or non-JSON login response.'
+            : `Angel One SmartAPI login failed (HTTP ${loginRes.status}).`);
+        this.lastAuthError = `${errMsg}${errCode}`;
+      }
+      this.recordApiErrorLog({
+        operation: 'SMARTAPI_LOGIN',
+        endpoint: SMARTAPI_LOGIN_URL,
+        activeIp: this.detectedPublicIp,
+        errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${loginRes.status}`,
+        message: this.lastAuthError,
+        recoveryAction: loginRes.unregisteredIp
+          ? 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL'
+          : 'LOGIN_REJECTED_BY_BROKER',
+      });
+
+      return {
+        success: false,
+        message: loginRes.formattedError ? this.lastAuthError : `Angel One login rejected: ${this.lastAuthError}`,
+        data: {
+          httpStatus: loginRes.status,
+          errorCode: json?.errorcode || null,
+          unregisteredIp: loginRes.unregisteredIp,
+          serverOutboundIp: this.getEffectivePublicIp(),
+        },
+      };
+    } catch (err: any) {
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.jwtToken = null;
+      this.isRealMoneyActive = false;
+      const loginErrMsg = err?.message || 'Network error while reaching Angel One SmartAPI login.';
+      this.lastAuthError = loginErrMsg;
+      this.recordApiErrorLog({
+        operation: 'SMARTAPI_LOGIN',
+        endpoint: SMARTAPI_LOGIN_URL,
+        activeIp: this.detectedPublicIp,
+        errorCode: 'LOGIN_NETWORK_ERROR',
+        message: loginErrMsg,
+        recoveryAction: 'TRIGGER_AUTO_RECOVERY',
+      });
+      return {
+        success: false,
+        message: `Angel One SmartAPI connection failed: ${this.lastAuthError}`,
+      };
+    }
+  }
+
+  /**
+   * Fetch live RMS Funds / Margin from Angel One Account (supports both Admin and Subscriber sessions)
+   */
+  public async fetchRMSBalance(ctx?: AngelBrokerSessionContext): Promise<{
+    net: number;
+    availableCash: number;
+    availableLimitMargin: number;
+    collateral: number;
+    marginUsed: number;
+    fetched: boolean;
+  }> {
+    const timeStr = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+    let auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified && ctx?.role === 'SUBSCRIBER' && ctx.subscriberEmail) {
+      await this.ensureSubscriberSessionLive(ctx.subscriberEmail);
+      auth = this.resolveActiveSessionAuth(ctx);
+    }
+    if (!auth.verified) {
+      if (auth.isAdmin) {
+        this.lastFundsSyncTime = timeStr;
+        return {
+          net: this.availableMargin,
+          availableCash: this.availableCash,
+          availableLimitMargin: this.availableMargin,
+          collateral: this.collateral,
+          marginUsed: this.marginUsed,
+          fetched: false,
+        };
+      }
+      return {
+        net: auth.subscriberSession?.availableMargin ?? 0,
+        availableCash: auth.subscriberSession?.availableCash ?? 0,
+        availableLimitMargin: auth.subscriberSession?.availableMargin ?? 0,
+        collateral: auth.subscriberSession?.collateral ?? 0,
+        marginUsed: auth.subscriberSession?.marginUsed ?? 0,
+        fetched: false,
+      };
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { ok, json } = await this.smartApiFetchWithRecovery(
+          SMARTAPI_RMS_URL,
+          { method: 'GET', timeoutMs: 7000 },
+          ctx
+        );
+
+        if (ok && json?.status && json?.data) {
+          const net =
+            json.data.net !== undefined ? Number(parseFloat(json.data.net).toFixed(2)) || 0 : 0;
+          const cash =
+            json.data.availablecash !== undefined
+              ? Number(parseFloat(json.data.availablecash).toFixed(2)) || 0
+              : 0;
+          const availableLimitMargin =
+            json.data.availablelimitmargin !== undefined
+              ? Number(parseFloat(json.data.availablelimitmargin).toFixed(2)) || 0
+              : Math.max(net, cash);
+          const collateral =
+            json.data.collateral !== undefined
+              ? Number(parseFloat(json.data.collateral).toFixed(2)) || 0
+              : 0;
+          const rawUtilised =
+            json.data.utiliseddebits ?? json.data.utilisedexposure ?? json.data.utilisedspan ?? 0;
+          const marginUsed = Number(parseFloat(String(rawUtilised)).toFixed(2)) || 0;
+
+          if (auth.isAdmin) {
+            this.availableMargin = Math.max(net, availableLimitMargin);
+            this.availableCash = cash;
+            this.collateral = collateral;
+            this.marginUsed = marginUsed;
+            this.lastFundsSyncTime = timeStr;
+          } else if (auth.subscriberSession) {
+            auth.subscriberSession.availableMargin = Math.max(net, availableLimitMargin);
+            auth.subscriberSession.availableCash = cash;
+            auth.subscriberSession.collateral = collateral;
+            auth.subscriberSession.marginUsed = marginUsed;
+            auth.subscriberSession.lastFundsSyncTime = timeStr;
+          }
+
+          return { net, availableCash: cash, availableLimitMargin, collateral, marginUsed, fetched: true };
+        }
+      } catch {
+        // Retry once on transient network / rate-limit error
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    if (auth.isAdmin) {
+      return {
+        net: this.availableMargin,
+        availableCash: this.availableCash,
+        availableLimitMargin: this.availableMargin,
+        collateral: this.collateral,
+        marginUsed: this.marginUsed,
+        fetched: false,
+      };
+    }
+    return {
+      net: auth.subscriberSession?.availableMargin ?? 0,
+      availableCash: auth.subscriberSession?.availableCash ?? 0,
+      availableLimitMargin: auth.subscriberSession?.availableMargin ?? 0,
+      collateral: auth.subscriberSession?.collateral ?? 0,
+      marginUsed: auth.subscriberSession?.marginUsed ?? 0,
+      fetched: false,
+    };
+  }
+
+  /**
+   * Lazy-load & cache Angel One's official OpenAPIScripMaster.json for NFO options & NSE equities.
+   * Resolves both human-readable ("NIFTY 25700 CE") and exact broker tradingsymbols ("NIFTY29DEC2625700CE").
+   */
+  public async ensureScripMasterLoaded(force = false): Promise<void> {
+    const SIX_HOURS = 6 * 60 * 60 * 1000;
+    if (!force && this.nfoOptionIndex.size > 0 && Date.now() - this.scripMasterLoadedAt < SIX_HOURS) {
+      return;
+    }
+    if (this.scripMasterLoadingPromise) {
+      return this.scripMasterLoadingPromise;
+    }
+
+    this.scripMasterLoadingPromise = (async () => {
+      try {
+        const controller = new AbortController();
+        // OpenAPIScripMaster.json is ~42 MB; allow 30s so download never aborts prematurely
+        const timer = setTimeout(() => controller.abort(), 30000);
+        timer.unref?.();
+        let res: Response;
+        try {
+          res = await fetch(SMARTAPI_SCRIP_MASTER_URL, { signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!res.ok) {
+          throw new Error(`Scrip Master HTTP ${res.status}`);
+        }
+        const list = (await res.json()) as any[];
+        if (!Array.isArray(list)) {
+          throw new Error('Unexpected Scrip Master JSON structure');
+        }
+
+        // Strictly exclude contracts whose expiry has already passed
+        const nowMs = Date.now();
+        const nextIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextMcxOptIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextMcxFutIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextByTradingSymbol = new Map<string, ScripMasterOptionEntry>();
+        const nextNseEq = new Map<string, { token: string; symbol: string }>();
+
+        for (const item of list) {
+          const exch = String(item?.exch_seg || '').toUpperCase();
+          const sym = String(item?.symbol || '').toUpperCase().trim();
+          const token = String(item?.token || '').trim();
+          if (!sym || !token) continue;
+
+          if (exch === 'NSE' && sym.endsWith('-EQ')) {
+            const base = sym.slice(0, -3);
+            nextNseEq.set(sym, { token, symbol: sym });
+            if (!nextNseEq.has(base)) {
+              nextNseEq.set(base, { token, symbol: sym });
+            }
+            continue;
+          }
+
+          if (exch !== 'NFO' && exch !== 'MCX') continue;
+          const instr = String(item?.instrumenttype || '').toUpperCase();
+          const isNfoValid =
+            exch === 'NFO' &&
+            (instr === 'OPTIDX' || instr === 'OPTSTK' || instr === 'FUTIDX' || instr === 'FUTSTK');
+          const isMcxValid =
+            exch === 'MCX' &&
+            (instr === 'OPTFUT' || instr === 'OPTCOM' || instr === 'FUTCOM' || instr === 'FUTIDX');
+          if (!isNfoValid && !isMcxValid) continue;
+
+          const expiryMs = parseAngelExpiryToMs(String(item?.expiry || ''));
+          if (expiryMs < nowMs) continue;
+
+          const baseName = String(item?.name || '').toUpperCase().trim();
+          const rawStrike = Number(item?.strike || 0);
+          const strike = rawStrike > 0 ? Number((rawStrike / 100).toFixed(2)) : 0;
+          const rawTickPaise = Number(item?.tick_size || 5);
+          const parsedTick =
+            Number.isFinite(rawTickPaise) && rawTickPaise > 0
+              ? Number((rawTickPaise / 100).toFixed(2))
+              : 0.05;
+          const tickSize = exch === 'MCX' ? Math.max(0.05, parsedTick) : Math.max(0.05, parsedTick);
+          const freezeQty = Math.max(0, Math.floor(Number(item?.freeze_qty || 0)));
+          const lotsize = Math.max(1, Number(item.lotsize || 1));
+
+          if (instr === 'FUTIDX' || instr === 'FUTSTK' || instr === 'FUTCOM') {
+            const futEntry: ScripMasterOptionEntry = {
+              token,
+              symbol: sym,
+              name: baseName,
+              expiryMs,
+              expiryRaw: String(item.expiry || ''),
+              strike: 0,
+              lotsize,
+              optionType: 'FUT',
+              instrumenttype: instr as ScripMasterOptionEntry['instrumenttype'],
+              tickSize,
+              freezeQty,
+              exch_seg: exch,
+            };
+            nextByTradingSymbol.set(sym, futEntry);
+            if (exch === 'MCX' && baseName) {
+              const bucket = nextMcxFutIndex.get(baseName);
+              if (bucket) bucket.push(futEntry);
+              else nextMcxFutIndex.set(baseName, [futEntry]);
+            }
+            continue;
+          }
+
+          const optType: 'CE' | 'PE' | null = sym.endsWith('CE')
+            ? 'CE'
+            : sym.endsWith('PE')
+            ? 'PE'
+            : null;
+          if (!optType || !strike) continue;
+
+          const key = `${baseName}|${strike}|${optType}`;
+          const entry: ScripMasterOptionEntry = {
+            token,
+            symbol: sym,
+            name: baseName,
+            expiryMs,
+            expiryRaw: String(item.expiry || ''),
+            strike,
+            lotsize,
+            optionType: optType,
+            instrumenttype: instr as ScripMasterOptionEntry['instrumenttype'],
+            tickSize,
+            freezeQty,
+            exch_seg: exch,
+          };
+          nextByTradingSymbol.set(sym, entry);
+          const targetOptMap = exch === 'MCX' ? nextMcxOptIndex : nextIndex;
+          const bucket = targetOptMap.get(key);
+          if (bucket) {
+            bucket.push(entry);
+          } else {
+            targetOptMap.set(key, [entry]);
+          }
+        }
+
+        const nextLotSizes = new Map<string, number>();
+        for (const bucket of nextIndex.values()) {
+          bucket.sort((a, b) => a.expiryMs - b.expiryMs);
+          const first = bucket[0];
+          if (first && first.name && first.lotsize > 0 && !nextLotSizes.has(first.name)) {
+            nextLotSizes.set(first.name, first.lotsize);
+          }
+        }
+        for (const bucket of nextMcxOptIndex.values()) {
+          bucket.sort((a, b) => a.expiryMs - b.expiryMs);
+        }
+        for (const bucket of nextMcxFutIndex.values()) {
+          bucket.sort((a, b) => a.expiryMs - b.expiryMs);
+        }
+
+        this.nfoOptionIndex = nextIndex;
+        this.mcxOptionIndex = nextMcxOptIndex;
+        this.mcxFutureIndex = nextMcxFutIndex;
+        this.nfoByTradingSymbol = nextByTradingSymbol;
+        this.nseEqBySymbol = nextNseEq;
+        this.scripMasterLoadedAt = Date.now();
+        this.scripMasterLastError = null;
+        if (nextLotSizes.size > 0) {
+          updateLiveOptionLotSizes(nextLotSizes);
+        }
+      } catch (err: any) {
+        this.scripMasterLastError = err?.message || 'Failed to load Angel One NFO Scrip Master.';
+      } finally {
+        this.scripMasterLoadingPromise = null;
+      }
+    })();
+
+    return this.scripMasterLoadingPromise;
+  }
+
+  /**
+   * Read-only authenticated fallback against Angel One's official searchScrip API
+   * when a symbol is missing from or not yet cached in OpenAPIScripMaster.json.
+   */
+  private async searchScripLive(
+    exchange: string,
+    searchText: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{ exchange: string; tradingsymbol: string; symboltoken: string } | null> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified || !searchText.trim()) return null;
+    try {
+      const { json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_SEARCH_SCRIP_URL,
+        {
+          method: 'POST',
+          timeoutMs: 8000,
+          body: JSON.stringify({
+            exchange: exchange || 'NFO',
+            searchscrip: searchText.trim().toUpperCase(),
+          }),
+        },
+        ctx
+      );
+      const rows = Array.isArray(json?.data) ? json.data : [];
+      if (rows.length === 0) return null;
+      const cleanTarget = searchText.trim().toUpperCase();
+      const exact =
+        rows.find((r: any) => String(r?.tradingsymbol || '').toUpperCase() === cleanTarget) ||
+        rows.find((r: any) => String(r?.tradingsymbol || '').toUpperCase() === `${cleanTarget}-EQ`) ||
+        rows[0];
+      const token = String(exact?.symboltoken || '').trim();
+      const tsym = String(exact?.tradingsymbol || '').trim().toUpperCase();
+      const exch = String(exact?.exchange || exchange || 'NFO').trim().toUpperCase();
+      if (!token || !tsym) return null;
+      return { exchange: exch, tradingsymbol: tsym, symboltoken: token };
+    } catch {
+      return null;
+    }
+  }
+
+  private normalizeUnderlyingAlias(raw: string): string {
+    const cleaned = raw.trim().toUpperCase().replace(/\.(NS|BO)$/i, '').replace(/-EQ$/i, '');
+    const aliasMap: Record<string, string> = {
+      NIFTY50: 'NIFTY',
+      'NIFTY 50': 'NIFTY',
+      'BANK NIFTY': 'BANKNIFTY',
+      TATAMOTORS: 'TMPV',
+      ZOMATO: 'ETERNAL',
+      'MCDOWELL-N': 'UNITDSPR',
+    };
+    return aliasMap[cleaned] || cleaned;
+  }
+
+  /**
+   * Resolve exact Angel One `symboltoken` & `tradingsymbol`.
+   * Supports:
+   *  - Explicit `symboltoken` passthrough (instant resolution for stored open positions on exit/SL)
+   *  - Already-formatted NFO tradingsymbols (e.g. `TATASTEEL23NOV26165PE`, `NIFTY29DEC2625700CE`)
+   *  - Space-separated option descriptors (e.g. `NIFTY 25700 CE`, `SBIN 822.5 PE`) with nearest-strike fallback
+   *  - NSE Cash Equities via static map + dynamic Scrip Master (`RELIANCE`, `TATAMOTORS`, `BAJAJ-AUTO`, etc.)
+   *  - Live Angel One `searchScrip` API fallback when authenticated
+   * Never silently substitutes spot index tokens (99926000) for NFO option orders.
+   */
+  public async resolveContractToken(
+    rawSymbol: string,
+    requestedExchange?: 'AUTO' | 'NFO' | 'NSE' | 'BSE' | 'BFO' | 'MCX',
+    explicitSymbolToken?: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<
+    | {
+        resolved: true;
+        exchange: string;
+        tradingsymbol: string;
+        symboltoken: string;
+        lotsize?: number;
+        expiry?: string;
+        instrumenttype?: 'OPTIDX' | 'OPTSTK' | 'FUTIDX' | 'FUTSTK' | 'OPTFUT' | 'OPTCOM' | 'FUTCOM' | 'EQ';
+        tickSize?: number;
+        freezeQty?: number;
+      }
+    | {
+        resolved: false;
+        exchange: string;
+        tradingsymbol: string;
+        error: string;
+      }
+  > {
+    const clean = String(rawSymbol || '').trim().toUpperCase().replace(/\.(NS|BO)$/i, '');
+    const cleanToken = String(explicitSymbolToken || '').trim();
+    const isMcxSymbol = requestedExchange === 'MCX' || isMcxCommoditySymbol(clean);
+
+    // 0. Fast-path: caller already has verified broker symboltoken + formatted tradingsymbol (e.g. exit / SL order)
+    if (cleanToken && clean && !clean.includes(' ')) {
+      const inferredExch =
+        requestedExchange && requestedExchange !== 'AUTO'
+          ? requestedExchange
+          : isMcxSymbol
+          ? 'MCX'
+          : clean.endsWith('CE') || clean.endsWith('PE') || clean.endsWith('FUT')
+          ? 'NFO'
+          : 'NSE';
+      const cachedMeta = this.nfoByTradingSymbol.get(clean);
+      const inferredInstr:
+        | 'OPTIDX'
+        | 'OPTSTK'
+        | 'FUTIDX'
+        | 'FUTSTK'
+        | 'OPTFUT'
+        | 'OPTCOM'
+        | 'FUTCOM'
+        | 'EQ' =
+        cachedMeta?.instrumenttype ||
+        (inferredExch === 'MCX'
+          ? clean.endsWith('FUT')
+            ? 'FUTCOM'
+            : 'OPTFUT'
+          : inferredExch === 'NFO'
+          ? /^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTYNXT50)\d/.test(clean)
+            ? clean.endsWith('FUT')
+              ? 'FUTIDX'
+              : 'OPTIDX'
+            : clean.endsWith('FUT')
+            ? 'FUTSTK'
+            : 'OPTSTK'
+          : 'EQ');
+      return {
+        resolved: true,
+        exchange: cachedMeta?.exch_seg || inferredExch,
+        tradingsymbol: clean,
+        symboltoken: cleanToken,
+        lotsize: cachedMeta?.lotsize,
+        expiry: cachedMeta?.expiryRaw,
+        instrumenttype: inferredInstr,
+        tickSize: cachedMeta?.tickSize,
+        freezeQty: cachedMeta?.freezeQty,
+      };
+    }
+
+    const pickActiveCandidate = (candidates: ScripMasterOptionEntry[]): ScripMasterOptionEntry | null => {
+      if (!candidates || candidates.length === 0) return null;
+      const nowMs = Date.now();
+      const nonExpired = candidates.filter((c) => c.expiryMs >= nowMs);
+      if (nonExpired.length === 0) return null;
+      // Avoid picking a contract within 10 minutes of 15:30 IST expiry close if a next expiry exists
+      const safeBuffer = nonExpired.find((c) => c.expiryMs - nowMs > 10 * 60 * 1000);
+      return safeBuffer || nonExpired[0];
+    };
+
+    const resolveOptionByParts = async (
+      rawUnderlying: string,
+      rawStrikeVal: number,
+      optType: 'CE' | 'PE',
+      exchange: string
+    ) => {
+      const underlying = this.normalizeUnderlyingAlias(rawUnderlying);
+      const strike = Number(rawStrikeVal.toFixed(2));
+      const strikeRounded = Math.round(rawStrikeVal);
+
+      await this.ensureScripMasterLoaded();
+      const lookupKeys = Array.from(
+        new Set([
+          `${underlying}|${strike}|${optType}`,
+          `${underlying}|${strikeRounded}|${optType}`,
+          ...(underlying !== rawUnderlying
+            ? [`${rawUnderlying}|${strike}|${optType}`, `${rawUnderlying}|${strikeRounded}|${optType}`]
+            : []),
+        ])
+      );
+      const optionIndex = exchange === 'MCX' ? this.mcxOptionIndex : this.nfoOptionIndex;
+      for (const key of lookupKeys) {
+        const candidates = optionIndex.get(key);
+        const nearest = candidates ? pickActiveCandidate(candidates) : null;
+        if (nearest) {
+          return {
+            resolved: true as const,
+            exchange: nearest.exch_seg || exchange,
+            tradingsymbol: nearest.symbol,
+            symboltoken: nearest.token,
+            lotsize: nearest.lotsize,
+            expiry: nearest.expiryRaw,
+            instrumenttype: nearest.instrumenttype,
+            tickSize: nearest.tickSize,
+            freezeQty: nearest.freezeQty,
+          };
+        }
+      }
+
+      // Nearest-strike fallback (within ±3% or ±100 points) when calculated strike is off by 1–2 steps
+      let bestNearest: ScripMasterOptionEntry | null = null;
+      let bestDiff = Number.MAX_SAFE_INTEGER;
+      const targetNames = new Set([underlying, rawUnderlying]);
+      const tolerance = Math.max(100, strike * 0.03);
+      for (const bucket of optionIndex.values()) {
+        const first = pickActiveCandidate(bucket);
+        if (!first || first.optionType !== optType || !targetNames.has(first.name)) continue;
+        const diff = Math.abs(first.strike - strike);
+        if (diff <= tolerance && diff < bestDiff) {
+          bestDiff = diff;
+          bestNearest = first;
+        }
+      }
+      if (bestNearest) {
+        return {
+          resolved: true as const,
+          exchange: bestNearest.exch_seg || exchange,
+          tradingsymbol: bestNearest.symbol,
+          symboltoken: bestNearest.token,
+          lotsize: bestNearest.lotsize,
+          expiry: bestNearest.expiryRaw,
+          instrumenttype: bestNearest.instrumenttype,
+          tickSize: bestNearest.tickSize,
+          freezeQty: bestNearest.freezeQty,
+        };
+      }
+
+      // Authenticated Angel One live searchScrip fallback
+      const liveFound = await this.searchScripLive(exchange, `${underlying} ${strikeRounded} ${optType}`, ctx);
+      if (liveFound) {
+        const inferredInstr =
+          exchange === 'MCX'
+            ? ('OPTFUT' as const)
+            : /^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTYNXT50)\d/.test(liveFound.tradingsymbol)
+            ? ('OPTIDX' as const)
+            : ('OPTSTK' as const);
+        return {
+          resolved: true as const,
+          exchange: liveFound.exchange,
+          tradingsymbol: liveFound.tradingsymbol,
+          symboltoken: liveFound.symboltoken,
+          instrumenttype: inferredInstr,
+        };
+      }
+      return null;
+    };
+
+    // 0b. Space-separated Commodity/MCX Futures format: "CRUDEOIL FUT", "GOLDM FUT", "NATURALGAS FUT"
+    const futMatch = clean.match(/^([A-Z0-9&_\-]+)\s+FUT$/);
+    if (futMatch) {
+      const underlying = futMatch[1].trim();
+      const targetExch =
+        requestedExchange && requestedExchange !== 'AUTO'
+          ? requestedExchange
+          : isMcxCommoditySymbol(underlying)
+          ? 'MCX'
+          : 'NFO';
+      await this.ensureScripMasterLoaded();
+      if (targetExch === 'MCX') {
+        const candidates = this.mcxFutureIndex.get(underlying);
+        const nearestFut = candidates ? pickActiveCandidate(candidates) : null;
+        if (nearestFut) {
+          return {
+            resolved: true,
+            exchange: 'MCX',
+            tradingsymbol: nearestFut.symbol,
+            symboltoken: nearestFut.token,
+            lotsize: nearestFut.lotsize,
+            expiry: nearestFut.expiryRaw,
+            instrumenttype: nearestFut.instrumenttype,
+            tickSize: nearestFut.tickSize,
+            freezeQty: nearestFut.freezeQty,
+          };
+        }
+      }
+      const liveFut = await this.searchScripLive(targetExch, `${underlying} FUT`, ctx);
+      if (liveFut) {
+        return {
+          resolved: true,
+          exchange: liveFut.exchange,
+          tradingsymbol: liveFut.tradingsymbol,
+          symboltoken: liveFut.symboltoken,
+          instrumenttype: targetExch === 'MCX' ? 'FUTCOM' : 'FUTSTK',
+        };
+      }
+      return {
+        resolved: false,
+        exchange: targetExch,
+        tradingsymbol: clean,
+        error:
+          this.scripMasterLastError ||
+          `Unable to resolve active ${targetExch} futures contract token for "${clean}" in Angel One Scrip Master.`,
+      };
+    }
+
+    // 1. Space-separated option format: "NIFTY 25700 CE", "CRUDEOIL 6150 CE", "GOLDM 77200 PE"
+    const optMatch = clean.match(/^([A-Z0-9&_\- ]+?)\s+(\d+(?:\.\d+)?)\s+(CE|PE)$/);
+    if (optMatch) {
+      const underlyingPart = optMatch[1].trim();
+      const exchange =
+        requestedExchange && requestedExchange !== 'AUTO'
+          ? requestedExchange
+          : isMcxCommoditySymbol(underlyingPart)
+          ? 'MCX'
+          : 'NFO';
+      const resolvedOpt = await resolveOptionByParts(
+        underlyingPart,
+        Number(optMatch[2]),
+        optMatch[3] as 'CE' | 'PE',
+        exchange
+      );
+      if (resolvedOpt) return resolvedOpt;
+
+      return {
+        resolved: false,
+        exchange,
+        tradingsymbol: clean,
+        error:
+          this.scripMasterLastError ||
+          `Unable to resolve active ${exchange} option contract token for "${clean}" in Angel One Scrip Master.`,
+      };
+    }
+
+    // 2. Already-formatted NFO/MCX option or futures tradingsymbol (e.g. "TATASTEEL23NOV26165PE", "CRUDEOIL19DEC266100CE")
+    const looksLikeFormattedDerivative =
+      !clean.includes(' ') &&
+      (clean.endsWith('CE') || clean.endsWith('PE') || clean.endsWith('FUT')) &&
+      /\d/.test(clean);
+    if (looksLikeFormattedDerivative || requestedExchange === 'NFO' || requestedExchange === 'MCX') {
+      await this.ensureScripMasterLoaded();
+      const targetExch =
+        requestedExchange && requestedExchange !== 'AUTO'
+          ? requestedExchange
+          : isMcxSymbol
+          ? 'MCX'
+          : 'NFO';
+      const exactDeriv = this.nfoByTradingSymbol.get(clean);
+      if (exactDeriv && exactDeriv.expiryMs >= Date.now()) {
+        return {
+          resolved: true,
+          exchange: exactDeriv.exch_seg || targetExch,
+          tradingsymbol: exactDeriv.symbol,
+          symboltoken: exactDeriv.token,
+          lotsize: exactDeriv.lotsize,
+          expiry: exactDeriv.expiryRaw,
+          instrumenttype: exactDeriv.instrumenttype,
+          tickSize: exactDeriv.tickSize,
+          freezeQty: exactDeriv.freezeQty,
+        };
+      }
+
+      // Live searchScrip lookup for exact formatted NFO/MCX tradingsymbol
+      const liveExact = await this.searchScripLive(targetExch, clean, ctx);
+      if (liveExact) {
+        const inferredInstr =
+          targetExch === 'MCX'
+            ? liveExact.tradingsymbol.endsWith('FUT')
+              ? ('FUTCOM' as const)
+              : ('OPTFUT' as const)
+            : /^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTYNXT50)\d/.test(liveExact.tradingsymbol)
+            ? liveExact.tradingsymbol.endsWith('FUT')
+              ? ('FUTIDX' as const)
+              : ('OPTIDX' as const)
+            : liveExact.tradingsymbol.endsWith('FUT')
+            ? ('FUTSTK' as const)
+            : ('OPTSTK' as const);
+        return {
+          resolved: true,
+          exchange: liveExact.exchange,
+          tradingsymbol: liveExact.tradingsymbol,
+          symboltoken: liveExact.symboltoken,
+          instrumenttype: inferredInstr,
+        };
+      }
+
+      // Parse underlying + expiry + strike + CE/PE from formatted NFO/MCX symbol
+      const formattedOptMatch = clean.match(
+        /^([A-Z0-9&_-]+?)(\d{2}[A-Z]{3}\d{2})(\d+(?:\.\d+)?)(CE|PE)$/
+      );
+      if (formattedOptMatch) {
+        const fallbackOpt = await resolveOptionByParts(
+          formattedOptMatch[1],
+          Number(formattedOptMatch[3]),
+          formattedOptMatch[4] as 'CE' | 'PE',
+          targetExch
+        );
+        if (fallbackOpt) return fallbackOpt;
+      }
+
+      if (looksLikeFormattedDerivative) {
+        return {
+          resolved: false,
+          exchange: targetExch,
+          tradingsymbol: clean,
+          error:
+            this.scripMasterLastError ||
+            `Formatted ${targetExch} contract "${clean}" was not found in active Angel One Scrip Master.`,
+        };
+      }
+    }
+
+    // 3. Direct NSE equity (static map first, then dynamic Scrip Master, then live searchScrip)
+    const normalizedEq = this.normalizeUnderlyingAlias(clean);
+    const baseSymbol = clean.split(' ')[0];
+    const eqInfo =
+      ANGEL_SYMBOL_TOKENS[clean] ||
+      ANGEL_SYMBOL_TOKENS[normalizedEq] ||
+      ANGEL_SYMBOL_TOKENS[baseSymbol];
+    const exchange = requestedExchange && requestedExchange !== 'AUTO' ? requestedExchange : 'NSE';
+    if (eqInfo) {
+      return {
+        resolved: true,
+        exchange,
+        tradingsymbol: eqInfo.tradingsymbol,
+        symboltoken: eqInfo.symboltoken,
+      };
+    }
+
+    await this.ensureScripMasterLoaded();
+    const dynamicEq =
+      this.nseEqBySymbol.get(clean) ||
+      this.nseEqBySymbol.get(normalizedEq) ||
+      this.nseEqBySymbol.get(baseSymbol);
+    if (dynamicEq) {
+      return {
+        resolved: true,
+        exchange,
+        tradingsymbol: dynamicEq.symbol,
+        symboltoken: dynamicEq.token,
+      };
+    }
+
+    const liveEq = await this.searchScripLive(exchange, normalizedEq, ctx);
+    if (liveEq) {
+      return {
+        resolved: true,
+        exchange: liveEq.exchange,
+        tradingsymbol: liveEq.tradingsymbol,
+        symboltoken: liveEq.symboltoken,
+      };
+    }
+
+    return {
+      resolved: false,
+      exchange,
+      tradingsymbol: clean,
+      error: `No Angel One symboltoken mapping found for "${clean}".`,
+    };
+  }
+
+  public getAvailableMargin(): number {
+    return this.availableMargin;
+  }
+
+  public getAvailableCash(): number {
+    return this.availableCash;
+  }
+
+  public setCustomMargin(net: number, cash?: number): void {
+    this.availableMargin = Number(net.toFixed(2));
+    this.availableCash = cash !== undefined ? Number(cash.toFixed(2)) : Number((net * 0.9).toFixed(2));
+    this.lastFundsSyncTime = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+  }
+
+  public deductMargin(amount: number): boolean {
+    if (this.availableMargin >= amount) {
+      this.availableMargin = Number((this.availableMargin - amount).toFixed(2));
+      this.marginUsed = Number((this.marginUsed + amount).toFixed(2));
+      return true;
+    }
+    return false;
+  }
+
+  public releaseMargin(amount: number, pnl: number): void {
+    this.marginUsed = Math.max(0, Number((this.marginUsed - amount).toFixed(2)));
+    this.availableMargin = Number((this.availableMargin + amount + pnl).toFixed(2));
+    if (this.availableCash) {
+      this.availableCash = Number((this.availableCash + pnl).toFixed(2));
+    }
+  }
+
+  public disconnect(): void {
+    this.clearCredentials();
+  }
+
+  /**
+   * Fetch real-time LTP directly from Angel One SmartAPI.
+   * Uses the modern Market Data Quote API (`market/v1/quote/`, mode: LTP) first,
+   * then automatically falls back to `order/v1/getLtpData`.
+   */
+  public async fetchLiveLtp(
+    exchange: string,
+    tradingsymbol: string,
+    symboltoken: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<number | null> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified || !tradingsymbol || !symboltoken) return null;
+    const exch = exchange || 'NFO';
+
+    // 1. Primary: SmartAPI Market Data Quote endpoint (mode: LTP)
+    try {
+      const { ok, json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_MARKET_QUOTE_URL,
+        {
+          method: 'POST',
+          timeoutMs: 4500,
+          body: JSON.stringify({
+            mode: 'LTP',
+            exchangeTokens: {
+              [exch]: [String(symboltoken)],
+            },
+          }),
+        },
+        ctx
+      );
+      const fetched = Array.isArray(json?.data?.fetched) ? json.data.fetched : [];
+      const firstLtp = Number(fetched[0]?.ltp ?? 0);
+      if (ok && Number.isFinite(firstLtp) && firstLtp > 0) {
+        return firstLtp;
+      }
+    } catch {
+      // Fall through to legacy getLtpData
+    }
+
+    // 2. Fallback: Legacy order/v1/getLtpData
+    try {
+      const { json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_LTP_DATA_URL,
+        {
+          method: 'POST',
+          timeoutMs: 4500,
+          body: JSON.stringify({
+            exchange: exch,
+            tradingsymbol,
+            symboltoken,
+          }),
+        },
+        ctx
+      );
+      const ltp = Number(json?.data?.ltp ?? 0);
+      return Number.isFinite(ltp) && ltp > 0 ? ltp : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Attempt to refresh an expired Angel One SmartAPI JWT token using `generateTokens`
+   * (or automatic TOTP re-login if refresh token is unavailable and totpSecret is configured).
+   */
+  public async refreshAccessToken(ctx?: AngelBrokerSessionContext): Promise<boolean> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.apiKey) return false;
+
+    const refreshToken = auth.isAdmin
+      ? this.refreshToken
+      : ctx?.subscriberEmail
+      ? this.subscriberSessions.get(this.normalizeSubEmail(ctx.subscriberEmail))?.refreshToken || null
+      : null;
+
+    if (refreshToken) {
+      try {
+        await this.ensureOutboundIpDetected();
+        const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_REFRESH_TOKEN_URL, {
+          method: 'POST',
+          timeoutMs: 6500,
+          headers: this.buildSmartApiHeaders(true, {
+            apiKey: auth.apiKey,
+            jwtToken: auth.jwtToken,
+          }),
+          body: JSON.stringify({ refreshToken }),
+        });
+        let json: any = null;
+        if (res.rawText && res.rawText.trim().startsWith('{')) {
+          try {
+            json = JSON.parse(res.rawText);
+          } catch {
+            json = null;
+          }
+        }
+        const newJwt = String(json?.data?.jwtToken || '').trim();
+        const newRefresh = String(json?.data?.refreshToken || '').trim();
+        if (res.ok && json?.status === true && newJwt) {
+          if (auth.isAdmin) {
+            this.jwtToken = newJwt;
+            if (newRefresh) this.refreshToken = newRefresh;
+            this.isConnected = true;
+            this.isRealSessionAuthenticated = true;
+            this.lastAuthError = null;
+          } else if (ctx?.subscriberEmail) {
+            const sub = this.subscriberSessions.get(this.normalizeSubEmail(ctx.subscriberEmail));
+            if (sub) {
+              sub.jwtToken = newJwt;
+              if (newRefresh) sub.refreshToken = newRefresh;
+            }
+          }
+          return true;
+        }
+      } catch {
+        // Fall through to TOTP re-login for Admin if configured
+      }
+    }
+
+    if (auth.isAdmin && this.apiKey && this.clientCode && this.mpin && this.totpSecret) {
+      const relogin = await this.connect({
+        apiKey: this.apiKey,
+        clientCode: this.clientCode,
+        mpin: this.mpin,
+        totpSecret: this.totpSecret,
+      });
+      return relogin.success;
+    }
+    return false;
+  }
+
+  /**
+   * Place a REAL awaited intraday/F&O order via Angel One SmartAPI `placeOrder`.
+   * Features:
+   *  - Exact live NSE lot-size alignment from Angel One Scrip Master
+   *  - Automatic JWT refresh + retry on expired session token (AG8001/AG8002/AB1010)
+   *  - Automatic MARKET -> marketable tick-aligned LIMIT fallback when NSE/Angel One blocks MARKET on stock options
+   *  - Automatic INTRADAY -> CARRYFORWARD fallback when MIS is blocked for a contract
+   * Strictly rejects if no verified SmartAPI JWT session exists or if Angel One rejects the order.
+   * Never fabricates a fake local `AO-ORD-...` ID.
+   */
+  public async placeOrderLive(
+    order: AngelOrderPayload,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<AngelOrderResult> {
+    const symbolClean = String(order.symbol || '').trim().toUpperCase();
+    let ordertype: 'MARKET' | 'LIMIT' | 'STOPLOSS_LIMIT' | 'STOPLOSS_MARKET' =
+      order.ordertype || this.routingContract.ordertype || 'MARKET';
+    // Enforce valid Angel One variety <-> ordertype pairing (prevents AB1007 invalid variety rejections)
+    let variety: 'NORMAL' | 'STOPLOSS' | 'AMO' | 'ROBO' =
+      order.variety || this.routingContract.variety || 'NORMAL';
+    if (ordertype === 'STOPLOSS_LIMIT' || ordertype === 'STOPLOSS_MARKET') {
+      variety = 'STOPLOSS';
+    } else if (variety === 'STOPLOSS' || variety === 'ROBO') {
+      variety = 'NORMAL';
+    }
+
+    let producttype: 'INTRADAY' | 'DELIVERY' | 'CARRYFORWARD' =
+      order.producttype || this.routingContract.producttype || 'INTRADAY';
+    const duration = order.duration || this.routingContract.duration || 'DAY';
+    let quantity = Math.max(1, Math.floor(order.quantity));
+    const timestamp = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
+    const isoNow = new Date().toISOString();
+
+    let auth = this.resolveActiveSessionAuth(ctx);
+    const activeTel = this.getMutableTelemetry(ctx);
+
+    if (!auth.verified && ctx?.role === 'SUBSCRIBER' && ctx.subscriberEmail) {
+      await this.ensureSubscriberSessionLive(ctx.subscriberEmail);
+      auth = this.resolveActiveSessionAuth(ctx);
+    }
+
+    if (!auth.verified) {
+      const errMsg = auth.errorMessage;
+      activeTel.lastApiResponse = {
+        received: false,
+        httpStatus: null,
+        status: false,
+        message: errMsg,
+        errorCode: 'BROKER_NOT_AUTHENTICATED',
+        orderId: null,
+        timestamp: isoNow,
+      };
+      return {
+        success: false,
+        isRealBrokerOrder: false,
+        orderId: '',
+        symbol: symbolClean,
+        tradingsymbol: symbolClean,
+        symboltoken: '',
+        side: order.side,
+        quantity,
+        variety,
+        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: order.price || 0,
+        timestamp,
+        errorCode: 'BROKER_NOT_AUTHENTICATED',
+        message: errMsg,
+      };
+    }
+
+    // STRICT APPROVED OUTBOUND IP GATE (BUY / SELL / SQUARE-OFF / PROTECTIVE_SL):
+    // Verify actual public outbound IP matches one of the 3 permanently locked approved IPs before placing ANY order.
+    const orderActionLabel =
+      order.orderPurpose === 'MANUAL_EXIT' ||
+      order.orderPurpose === 'SL_EXIT' ||
+      order.orderPurpose === 'TARGET_EXIT'
+        ? 'SQUARE_OFF'
+        : order.orderPurpose === 'PROTECTIVE_SL'
+        ? 'PROTECTIVE_SL'
+        : order.side;
+    const ipGate = await this.verifyApprovedOutboundIpForOrder({
+      actionLabel: orderActionLabel,
+      endpoint: SMARTAPI_PLACE_ORDER_URL,
+      symbol: symbolClean,
+      actorEmail: ctx?.subscriberEmail || null,
+    });
+    if (!ipGate.allowed) {
+      const ipBlockMsg =
+        ipGate.message ||
+        `STATIC_IP_MISMATCH: Outbound IP (${ipGate.activeIp || 'unverified'}) is not in permanently approved IPs (${ipGate.approvedIps.join(', ')}).`;
+      activeTel.lastApiResponse = {
+        received: false,
+        httpStatus: null,
+        status: false,
+        message: ipBlockMsg,
+        errorCode: 'STATIC_IP_MISMATCH',
+        orderId: null,
+        timestamp: isoNow,
+      };
+      return {
+        success: false,
+        isRealBrokerOrder: false,
+        orderId: '',
+        symbol: symbolClean,
+        tradingsymbol: symbolClean,
+        symboltoken: '',
+        side: order.side,
+        quantity,
+        variety,
+        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: order.price || 0,
+        timestamp,
+        errorCode: 'STATIC_IP_MISMATCH',
+        message: ipBlockMsg,
+      };
+    }
+
+    let contract = await this.resolveContractToken(
+      symbolClean,
+      order.exchange || this.routingContract.exchange,
+      order.symboltoken,
+      ctx
+    );
+    if (!contract.resolved) {
+      const shouldPreserveEntrySuccess =
+        order.orderPurpose === 'PROTECTIVE_SL' && activeTel.lastApiResponse.status === true;
+      if (!shouldPreserveEntrySuccess) {
+        activeTel.lastApiResponse = {
+          received: false,
+          httpStatus: null,
+          status: false,
+          message: contract.error,
+          errorCode: 'CONTRACT_TOKEN_UNRESOLVED',
+          orderId: null,
+          timestamp: isoNow,
+        };
+      }
+      return {
+        success: false,
+        isRealBrokerOrder: false,
+        orderId: '',
+        symbol: symbolClean,
+        tradingsymbol: contract.tradingsymbol,
+        symboltoken: '',
+        side: order.side,
+        quantity,
+        variety,
+        exchange: contract.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: order.price || 0,
+        timestamp,
+        errorCode: 'CONTRACT_TOKEN_UNRESOLVED',
+        message: contract.error,
+      };
+    }
+
+    const rawContractTick =
+      contract.tickSize && contract.tickSize > 0
+        ? contract.tickSize
+        : this.nfoByTradingSymbol.get(contract.tradingsymbol)?.tickSize || 0.05;
+    // NSE NFO/BFO options strictly require ₹0.05 minimum tick size
+    const contractTickSize =
+      contract.exchange === 'NFO' || contract.exchange === 'BFO' || contract.exchange === 'MCX'
+        ? Math.max(0.05, rawContractTick)
+        : Math.max(0.01, rawContractTick);
+    const roundTick = (val: number) => {
+      const t = contractTickSize >= 0.01 ? contractTickSize : 0.05;
+      const rounded = Math.round(val / t) * t;
+      return Number(Math.max(t, rounded).toFixed(2));
+    };
+
+    const alignQuantityToContract = (
+      lotSizeVal: number,
+      freezeQtyVal: number,
+      currentQty: number
+    ): number => {
+      let nextQty = currentQty;
+      if (contract.exchange === 'MCX') {
+        // Angel One SmartAPI MCX placeOrder expects quantity in number of MCX lots (e.g. 1, 2, 3) when Scrip Master lotsize === 1
+        const requestedLots =
+          typeof order.lots === 'number' && Number.isFinite(order.lots) && order.lots >= 1
+            ? Math.floor(order.lots)
+            : 1;
+        if (lotSizeVal > 1) {
+          nextQty = lotSizeVal * requestedLots;
+        } else {
+          nextQty = requestedLots;
+        }
+        return Math.max(1, nextQty);
+      }
+      if ((contract.exchange === 'NFO' || contract.exchange === 'BFO') && lotSizeVal > 0) {
+        if (typeof order.lots === 'number' && Number.isFinite(order.lots) && order.lots >= 1) {
+          nextQty = lotSizeVal * Math.max(1, Math.floor(order.lots));
+        } else if (nextQty % lotSizeVal !== 0) {
+          const computedLots = Math.max(1, Math.round(nextQty / lotSizeVal));
+          nextQty = computedLots * lotSizeVal;
+        }
+        // Respect NSE freeze quantity limit per order so exchange never rejects oversized single orders
+        if (freezeQtyVal > lotSizeVal && nextQty >= freezeQtyVal) {
+          const maxLots = Math.max(1, Math.floor((freezeQtyVal - 1) / lotSizeVal));
+          nextQty = maxLots * lotSizeVal;
+        }
+      }
+      return Math.max(1, nextQty);
+    };
+
+    // Align NFO/BFO/MCX quantity to exact live Angel One Scrip Master lot size & freeze qty
+    const cachedNfo = this.nfoByTradingSymbol.get(contract.tradingsymbol);
+    const resolvedLotSize = contract.lotsize || cachedNfo?.lotsize || 0;
+    const resolvedFreezeQty = contract.freezeQty || cachedNfo?.freezeQty || 0;
+    quantity = alignQuantityToContract(resolvedLotSize, resolvedFreezeQty, quantity);
+
+    // Ensure valid exchange-product mapping (DELIVERY is NSE equity only; NFO/BFO/MCX use INTRADAY or CARRYFORWARD)
+    if (
+      (contract.exchange === 'NFO' || contract.exchange === 'BFO' || contract.exchange === 'MCX') &&
+      producttype === 'DELIVERY'
+    ) {
+      producttype = 'CARRYFORWARD';
+    }
+
+    const computeMarketableLimitFromLtp = (liveLtp: number, side: 'BUY' | 'SELL', pctBuffer = 0.02): number => {
+      // Safe NSE LPP-compliant marketable offset: minimum 2 ticks (₹0.10), capped at ₹8 so low-premium options never breach LPP circuit
+      const minDelta = contractTickSize * 2;
+      const delta = Math.max(minDelta, Math.min(liveLtp * pctBuffer, 8));
+      return side === 'BUY'
+        ? roundTick(liveLtp + delta)
+        : roundTick(Math.max(contractTickSize, liveLtp - delta));
+    };
+
+    const triggerPriceStr =
+      order.triggerprice && order.triggerprice > 0 ? roundTick(order.triggerprice).toFixed(2) : '0';
+    let limitPrice = order.price && order.price > 0 ? roundTick(order.price) : 0;
+
+    // Proactively use real Angel One LTP + marketable LIMIT for NSE Stock Options (OPTSTK)
+    // because SEBI/NSE/Angel One routinely blocks MARKET orders on Stock Options, and also validate LIMIT orders never send price="0".
+    const isStockOption =
+      contract.exchange === 'NFO' &&
+      (contract.instrumenttype === 'OPTSTK' || cachedNfo?.instrumenttype === 'OPTSTK');
+
+    if (
+      order.orderPurpose !== 'PROTECTIVE_SL' &&
+      ((isStockOption && ordertype === 'MARKET') || ordertype === 'LIMIT')
+    ) {
+      const liveLtp = await this.fetchLiveLtp(
+        contract.exchange,
+        contract.tradingsymbol,
+        contract.symboltoken,
+        ctx
+      );
+      if (liveLtp && liveLtp > 0) {
+        if (isStockOption && ordertype === 'MARKET') {
+          ordertype = 'LIMIT';
+          limitPrice = computeMarketableLimitFromLtp(liveLtp, order.side, 0.02);
+        } else if (ordertype === 'LIMIT') {
+          // If caller passed a stale/synthetic price far from real LTP (or 0), re-anchor to marketable live LTP
+          const driftPct = limitPrice > 0 ? Math.abs(limitPrice - liveLtp) / liveLtp : 1;
+          if (limitPrice <= 0 || driftPct > 0.15) {
+            limitPrice = computeMarketableLimitFromLtp(liveLtp, order.side, 0.02);
+          }
+        }
+      } else if (ordertype === 'LIMIT' && limitPrice <= 0) {
+        // Never dispatch an illegal LIMIT order with price "0"
+        ordertype = 'MARKET';
+      }
+    }
+
+    const buildOrderPayload = (): Record<string, string> => {
+      const priceStr =
+        ordertype === 'MARKET' || ordertype === 'STOPLOSS_MARKET'
+          ? '0'
+          : limitPrice > 0
+          ? roundTick(limitPrice).toFixed(2)
+          : '0';
+      const payload: Record<string, string> = {
+        variety,
+        tradingsymbol: contract.tradingsymbol,
+        symboltoken: contract.symboltoken,
+        transactiontype: order.side,
+        exchange: contract.exchange,
+        ordertype,
+        producttype,
+        duration,
+        price: priceStr,
+        squareoff: '0',
+        stoploss: '0',
+        quantity: String(quantity),
+        disclosedquantity: '0',
+      };
+      if (ordertype === 'STOPLOSS_MARKET' || ordertype === 'STOPLOSS_LIMIT') {
+        payload.triggerprice = triggerPriceStr;
+      }
+      return payload;
+    };
+
+    const dispatchOnce = async (payload: Record<string, string>) => {
+      await this.ensureOutboundIpDetected();
+      const response = await this.httpRequestThroughOptionalProxy(SMARTAPI_PLACE_ORDER_URL, {
+        method: 'POST',
+        timeoutMs: 9000,
+        headers: this.buildSmartApiHeaders(true, {
+          apiKey: auth.apiKey,
+          jwtToken: auth.jwtToken,
+        }),
+        body: JSON.stringify(payload),
+      });
+      const rawText = response.rawText;
+      let json: any = null;
+      if (rawText && rawText.trim().startsWith('{')) {
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+      }
+      const realOrderId = String(
+        json?.data?.orderid ||
+          json?.data?.orderId ||
+          (typeof json?.data === 'string' ? json.data : '') ||
+          ''
+      ).trim();
+      const uniqueOrderId =
+        String(json?.data?.uniqueorderid || json?.data?.uniqueOrderId || '').trim() || undefined;
+      const succeeded = Boolean(response.ok && json?.status === true && realOrderId);
+      const errCode = String(json?.errorcode || (response.ok ? '' : `HTTP_${response.status}`)).toUpperCase();
+      const rawErrMsg = String(
+        json?.message ||
+          (succeeded
+            ? 'SUCCESS'
+            : rawText && rawText.length < 220
+            ? rawText.trim()
+            : `HTTP ${response.status} order error`)
+      );
+      const isIpRejected = !succeeded && this.isUnregisteredIpError(rawErrMsg);
+      const errMsg = isIpRejected ? this.formatUnregisteredIpMessage(rawErrMsg) : rawErrMsg;
+      if (isIpRejected && json && typeof json === 'object') {
+        json = { ...json, message: errMsg };
+      }
+      return { response, json, realOrderId, uniqueOrderId, succeeded, errCode, errMsg, isIpRejected };
+    };
+
+    activeTel.lastApiRequest = {
+      sent: true,
+      endpoint: SMARTAPI_PLACE_ORDER_URL,
+      method: 'POST',
+      tradingsymbol: contract.tradingsymbol,
+      symboltoken: contract.symboltoken,
+      exchange: contract.exchange,
+      side: order.side,
+      quantity,
+      ordertype,
+      purpose: order.orderPurpose || 'ENTRY',
+      timestamp: isoNow,
+    };
+
+    // STRICT ORDER IDEMPOTENCY & DUPLICATE PROTECTION:
+    // Never submit duplicate orders during network drops, IP changes, or SmartAPI reconnections.
+    const actorEmailForIdem = ctx?.subscriberEmail || 'admin';
+    const orderPurposeForIdem = order.orderPurpose || 'ENTRY';
+    const idempotencyKey = this.buildOrderIdempotencyKey({
+      explicitKey: order.idempotencyKey,
+      actorEmail: actorEmailForIdem,
+      tradingsymbol: contract.tradingsymbol,
+      side: order.side,
+      quantity,
+      orderPurpose: orderPurposeForIdem,
+    });
+    const idemCheck = this.checkOrderIdempotency(idempotencyKey);
+    if (idemCheck.isDuplicate) {
+      this.duplicateOrdersPreventedCount += 1;
+      const dupMsg = idemCheck.brokerOrderId
+        ? `Duplicate order prevented (idempotency ${idempotencyKey}): existing Angel One order [${idemCheck.brokerOrderId}] already ${idemCheck.status}.`
+        : `Duplicate order prevented (idempotency ${idempotencyKey}): identical ${order.side} ${quantity} ${contract.tradingsymbol} request is already ${idemCheck.status}.`;
+      this.recordIpVerificationAudit({
+        eventType: 'DUPLICATE_ORDER_PREVENTED',
+        endpoint: SMARTAPI_PLACE_ORDER_URL,
+        activeIp: this.detectedPublicIp,
+        matched: true,
+        actionTaken: 'BLOCKED',
+        detail: dupMsg,
+        actorEmail: actorEmailForIdem,
+      });
+      return {
+        success: Boolean(idemCheck.brokerOrderId && idemCheck.status === 'CONFIRMED'),
+        isRealBrokerOrder: Boolean(idemCheck.brokerOrderId && idemCheck.status === 'CONFIRMED'),
+        orderId: idemCheck.brokerOrderId || '',
+        symbol: symbolClean,
+        tradingsymbol: contract.tradingsymbol,
+        symboltoken: contract.symboltoken,
+        side: order.side,
+        quantity,
+        variety,
+        exchange: contract.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: limitPrice || order.price || 0,
+        timestamp,
+        errorCode: idemCheck.brokerOrderId ? undefined : 'DUPLICATE_ORDER_PREVENTED',
+        message: dupMsg,
+      };
+    }
+
+    this.inFlightOrderIdempotencyKeys.add(idempotencyKey);
+    this.upsertOrderIdempotency({
+      idempotencyKey,
+      actorEmail: actorEmailForIdem,
+      tradingsymbol: contract.tradingsymbol,
+      side: order.side,
+      quantity,
+      orderPurpose: orderPurposeForIdem,
+      status: 'IN_FLIGHT',
+    });
+
+    try {
+      let attempt = await dispatchOnce(buildOrderPayload());
+
+      // Auto-Recovery 1: Expired / Invalid JWT token (AG8001 / AG8002 / AB1010 / HTTP 401)
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        (attempt.response.status === 401 ||
+          attempt.errCode === 'AG8001' ||
+          attempt.errCode === 'AG8002' ||
+          attempt.errCode === 'AB1010' ||
+          /invalid token|token expired|session expired/i.test(attempt.errMsg))
+      ) {
+        const refreshed = await this.refreshAccessToken(ctx);
+        if (refreshed) {
+          auth = this.resolveActiveSessionAuth(ctx);
+          attempt = await dispatchOnce(buildOrderPayload());
+        }
+      }
+
+      // Auto-Recovery 2: Rate-limit throttling (HTTP 403 / 429 / AB1004 / exceeding access rate)
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        (attempt.response.status === 403 ||
+          attempt.response.status === 429 ||
+          attempt.errCode === 'AB1004' ||
+          /exceeding access rate|rate limit|too many requests|access denied/i.test(attempt.errMsg))
+      ) {
+        await new Promise((r) => setTimeout(r, 1100));
+        attempt = await dispatchOnce(buildOrderPayload());
+      }
+
+      // Auto-Recovery 3: Lot-size / quantity mismatch (AB4014) -> refresh Scrip Master & re-align quantity
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        (contract.exchange === 'NFO' || contract.exchange === 'BFO') &&
+        (attempt.errCode === 'AB4014' || /lot size|multiple of|invalid quantity|freeze/i.test(attempt.errMsg))
+      ) {
+        await this.ensureScripMasterLoaded(true);
+        const refreshedMeta = this.nfoByTradingSymbol.get(contract.tradingsymbol);
+        if (refreshedMeta && refreshedMeta.lotsize > 0) {
+          quantity = alignQuantityToContract(refreshedMeta.lotsize, refreshedMeta.freezeQty, quantity);
+          activeTel.lastApiRequest.quantity = quantity;
+          attempt = await dispatchOnce(buildOrderPayload());
+        }
+      }
+
+      // Auto-Recovery 4: Contract blocks INTRADAY / MIS (or past MIS cutoff) -> switch to CARRYFORWARD on NFO/BFO/MCX
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        producttype === 'INTRADAY' &&
+        (contract.exchange === 'NFO' || contract.exchange === 'BFO' || contract.exchange === 'MCX') &&
+        /intraday|mis|nrml|carryforward|blocked|not allowed|cutoff|squareoff|product/i.test(attempt.errMsg)
+      ) {
+        producttype = 'CARRYFORWARD';
+        attempt = await dispatchOnce(buildOrderPayload());
+      }
+
+      // Auto-Recovery 5: Angel One / NSE / MCX blocks MARKET orders, tick-size, or LPP / Price Range (AB1007 / AB4018 / AB4036)
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        order.orderPurpose !== 'PROTECTIVE_SL' &&
+        (ordertype === 'MARKET' ||
+          /market|limit|illiquid|protection|lpp|circuit|range|price|tick|not allowed|stock option|something went wrong/i.test(
+            attempt.errMsg
+          ) ||
+          attempt.errCode === 'AB1007' ||
+          attempt.errCode === 'AB4018' ||
+          attempt.errCode === 'AB4036')
+      ) {
+        const liveLtp =
+          (await this.fetchLiveLtp(contract.exchange, contract.tradingsymbol, contract.symboltoken, ctx)) ||
+          (order.price && order.price > 0 ? order.price : 0);
+        if (liveLtp > 0) {
+          const tighterBuffer = ordertype === 'LIMIT' ? 0.01 : 0.02;
+          ordertype = 'LIMIT';
+          limitPrice = computeMarketableLimitFromLtp(liveLtp, order.side, tighterBuffer);
+          activeTel.lastApiRequest.ordertype = 'LIMIT';
+          attempt = await dispatchOnce(buildOrderPayload());
+        }
+      }
+
+      // Auto-Recovery 6: If MARKET->LIMIT succeeded in getting past price block but MIS is still rejected, chain to CARRYFORWARD + LIMIT
+      if (
+        !attempt.succeeded &&
+        !attempt.isIpRejected &&
+        producttype === 'INTRADAY' &&
+        (contract.exchange === 'NFO' || contract.exchange === 'BFO' || contract.exchange === 'MCX') &&
+        (/intraday|mis|nrml|carryforward|blocked|not allowed|cutoff|squareoff|product/i.test(attempt.errMsg) ||
+          attempt.errCode === 'AB1007')
+      ) {
+        producttype = 'CARRYFORWARD';
+        attempt = await dispatchOnce(buildOrderPayload());
+      }
+
+      const { response, json, realOrderId, uniqueOrderId, succeeded } = attempt;
+
+      const shouldPreserveEntrySuccess =
+        !succeeded &&
+        order.orderPurpose === 'PROTECTIVE_SL' &&
+        activeTel.lastApiResponse.status === true;
+      if (!shouldPreserveEntrySuccess) {
+        activeTel.lastApiResponse = {
+          received: true,
+          httpStatus: response.status,
+          status: succeeded,
+          message: json?.message || (succeeded ? 'SUCCESS' : attempt.errMsg),
+          errorCode: json?.errorcode ? String(json.errorcode) : succeeded ? null : attempt.errCode || null,
+          orderId: realOrderId || null,
+          timestamp: new Date().toISOString(),
+        };
+      }
+
+      if (succeeded) {
+        activeTel.lastOrderId = realOrderId;
+        this.lastSuccessfulApiConnectionAt = Date.now();
+        this.markOutboundIpAcceptedByBroker();
+        this.upsertOrderIdempotency({
+          idempotencyKey,
+          actorEmail: actorEmailForIdem,
+          tradingsymbol: contract.tradingsymbol,
+          side: order.side,
+          quantity,
+          orderPurpose: orderPurposeForIdem,
+          status: 'CONFIRMED',
+          brokerOrderId: realOrderId,
+        });
+        // Invalidate Order Book cache immediately so subsequent verification reads fresh broker state
+        this.orderBookCache.clear();
+      } else {
+        this.upsertOrderIdempotency({
+          idempotencyKey,
+          actorEmail: actorEmailForIdem,
+          tradingsymbol: contract.tradingsymbol,
+          side: order.side,
+          quantity,
+          orderPurpose: orderPurposeForIdem,
+          status: 'REJECTED',
+        });
+        this.recordApiErrorLog({
+          operation: `PLACE_ORDER_${order.side}`,
+          endpoint: SMARTAPI_PLACE_ORDER_URL,
+          activeIp: this.detectedPublicIp,
+          errorCode: attempt.isIpRejected
+            ? 'IP_NOT_REGISTERED'
+            : String(json?.errorcode || `HTTP_${response.status}`),
+          message: `${contract.tradingsymbol}: ${attempt.errMsg || json?.message || `HTTP ${response.status}`}`,
+          recoveryAction: attempt.isIpRejected
+            ? 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL'
+            : 'BROKER_REJECTED_ORDER',
+        });
+      }
+
+      if (auth.isAdmin && succeeded) {
+        // Track intraday net position in local cache
+        const signedDelta = order.side === 'BUY' ? quantity : -quantity;
+        const existingPos = this.intradayNetPositions.get(contract.tradingsymbol);
+        const nextNetQty = (existingPos?.netqty || 0) + signedDelta;
+        if (nextNetQty === 0) {
+          this.intradayNetPositions.delete(contract.tradingsymbol);
+        } else {
+          this.intradayNetPositions.set(contract.tradingsymbol, {
+            symbol: symbolClean.split(' ')[0],
+            tradingsymbol: contract.tradingsymbol,
+            exchange: contract.exchange,
+            producttype,
+            netqty: nextNetQty,
+            averagePrice: limitPrice || order.price || existingPos?.averagePrice || 0,
+            ltp: limitPrice || order.price || existingPos?.ltp || 0,
+            pnl: existingPos?.pnl || 0,
+          });
+        }
+      }
+
+      const result: AngelOrderResult = {
+        success: succeeded,
+        isRealBrokerOrder: succeeded,
+        orderId: realOrderId,
+        uniqueOrderId,
+        symbol: symbolClean,
+        tradingsymbol: contract.tradingsymbol,
+        symboltoken: contract.symboltoken,
+        side: order.side,
+        quantity,
+        variety,
+        exchange: contract.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: limitPrice || order.price || 0,
+        timestamp,
+        httpStatus: response.status,
+        errorCode: succeeded
+          ? undefined
+          : attempt.isIpRejected
+          ? 'IP_NOT_REGISTERED'
+          : String(json?.errorcode || `HTTP_${response.status}`),
+        message: succeeded
+          ? `Angel One SmartAPI Order Confirmed [${realOrderId}]: ${order.side} ${quantity} ${contract.tradingsymbol} (${contract.exchange}/${producttype}/${ordertype})`
+          : `Angel One SmartAPI Order Rejected: ${attempt.errMsg || json?.message || `HTTP ${response.status}`} ${json?.errorcode ? `[${json.errorcode}]` : ''}`.trim(),
+        rawResponse: json,
+      };
+
+      if (auth.isAdmin) {
+        this.placedOrdersHistory.unshift(result);
+        if (this.placedOrdersHistory.length > 50) {
+          this.placedOrdersHistory = this.placedOrdersHistory.slice(0, 50);
+        }
+      }
+
+      return result;
+    } catch (err: any) {
+      const errMsg = err?.message || 'Network failure while sending placeOrder to Angel One SmartAPI.';
+      this.recordApiErrorLog({
+        operation: `PLACE_ORDER_${order.side}`,
+        endpoint: SMARTAPI_PLACE_ORDER_URL,
+        activeIp: this.detectedPublicIp,
+        errorCode: 'SMARTAPI_NETWORK_ERROR',
+        message: `${contract.tradingsymbol}: ${errMsg}`,
+        recoveryAction: 'AUTO_RECOVER_AND_VERIFY_ORDERBOOK_NO_DUPLICATE',
+      });
+
+      // Trigger 5-step auto-recovery (checks outbound IP, network connectivity, session health)
+      await this.recoverSmartApiConnectivity('PLACE_ORDER_NETWORK_FAILURE').catch(() => null);
+
+      // Verify existing Angel One Order Book before deciding status — NEVER blindly submit a duplicate order!
+      const existingBrokerOrder = await this.findMatchingRecentBrokerOrder(
+        contract.tradingsymbol,
+        order.side,
+        quantity,
+        ctx
+      );
+      if (existingBrokerOrder) {
+        this.upsertOrderIdempotency({
+          idempotencyKey,
+          actorEmail: actorEmailForIdem,
+          tradingsymbol: contract.tradingsymbol,
+          side: order.side,
+          quantity,
+          orderPurpose: orderPurposeForIdem,
+          status: 'CONFIRMED',
+          brokerOrderId: existingBrokerOrder.orderId,
+        });
+        activeTel.lastOrderId = existingBrokerOrder.orderId;
+        return {
+          success: true,
+          isRealBrokerOrder: true,
+          orderId: existingBrokerOrder.orderId,
+          symbol: symbolClean,
+          tradingsymbol: contract.tradingsymbol,
+          symboltoken: contract.symboltoken,
+          side: order.side,
+          quantity,
+          variety,
+          exchange: contract.exchange,
+          producttype,
+          ordertype,
+          duration,
+          executionPrice: limitPrice || order.price || 0,
+          timestamp,
+          message: `Recovered existing Angel One Order [${existingBrokerOrder.orderId}] (${existingBrokerOrder.status}) after network drop — duplicate order prevented.`,
+        };
+      }
+
+      this.upsertOrderIdempotency({
+        idempotencyKey,
+        actorEmail: actorEmailForIdem,
+        tradingsymbol: contract.tradingsymbol,
+        side: order.side,
+        quantity,
+        orderPurpose: orderPurposeForIdem,
+        status: 'UNKNOWN_NETWORK',
+      });
+      activeTel.lastApiResponse = {
+        received: false,
+        httpStatus: null,
+        status: false,
+        message: errMsg,
+        errorCode: 'SMARTAPI_NETWORK_ERROR',
+        orderId: null,
+        timestamp: new Date().toISOString(),
+      };
+      return {
+        success: false,
+        isRealBrokerOrder: false,
+        orderId: '',
+        symbol: symbolClean,
+        tradingsymbol: contract.tradingsymbol,
+        symboltoken: contract.symboltoken,
+        side: order.side,
+        quantity,
+        variety,
+        exchange: contract.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: limitPrice || order.price || 0,
+        timestamp,
+        errorCode: 'SMARTAPI_NETWORK_ERROR',
+        message: errMsg,
+      };
+    } finally {
+      this.inFlightOrderIdempotencyKeys.delete(idempotencyKey);
+    }
+  }
+
+  /**
+   * Cancel an OPEN / TRIGGER PENDING order on Angel One SmartAPI.
+   */
+  public async cancelOrderLive(
+    orderId: string,
+    variety: string = 'NORMAL',
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{ success: boolean; orderId: string; message: string; errorCode?: string }> {
+    const cleanId = String(orderId || '').trim();
+    if (!cleanId) {
+      return { success: false, orderId: '', message: 'Valid Angel One Order ID is required.' };
+    }
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified) {
+      return {
+        success: false,
+        orderId: cleanId,
+        message: auth.errorMessage,
+        errorCode: 'BROKER_NOT_AUTHENTICATED',
+      };
+    }
+
+    // STRICT APPROVED OUTBOUND IP GATE (CANCEL ORDER)
+    const cancelIpGate = await this.verifyApprovedOutboundIpForOrder({
+      actionLabel: 'CANCEL',
+      endpoint: SMARTAPI_CANCEL_ORDER_URL,
+      symbol: cleanId,
+      actorEmail: ctx?.subscriberEmail || null,
+    });
+    if (!cancelIpGate.allowed) {
+      return {
+        success: false,
+        orderId: cleanId,
+        errorCode: 'STATIC_IP_MISMATCH',
+        message:
+          cancelIpGate.message ||
+          `Cancel blocked: Outbound IP does not match approved IPs (${cancelIpGate.approvedIps.join(', ')}).`,
+      };
+    }
+
+    try {
+      const { ok, status, json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_CANCEL_ORDER_URL,
+        {
+          method: 'POST',
+          timeoutMs: 7000,
+          body: JSON.stringify({
+            variety: String(variety || 'NORMAL').toUpperCase(),
+            orderid: cleanId,
+          }),
+        },
+        ctx
+      );
+
+      if (ok && json?.status === true) {
+        this.orderBookCache.clear();
+        return {
+          success: true,
+          orderId: cleanId,
+          message: `Order ${cleanId} cancellation accepted by Angel One SmartAPI.`,
+        };
+      }
+      return {
+        success: false,
+        orderId: cleanId,
+        errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${status}`,
+        message: json?.message || `Cancel order failed (HTTP ${status}).`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        orderId: cleanId,
+        errorCode: 'SMARTAPI_NETWORK_ERROR',
+        message: err?.message || 'Network error while cancelling order on Angel One.',
+      };
+    }
+  }
+
+  /**
+   * Fetch live Angel One Order Book (read-only GET).
+   * Supports isolated per-subscriber sessions via `ctx`, short read caching, and automatic rate-limit/JWT recovery.
+   */
+  public async fetchOrderBook(
+    ctx?: AngelBrokerSessionContext,
+    forceFresh = false
+  ): Promise<{
+    success: boolean;
+    orders: AngelOrderBookEntry[];
+    error?: string;
+  }> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified) {
+      return {
+        success: false,
+        orders: [],
+        error: auth.errorMessage || 'Angel One SmartAPI not authenticated — Order Book unavailable.',
+      };
+    }
+
+    const cacheKey = auth.isAdmin ? 'ADMIN' : this.normalizeSubEmail(ctx?.subscriberEmail);
+    const cached = !forceFresh ? this.orderBookCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.fetchedAt < 850) {
+      return { success: true, orders: cached.orders };
+    }
+
+    try {
+      const { ok, status, json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_ORDER_BOOK_URL,
+        { method: 'GET', timeoutMs: 7500 },
+        ctx
+      );
+      if (!ok || !json?.status) {
+        return {
+          success: false,
+          orders: [],
+          error: json?.message || `getOrderBook failed (HTTP ${status})`,
+        };
+      }
+
+      const rows = Array.isArray(json.data) ? json.data : [];
+      const orders: AngelOrderBookEntry[] = rows.map((row: any) => ({
+        orderId: String(row.orderid || ''),
+        uniqueOrderId: row.uniqueorderid ? String(row.uniqueorderid) : undefined,
+        tradingsymbol: String(row.tradingsymbol || ''),
+        symboltoken: String(row.symboltoken || ''),
+        transactiontype: String(row.transactiontype || ''),
+        exchange: String(row.exchange || ''),
+        producttype: String(row.producttype || ''),
+        ordertype: String(row.ordertype || ''),
+        variety: String(row.variety || 'NORMAL'),
+        quantity: Number(row.quantity || 0),
+        filledShares: Number(row.filledshares || 0),
+        unfilledShares: Number(row.unfilledshares || 0),
+        averagePrice: Number(row.averageprice || 0),
+        price: Number(row.price || 0),
+        triggerPrice: Number(row.triggerprice || 0),
+        status: normalizeAngelOrderStatus(row.orderstatus || row.status),
+        rawStatus: String(row.orderstatus || row.status || ''),
+        text: String(row.text || ''),
+        updateTime: String(row.updatetime || ''),
+      }));
+
+      this.orderBookCache.set(cacheKey, { fetchedAt: Date.now(), orders });
+      return { success: true, orders };
+    } catch (err: any) {
+      return {
+        success: false,
+        orders: [],
+        error: err?.message || 'Failed to fetch Angel One Order Book.',
+      };
+    }
+  }
+
+  /**
+   * Verify a specific Order ID directly against Angel One Order Book.
+   * Automatically re-polls once if the order is still in transient OMS validation state.
+   * Returns actual status: OPEN, COMPLETE, REJECTED, CANCELLED, PARTIALLY FILLED, or NOT_FOUND.
+   */
+  public async verifyOrderInOrderBook(
+    orderId: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    verified: boolean;
+    orderId: string;
+    status: AngelOrderBookStatus;
+    filledShares: number;
+    averagePrice: number;
+    rejectionReason: string | null;
+    verifiedAt: string;
+    brokerMessage: string;
+    entry?: AngelOrderBookEntry;
+  }> {
+    const cleanId = String(orderId || '').trim();
+    const verifiedAt = new Date().toISOString();
+
+    if (!cleanId) {
+      return {
+        verified: false,
+        orderId: '',
+        status: 'NOT_CHECKED',
+        filledShares: 0,
+        averagePrice: 0,
+        rejectionReason: 'Missing Order ID.',
+        verifiedAt,
+        brokerMessage: 'Missing Order ID for Order Book verification.',
+      };
+    }
+
+    // Paper-mode order IDs are not on Angel One Order Book
+    if (cleanId.startsWith('PAPER-')) {
+      return {
+        verified: true,
+        orderId: cleanId,
+        status: 'COMPLETE',
+        filledShares: 0,
+        averagePrice: 0,
+        rejectionReason: null,
+        verifiedAt,
+        brokerMessage: `Paper order ${cleanId} completed in local simulation ledger (not sent to Angel One).`,
+      };
+    }
+
+    const tel = this.getMutableTelemetry(ctx);
+    let book = await this.fetchOrderBook(ctx, true);
+    if (!book.success) {
+      tel.lastOrderBookCheck = {
+        checked: false,
+        orderId: cleanId,
+        status: 'NOT_CHECKED',
+        filledShares: null,
+        averagePrice: null,
+        rejectionReason: book.error || 'Order Book fetch failed',
+        checkedAt: verifiedAt,
+      };
+      return {
+        verified: false,
+        orderId: cleanId,
+        status: 'NOT_CHECKED',
+        filledShares: 0,
+        averagePrice: 0,
+        rejectionReason: book.error || 'Order Book fetch failed',
+        verifiedAt,
+        brokerMessage: book.error || 'Unable to fetch Angel One Order Book.',
+      };
+    }
+
+    let match = book.orders.find((o) => o.orderId === cleanId);
+    // If order is not yet indexed or still in OMS transient validation, wait briefly and re-check once
+    const isTransientRaw = (raw: string) =>
+      /pending|req received/i.test(String(raw || '')) && !/trigger pending/i.test(String(raw || ''));
+    if (!match || isTransientRaw(match.rawStatus)) {
+      await new Promise((r) => setTimeout(r, 700));
+      const secondBook = await this.fetchOrderBook(ctx, true);
+      if (secondBook.success) {
+        book = secondBook;
+        match = book.orders.find((o) => o.orderId === cleanId) || match;
+      }
+    }
+
+    if (!match) {
+      tel.lastOrderBookCheck = {
+        checked: true,
+        orderId: cleanId,
+        status: 'NOT_FOUND',
+        filledShares: 0,
+        averagePrice: 0,
+        rejectionReason: `Order ID ${cleanId} was not found in Angel One Order Book.`,
+        checkedAt: verifiedAt,
+      };
+      return {
+        verified: false,
+        orderId: cleanId,
+        status: 'NOT_FOUND',
+        filledShares: 0,
+        averagePrice: 0,
+        rejectionReason: `Order ID ${cleanId} not found in Angel One Order Book.`,
+        verifiedAt,
+        brokerMessage: `Order ID ${cleanId} not found in Angel One Order Book.`,
+      };
+    }
+
+    const isExecuted = match.status === 'COMPLETE' || match.status === 'PARTIALLY FILLED';
+    const rejectionReason =
+      match.status === 'REJECTED' || match.status === 'CANCELLED' ? match.text || match.rawStatus : null;
+    tel.lastOrderBookCheck = {
+      checked: true,
+      orderId: cleanId,
+      status: match.status,
+      filledShares: match.filledShares,
+      averagePrice: match.averagePrice,
+      rejectionReason,
+      checkedAt: verifiedAt,
+    };
+
+    return {
+      verified: isExecuted,
+      orderId: cleanId,
+      status: match.status,
+      filledShares: match.filledShares,
+      averagePrice: match.averagePrice,
+      rejectionReason,
+      verifiedAt,
+      brokerMessage: `Angel One Order Book [${cleanId}]: ${match.status}${match.filledShares ? ` (Filled ${match.filledShares} @ ₹${match.averagePrice})` : ''}${match.text ? ` — ${match.text}` : ''}`,
+      entry: match,
+    };
+  }
+
+  /**
+   * Fetch live Angel One Trade Book (read-only GET).
+   */
+  public async fetchTradeBook(ctx?: AngelBrokerSessionContext): Promise<{
+    success: boolean;
+    trades: AngelTradeBookEntry[];
+    error?: string;
+  }> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified) {
+      return {
+        success: false,
+        trades: [],
+        error: auth.errorMessage || 'Angel One SmartAPI not authenticated — Trade Book unavailable.',
+      };
+    }
+
+    try {
+      const { ok, status, json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_TRADE_BOOK_URL,
+        { method: 'GET', timeoutMs: 7500 },
+        ctx
+      );
+      if (!ok || !json?.status) {
+        return {
+          success: false,
+          trades: [],
+          error: json?.message || `getTradeBook failed (HTTP ${status})`,
+        };
+      }
+
+      const rows = Array.isArray(json.data) ? json.data : [];
+      const trades: AngelTradeBookEntry[] = rows.map((row: any) => ({
+        orderId: String(row.orderid || ''),
+        fillId: String(row.fillid || ''),
+        tradingsymbol: String(row.tradingsymbol || ''),
+        transactiontype: String(row.transactiontype || ''),
+        exchange: String(row.exchange || ''),
+        producttype: String(row.producttype || ''),
+        fillSize: Number(row.fillsize || row.quantity || 0),
+        fillPrice: Number(row.fillprice || row.tradeprice || 0),
+        fillTime: String(row.filltime || ''),
+      }));
+
+      return { success: true, trades };
+    } catch (err: any) {
+      return {
+        success: false,
+        trades: [],
+        error: err?.message || 'Failed to fetch Angel One Trade Book.',
+      };
+    }
+  }
+
+  /**
+   * Look up actual executed quantity & weighted average fill price in Angel One Trade Book.
+   */
+  public async getExecutedTradeFromTradeBook(
+    orderId: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    found: boolean;
+    orderId: string;
+    executedQuantity: number;
+    averagePrice: number;
+    fillId: string | null;
+    checkedAt: string;
+    error?: string;
+  }> {
+    const cleanId = String(orderId || '').trim();
+    const checkedAt = new Date().toISOString();
+    if (!cleanId || cleanId.startsWith('PAPER-')) {
+      return {
+        found: false,
+        orderId: cleanId,
+        executedQuantity: 0,
+        averagePrice: 0,
+        fillId: null,
+        checkedAt,
+      };
+    }
+
+    const tel = this.getMutableTelemetry(ctx);
+    const book = await this.fetchTradeBook(ctx);
+    if (!book.success) {
+      tel.lastTradeBookCheck = {
+        checked: false,
+        orderId: cleanId,
+        executedQuantity: null,
+        averagePrice: null,
+        fillId: null,
+        checkedAt,
+      };
+      return {
+        found: false,
+        orderId: cleanId,
+        executedQuantity: 0,
+        averagePrice: 0,
+        fillId: null,
+        checkedAt,
+        error: book.error,
+      };
+    }
+
+    const fills = book.trades.filter((t) => t.orderId === cleanId);
+    if (fills.length === 0) {
+      tel.lastTradeBookCheck = {
+        checked: true,
+        orderId: cleanId,
+        executedQuantity: 0,
+        averagePrice: 0,
+        fillId: null,
+        checkedAt,
+      };
+      return {
+        found: false,
+        orderId: cleanId,
+        executedQuantity: 0,
+        averagePrice: 0,
+        fillId: null,
+        checkedAt,
+      };
+    }
+
+    let totalQty = 0;
+    let totalValue = 0;
+    for (const f of fills) {
+      totalQty += f.fillSize;
+      totalValue += f.fillSize * f.fillPrice;
+    }
+    const avgPrice = totalQty > 0 ? Number((totalValue / totalQty).toFixed(2)) : 0;
+    const fillId = fills[0]?.fillId || null;
+
+    tel.lastTradeBookCheck = {
+      checked: true,
+      orderId: cleanId,
+      executedQuantity: totalQty,
+      averagePrice: avgPrice,
+      fillId,
+      checkedAt,
+    };
+
+    return {
+      found: true,
+      orderId: cleanId,
+      executedQuantity: totalQty,
+      averagePrice: avgPrice,
+      fillId,
+      checkedAt,
+    };
+  }
+
+  /**
+   * Strictly verifies live open positions with Angel One SmartAPI `getPosition` (read-only GET).
+   * Returns `verified: true` ONLY when Angel One explicitly responds with HTTP OK and `status: true`
+   * (including `data: null` which Angel One returns when there are genuinely 0 positions).
+   * Never misrepresents an auth/network/API failure as "0 open positions".
+   */
+  public async fetchBrokerPositionsStrict(ctx?: AngelBrokerSessionContext): Promise<{
+    verified: boolean;
+    positions: BrokerLivePositionItem[];
+    error: string | null;
+  }> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified) {
+      return {
+        verified: false,
+        positions: [],
+        error: auth.errorMessage || 'Angel One SmartAPI session not authenticated.',
+      };
+    }
+
+    try {
+      const { ok, json, rawText } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_POSITION_URL,
+        { method: 'GET', timeoutMs: 7000 },
+        ctx
+      );
+      if (ok && json?.status === true) {
+        const rows = Array.isArray(json.data) ? json.data : [];
+        const positions = rows
+          .filter((row: any) => Number(row.netqty || 0) !== 0)
+          .map((row: any) => ({
+            symbol: String(row.tradingsymbol || row.symbolname || '').split(' ')[0],
+            tradingsymbol: String(row.tradingsymbol || ''),
+            exchange: String(row.exchange || 'NFO'),
+            producttype: String(row.producttype || 'INTRADAY'),
+            netqty: Number(row.netqty || 0),
+            averagePrice: Number(row.buyavgprice || row.sellavgprice || 0),
+            ltp: Number(row.ltp || 0),
+            pnl: Number(row.pnl || row.unrealised || 0),
+          }));
+        return { verified: true, positions, error: null };
+      }
+      const errMsg = String(json?.message || rawText || 'Angel One getPosition returned non-success status.');
+      return { verified: false, positions: [], error: errMsg };
+    } catch (err: any) {
+      console.warn('[Angel One] getPosition fetch failed:', err);
+      return {
+        verified: false,
+        positions: [],
+        error: err?.message || 'Angel One getPosition request failed.',
+      };
+    }
+  }
+
+  /**
+   * Verify open positions directly with Angel One SmartAPI `getPosition` (read-only GET).
+   */
+  public async fetchBrokerPositions(ctx?: AngelBrokerSessionContext): Promise<BrokerLivePositionItem[]> {
+    const strict = await this.fetchBrokerPositionsStrict(ctx);
+    if (strict.verified) {
+      return strict.positions;
+    }
+
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.isAdmin) {
+      return [];
+    }
+
+    const combined = [
+      ...Array.from(this.intradayNetPositions.values()),
+      ...Array.from(this.simulatedOpenPositions.values()),
+    ];
+    return combined.filter((p) => p.netqty !== 0);
+  }
+
+  /**
+   * Live read-only Angel Book snapshot combining Angel One Order Book, Trade Book,
+   * Net Positions, and RMS Funds for the authenticated Admin or Subscriber SmartAPI session.
+   * Strictly GET requests — NEVER places any order.
+   */
+  public async getAngelBookSnapshot(ctx?: AngelBrokerSessionContext): Promise<AngelBookSnapshot> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    const syncedAt = new Date().toISOString();
+
+    if (!auth.verified) {
+      return {
+        connected: false,
+        isRealSessionAuthenticated: false,
+        brokerName: auth.subscriberSession?.brokerName || 'Angel One SmartAPI',
+        clientCode: auth.clientCode || null,
+        accountName: auth.accountName,
+        lastSyncedAt: syncedAt,
+        error: auth.errorMessage,
+        funds: { net: 0, availableCash: 0, collateral: 0, marginUsed: 0 },
+        orders: [],
+        trades: [],
+        positions: [],
+        summary: {
+          totalOrders: 0,
+          openOrders: 0,
+          completeOrders: 0,
+          rejectedOrders: 0,
+          cancelledOrders: 0,
+          partialOrders: 0,
+          totalTrades: 0,
+          openPositions: 0,
+          totalPositionPnl: 0,
+        },
+      };
+    }
+
+    const [orderBookRes, tradeBookRes, positionsRes, fundsRes] = await Promise.all([
+      this.fetchOrderBook(ctx),
+      this.fetchTradeBook(ctx),
+      this.fetchBrokerPositions(ctx),
+      this.fetchRMSBalance(ctx),
+    ]);
+
+    const orders = orderBookRes.success ? orderBookRes.orders : [];
+    const trades = tradeBookRes.success ? tradeBookRes.trades : [];
+    const positions = Array.isArray(positionsRes) ? positionsRes : [];
+
+    let openOrders = 0;
+    let completeOrders = 0;
+    let rejectedOrders = 0;
+    let cancelledOrders = 0;
+    let partialOrders = 0;
+    for (const o of orders) {
+      if (o.status === 'OPEN') openOrders++;
+      else if (o.status === 'COMPLETE') completeOrders++;
+      else if (o.status === 'REJECTED') rejectedOrders++;
+      else if (o.status === 'CANCELLED') cancelledOrders++;
+      else if (o.status === 'PARTIALLY FILLED') partialOrders++;
+    }
+
+    const totalPositionPnl = Number(
+      positions.reduce((acc, p) => acc + Number(p.pnl || 0), 0).toFixed(2)
+    );
+
+    const errors = [orderBookRes.error, tradeBookRes.error].filter(Boolean);
+
+    return {
+      connected: true,
+      isRealSessionAuthenticated: true,
+      brokerName: auth.subscriberSession?.brokerName || 'Angel One SmartAPI',
+      clientCode: auth.clientCode || null,
+      accountName: auth.accountName,
+      lastSyncedAt: syncedAt,
+      error: errors.length > 0 ? errors.join(' · ') : null,
+      funds: fundsRes,
+      orders,
+      trades,
+      positions,
+      summary: {
+        totalOrders: orders.length,
+        openOrders,
+        completeOrders,
+        rejectedOrders,
+        cancelledOrders,
+        partialOrders,
+        totalTrades: trades.length,
+        openPositions: positions.length,
+        totalPositionPnl,
+      },
+    };
+  }
+
+  public getSimulatedOpenBrokerPositions(): BrokerLivePositionItem[] {
+    return Array.from(this.simulatedOpenPositions.values()).filter((p) => p.netqty !== 0);
+  }
+
+  public setSimulatedOpenBrokerPosition(item: BrokerLivePositionItem): void {
+    this.simulatedOpenPositions.set(item.tradingsymbol, item);
+  }
+
+  public clearSimulatedOpenBrokerPositions(): void {
+    this.simulatedOpenPositions.clear();
+  }
+
+  /**
+   * Place a broker-supported protective STOPLOSS_LIMIT order on Angel One SmartAPI
+   * (NSE NFO options disallow STOPLOSS_MARKET per SEBI/NSE circular, so tick-aligned STOPLOSS_LIMIT is used)
+   * when a real authenticated live session exists, or track locally in Paper mode.
+   */
+  public async placeProtectiveStopLossOrderLive(
+    params: {
+      tradeId: string;
+      tradingsymbol: string;
+      symboltoken?: string;
+      positionSide: 'BUY' | 'SELL';
+      quantity: number;
+      lots?: number;
+      exchange?: 'NFO' | 'MCX';
+      stopLossPrice: number;
+      targetPrice: number;
+      producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
+      executionMode?: 'PAPER_TRADING' | 'BROKER_LIVE';
+    },
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    orderId: string;
+    isBrokerOrder: boolean;
+    tradingsymbol: string;
+    triggerStopLoss: number;
+    targetPrice: number;
+    createdAt: string;
+    message: string;
+  }> {
+    const existing = this.protectiveStopLossOrders.get(params.tradeId);
+    if (existing) {
+      return {
+        ...existing,
+        message: existing.isBrokerOrder
+          ? `Protective broker SL active (${existing.orderId}).`
+          : `Local protective SL active (${existing.orderId}).`,
+      };
+    }
+
+    const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
+    const slExchange: 'NFO' | 'MCX' = params.exchange === 'MCX' ? 'MCX' : 'NFO';
+    const cachedMeta = this.nfoByTradingSymbol.get(String(params.tradingsymbol || '').toUpperCase());
+    const tick = cachedMeta?.tickSize && cachedMeta.tickSize >= 0.01 ? cachedMeta.tickSize : 0.05;
+    const roundTick = (val: number) => Number(Math.max(tick, Math.round(val / tick) * tick).toFixed(2));
+    let triggerStopLoss = roundTick(params.stopLossPrice);
+    const targetPrice = Number(params.targetPrice.toFixed(2));
+    const createdAt = new Date().toISOString();
+    const auth = this.resolveActiveSessionAuth(ctx);
+
+    if (params.executionMode === 'BROKER_LIVE' && auth.verified) {
+      // Validate trigger against real live option/commodity LTP so Angel One never rejects "Trigger price must be < LTP"
+      if (params.symboltoken) {
+        const liveLtp = await this.fetchLiveLtp(slExchange, params.tradingsymbol, params.symboltoken, ctx);
+        if (liveLtp && liveLtp > 0.15) {
+          if (exitSide === 'SELL' && triggerStopLoss >= liveLtp) {
+            triggerStopLoss = roundTick(Math.max(tick * 2, liveLtp * 0.92));
+          } else if (exitSide === 'BUY' && triggerStopLoss <= liveLtp) {
+            triggerStopLoss = roundTick(liveLtp * 1.08);
+          }
+        }
+      }
+      // 3% protection limit buffer strictly beyond trigger (at least 1 tick away, floored at tick)
+      const limitProtectionPrice =
+        exitSide === 'SELL'
+          ? roundTick(Math.max(tick, Math.min(triggerStopLoss - tick, triggerStopLoss * 0.97)))
+          : roundTick(Math.max(triggerStopLoss + tick, triggerStopLoss * 1.03));
+
+      const slProductType: 'INTRADAY' | 'CARRYFORWARD' =
+        params.producttype === 'CARRYFORWARD'
+          ? 'CARRYFORWARD'
+          : params.producttype === 'INTRADAY'
+          ? 'INTRADAY'
+          : this.routingContract.producttype === 'CARRYFORWARD'
+          ? 'CARRYFORWARD'
+          : 'INTRADAY';
+
+      const slRes = await this.placeOrderLive(
+        {
+          symbol: params.tradingsymbol,
+          symboltoken: params.symboltoken,
+          side: exitSide,
+          quantity: Math.max(1, params.quantity),
+          lots: params.lots,
+          price: limitProtectionPrice,
+          triggerprice: triggerStopLoss,
+          variety: 'STOPLOSS',
+          ordertype: 'STOPLOSS_LIMIT',
+          producttype: slProductType,
+          exchange: slExchange,
+          source: 'FO_ENGINE',
+          orderPurpose: 'PROTECTIVE_SL',
+        },
+        ctx
+      );
+
+      if (auth.isAdmin) {
+        this.telemetry.lastStopLossOrder = {
+          placed: slRes.success,
+          isBrokerOrder: slRes.isRealBrokerOrder,
+          orderId: slRes.orderId || null,
+          tradingsymbol: slRes.tradingsymbol,
+          triggerPrice: triggerStopLoss,
+          status: slRes.success ? 'PLACED_ON_BROKER' : slRes.errorCode || 'FAILED',
+          timestamp: createdAt,
+        };
+      }
+
+      if (slRes.success && slRes.orderId) {
+        const record = {
+          orderId: slRes.orderId,
+          tradeId: params.tradeId,
+          tradingsymbol: slRes.tradingsymbol,
+          side: exitSide,
+          quantity: Math.max(1, params.quantity),
+          triggerStopLoss,
+          targetPrice,
+          isBrokerOrder: true,
+          createdAt,
+        };
+        this.protectiveStopLossOrders.set(params.tradeId, record);
+        return { ...record, message: slRes.message };
+      }
+
+      return {
+        orderId: '',
+        isBrokerOrder: false,
+        tradingsymbol: params.tradingsymbol,
+        triggerStopLoss,
+        targetPrice,
+        createdAt,
+        message: slRes.message,
+      };
+    }
+
+    // Local paper/fallback protective tracker (never presented as real broker order)
+    const localId = `PAPER-PSL-${Date.now().toString().slice(-7)}`;
+    const record = {
+      orderId: localId,
+      tradeId: params.tradeId,
+      tradingsymbol: params.tradingsymbol,
+      side: exitSide,
+      quantity: Math.max(1, params.quantity),
+      triggerStopLoss,
+      targetPrice,
+      isBrokerOrder: false,
+      createdAt,
+    };
+    this.protectiveStopLossOrders.set(params.tradeId, record);
+    return {
+      ...record,
+      message: `Local paper protective SL registered (${localId}) — not submitted to Angel One.`,
+    };
+  }
+
+  // Synchronous local fallback helper used during API outage sweep
+  public placeProtectiveStopLossOrder(params: {
+    tradeId: string;
+    tradingsymbol: string;
+    positionSide: 'BUY' | 'SELL';
+    quantity: number;
+    stopLossPrice: number;
+    targetPrice: number;
+  }): {
+    orderId: string;
+    tradingsymbol: string;
+    triggerStopLoss: number;
+    targetPrice: number;
+    createdAt: string;
+  } {
+    const existing = this.protectiveStopLossOrders.get(params.tradeId);
+    if (existing) return existing;
+
+    const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
+    const orderId = `LOCAL-PSL-${Date.now().toString().slice(-7)}`;
+    const record = {
+      orderId,
+      tradeId: params.tradeId,
+      tradingsymbol: params.tradingsymbol,
+      side: exitSide,
+      quantity: Math.max(1, params.quantity),
+      triggerStopLoss: Number(params.stopLossPrice.toFixed(2)),
+      targetPrice: Number(params.targetPrice.toFixed(2)),
+      isBrokerOrder: false,
+      createdAt: new Date().toISOString(),
+    };
+    this.protectiveStopLossOrders.set(params.tradeId, record);
+    return record;
+  }
+
+  public getProtectiveStopLossOrdersCount(): number {
+    return this.protectiveStopLossOrders.size;
+  }
+
+  public clearProtectiveStopLossOrder(tradeId: string): void {
+    this.protectiveStopLossOrders.delete(tradeId);
+  }
+
+  /**
+   * Synchronize a trailed Stop-Loss trigger price with Angel One SmartAPI (`modifyOrder`),
+   * preserving Stop-Loss protection at all times:
+   * - Checks if existing protective SL order already executed (`COMPLETE`) to avoid duplicate exits.
+   * - Modifies the active broker STOPLOSS_LIMIT order upward (BUY) or downward (SELL) in tick increments.
+   * - If no broker SL order exists yet (or prior one was cancelled), places a fresh protective SL order.
+   * - Handles API errors/rejections cleanly without ever disabling Stop-Loss protection.
+   */
+  public async syncProtectiveStopLossOrderLive(
+    params: {
+      tradeId: string;
+      existingOrderId?: string | null;
+      tradingsymbol: string;
+      symboltoken?: string;
+      positionSide: 'BUY' | 'SELL';
+      quantity: number;
+      lots?: number;
+      exchange?: 'NFO' | 'MCX';
+      stopLossPrice: number;
+      targetPrice: number;
+      producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
+      executionMode?: 'PAPER_TRADING' | 'BROKER_LIVE';
+    },
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    success: boolean;
+    syncedWithBroker: boolean;
+    alreadyExecuted: boolean;
+    orderId: string | null;
+    triggerStopLoss: number;
+    averagePrice: number;
+    errorCode?: string;
+    message: string;
+  }> {
+    const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
+    const slExchange: 'NFO' | 'MCX' = params.exchange === 'MCX' ? 'MCX' : 'NFO';
+    const cachedMeta = this.nfoByTradingSymbol.get(String(params.tradingsymbol || '').toUpperCase());
+    const tick = cachedMeta?.tickSize && cachedMeta.tickSize >= 0.01 ? cachedMeta.tickSize : 0.05;
+    const roundTick = (val: number) => Number(Math.max(tick, Math.round(val / tick) * tick).toFixed(2));
+    const triggerStopLoss = roundTick(params.stopLossPrice);
+    const limitProtectionPrice =
+      exitSide === 'SELL'
+        ? roundTick(Math.max(tick, Math.min(triggerStopLoss - tick, triggerStopLoss * 0.97)))
+        : roundTick(Math.max(triggerStopLoss + tick, triggerStopLoss * 1.03));
+
+    const tracked = this.protectiveStopLossOrders.get(params.tradeId);
+    const existingBrokerOrderId =
+      (tracked?.isBrokerOrder ? tracked.orderId : null) ||
+      (params.existingOrderId &&
+      !params.existingOrderId.startsWith('PAPER-') &&
+      !params.existingOrderId.startsWith('LOCAL-')
+        ? params.existingOrderId
+        : null);
+
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (params.executionMode !== 'BROKER_LIVE' || !auth.verified) {
+      const localOrderId = tracked?.orderId || `PAPER-PSL-${Date.now().toString().slice(-7)}`;
+      this.protectiveStopLossOrders.set(params.tradeId, {
+        orderId: localOrderId,
+        tradeId: params.tradeId,
+        tradingsymbol: params.tradingsymbol,
+        side: exitSide,
+        quantity: Math.max(1, params.quantity),
+        triggerStopLoss,
+        targetPrice: Number(params.targetPrice.toFixed(2)),
+        isBrokerOrder: false,
+        createdAt: tracked?.createdAt || new Date().toISOString(),
+      });
+      return {
+        success: true,
+        syncedWithBroker: false,
+        alreadyExecuted: false,
+        orderId: localOrderId,
+        triggerStopLoss,
+        averagePrice: 0,
+        message: `Local trailing SL updated to ₹${triggerStopLoss.toFixed(2)}.`,
+      };
+    }
+
+    // Check if an existing broker SL order already filled or needs modification
+    if (existingBrokerOrderId) {
+      const ob = await this.verifyOrderInOrderBook(existingBrokerOrderId, ctx).catch(() => null);
+      if (ob && ob.status === 'COMPLETE') {
+        this.protectiveStopLossOrders.delete(params.tradeId);
+        return {
+          success: true,
+          syncedWithBroker: true,
+          alreadyExecuted: true,
+          orderId: existingBrokerOrderId,
+          triggerStopLoss,
+          averagePrice: ob.averagePrice || triggerStopLoss,
+          message: `Broker trailing SL order ${existingBrokerOrderId} already executed at ₹${(ob.averagePrice || triggerStopLoss).toFixed(2)}.`,
+        };
+      }
+
+      if (!ob || ob.status === 'OPEN' || ob.status === 'PARTIALLY FILLED') {
+        const slProductType: 'INTRADAY' | 'CARRYFORWARD' =
+          params.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY';
+        const resolvedToken = params.symboltoken || cachedMeta?.token || '';
+        const modPayload = {
+          variety: 'STOPLOSS',
+          orderid: existingBrokerOrderId,
+          ordertype: 'STOPLOSS_LIMIT',
+          producttype: slProductType,
+          duration: 'DAY',
+          price: String(limitProtectionPrice),
+          triggerprice: String(triggerStopLoss),
+          quantity: String(Math.max(1, params.quantity)),
+          tradingsymbol: params.tradingsymbol,
+          symboltoken: resolvedToken,
+          exchange: slExchange,
+        };
+
+        try {
+          // STRICT APPROVED OUTBOUND IP GATE (MODIFY ORDER)
+          const modifyIpGate = await this.verifyApprovedOutboundIpForOrder({
+            actionLabel: 'MODIFY',
+            endpoint: SMARTAPI_MODIFY_ORDER_URL,
+            symbol: params.tradingsymbol,
+            actorEmail: ctx?.subscriberEmail || null,
+          });
+          if (!modifyIpGate.allowed) {
+            return {
+              success: false,
+              syncedWithBroker: false,
+              alreadyExecuted: false,
+              orderId: existingBrokerOrderId,
+              triggerStopLoss,
+              averagePrice: 0,
+              message:
+                modifyIpGate.message ||
+                `Modify SL blocked: Outbound IP does not match approved IPs (${modifyIpGate.approvedIps.join(', ')}).`,
+            };
+          }
+
+          const { ok, status, json } = await this.smartApiFetchWithRecovery(
+            SMARTAPI_MODIFY_ORDER_URL,
+            {
+              method: 'POST',
+              timeoutMs: 7000,
+              body: JSON.stringify(modPayload),
+            },
+            ctx
+          );
+
+          if (ok && json?.status === true) {
+            const modOrderId = String(json?.data?.orderid || existingBrokerOrderId);
+            this.orderBookCache.clear();
+            this.protectiveStopLossOrders.set(params.tradeId, {
+              orderId: modOrderId,
+              tradeId: params.tradeId,
+              tradingsymbol: params.tradingsymbol,
+              side: exitSide,
+              quantity: Math.max(1, params.quantity),
+              triggerStopLoss,
+              targetPrice: Number(params.targetPrice.toFixed(2)),
+              isBrokerOrder: true,
+              createdAt: tracked?.createdAt || new Date().toISOString(),
+            });
+            if (auth.isAdmin) {
+              this.telemetry.lastStopLossOrder = {
+                placed: true,
+                isBrokerOrder: true,
+                orderId: modOrderId,
+                tradingsymbol: params.tradingsymbol,
+                triggerPrice: triggerStopLoss,
+                status: 'TRAILING_SL_MODIFIED',
+                timestamp: new Date().toISOString(),
+              };
+            }
+            return {
+              success: true,
+              syncedWithBroker: true,
+              alreadyExecuted: false,
+              orderId: modOrderId,
+              triggerStopLoss,
+              averagePrice: 0,
+              message: `Angel One trailing SL order ${modOrderId} modified to ₹${triggerStopLoss.toFixed(2)}.`,
+            };
+          }
+
+          return {
+            success: false,
+            syncedWithBroker: false,
+            alreadyExecuted: false,
+            orderId: existingBrokerOrderId,
+            triggerStopLoss,
+            averagePrice: 0,
+            errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${status}`,
+            message: json?.message || `Angel One modifyOrder failed (HTTP ${status}); existing SL retained.`,
+          };
+        } catch (err: any) {
+          return {
+            success: false,
+            syncedWithBroker: false,
+            alreadyExecuted: false,
+            orderId: existingBrokerOrderId,
+            triggerStopLoss,
+            averagePrice: 0,
+            errorCode: 'SMARTAPI_NETWORK_ERROR',
+            message: err?.message || 'Network failure during trailing SL modifyOrder; existing SL retained.',
+          };
+        }
+      }
+    }
+
+    // No live open broker SL order exists — place a fresh protective SL order so protection is NEVER missing
+    this.protectiveStopLossOrders.delete(params.tradeId);
+    const freshSl = await this.placeProtectiveStopLossOrderLive(
+      {
+        tradeId: params.tradeId,
+        tradingsymbol: params.tradingsymbol,
+        symboltoken: params.symboltoken,
+        positionSide: params.positionSide,
+        quantity: params.quantity,
+        lots: params.lots,
+        exchange: slExchange,
+        stopLossPrice: triggerStopLoss,
+        targetPrice: params.targetPrice,
+        producttype: params.producttype,
+        executionMode: params.executionMode,
+      },
+      ctx
+    );
+
+    return {
+      success: freshSl.isBrokerOrder,
+      syncedWithBroker: freshSl.isBrokerOrder,
+      alreadyExecuted: false,
+      orderId: freshSl.orderId || null,
+      triggerStopLoss: freshSl.triggerStopLoss,
+      averagePrice: 0,
+      message: freshSl.message,
+    };
+  }
+
+  /**
+   * Cancel any active broker-side protective SL order before exiting a live position
+   * so an orphaned SL order never blocks exit margin or triggers a reverse position.
+   * Also checks if the broker SL order ALREADY executed (`COMPLETE`) so exit logic won't double-sell.
+   */
+  public async cancelProtectiveStopLossOrderLive(
+    tradeId: string,
+    explicitOrderId?: string | null,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    alreadyExecuted: boolean;
+    orderId: string | null;
+    averagePrice: number;
+  }> {
+    const tracked = this.protectiveStopLossOrders.get(tradeId);
+    this.protectiveStopLossOrders.delete(tradeId);
+    const targetOrderId =
+      (tracked?.isBrokerOrder ? tracked.orderId : null) ||
+      (explicitOrderId && !explicitOrderId.startsWith('PAPER-') && !explicitOrderId.startsWith('LOCAL-')
+        ? explicitOrderId
+        : null);
+    if (!targetOrderId || !this.hasVerifiedSessionForContext(ctx)) {
+      return { alreadyExecuted: false, orderId: null, averagePrice: 0 };
+    }
+
+    // Check Order Book first: if protective SL already filled at the exchange, do NOT send a duplicate exit!
+    const ob = await this.verifyOrderInOrderBook(targetOrderId, ctx).catch(() => null);
+    if (ob && ob.status === 'COMPLETE') {
+      return {
+        alreadyExecuted: true,
+        orderId: targetOrderId,
+        averagePrice: ob.averagePrice || 0,
+      };
+    }
+
+    if (!ob || ob.status === 'OPEN' || ob.status === 'PARTIALLY FILLED' || ob.status === 'NOT_FOUND') {
+      await this.cancelOrderLive(targetOrderId, 'STOPLOSS', ctx).catch(() => {});
+      // Wait 600ms so Angel One RMS releases locked position margin before exit order arrives
+      await new Promise((r) => setTimeout(r, 600));
+    }
+
+    return { alreadyExecuted: false, orderId: targetOrderId, averagePrice: 0 };
+  }
+
+  public getApiKeyMasked(): string {
+    if (!this.apiKey) return 'Not Configured';
+    if (this.apiKey.length <= 8) return '••••••••';
+    return `${this.apiKey.slice(0, 4)}••••••••••••${this.apiKey.slice(-4)}`;
+  }
+
+  public getLastAuthError(): string | null {
+    return this.lastAuthError;
+  }
+
+  public isScripMasterLoaded(): boolean {
+    return this.nfoOptionIndex.size > 0;
+  }
+
+  /**
+   * Honest Broker Service Status — never reports CONNECTED unless a real SmartAPI JWT session is verified.
+   */
+  public getStatus(): AngelBrokerStatus {
+    const verified = this.hasVerifiedLiveSession();
+    const ipInfo = this.getOutboundIpInfo();
+    return {
+      brokerName: 'Angel One SmartAPI',
+      apiKeyMasked: this.getApiKeyMasked(),
+      isConnected: verified,
+      isRealSessionAuthenticated: verified,
+      lastAuthError: verified ? null : this.lastAuthError,
+      scripMasterLoaded: this.nfoOptionIndex.size > 0,
+      clientCode: this.clientCode || undefined,
+      accountName: verified ? this.accountName : 'Angel One (Not Authenticated)',
+      lastLoginTime: verified ? this.lastLoginTime || undefined : undefined,
+      availableMargin: verified ? this.availableMargin : 0,
+      availableCash: verified ? this.availableCash : 0,
+      collateral: verified ? this.collateral : 0,
+      marginUsed: verified ? this.marginUsed : 0,
+      isRealMoneyActive: verified && this.isRealMoneyActive,
+      lastFundsSyncTime: verified ? this.lastFundsSyncTime : undefined,
+      feedStatus: verified ? 'CONNECTED' : 'DISCONNECTED',
+      message: verified
+        ? `Authenticated with Angel One SmartAPI (${this.clientCode}) • Real JWT Session Verified`
+        : this.lastAuthError || 'Angel One SmartAPI not authenticated • Live auto-execution blocked',
+      serverOutboundIp: ipInfo.publicIp,
+      lastRejectedIp: ipInfo.lastRejectedIp,
+      usingStaticProxy: ipInfo.usingStaticProxy,
+      angelConnectivityStatus: this.getConnectivityStatus(),
+    };
+  }
+
+  public getPlacedOrders(): AngelOrderResult[] {
+    return this.placedOrdersHistory;
+  }
+}
+
+export const angelBrokerService = new AngelBrokerService();

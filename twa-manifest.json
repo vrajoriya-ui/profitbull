@@ -1,0 +1,53 @@
+{
+  "packageId": "com.profitbull.app",
+  "host": "ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app",
+  "name": "Profit Bull — NSE Smart Intraday Scanner",
+  "launcherName": "Profit Bull",
+  "display": "standalone",
+  "themeColor": "#060B16",
+  "themeColorDark": "#060B16",
+  "navigationColor": "#060B16",
+  "navigationColorDark": "#060B16",
+  "navigationDividerColor": "#1E293B",
+  "navigationDividerColorDark": "#1E293B",
+  "backgroundColor": "#060B16",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android/profitbull-upload-key.jks",
+    "alias": "profitbull"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "Live Scanner",
+      "shortName": "Scanner",
+      "url": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/?tab=dashboard",
+      "chosenIconUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Performance",
+      "shortName": "Performance",
+      "url": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/?tab=performance",
+      "chosenIconUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/pwa-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {},
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://ais-pre-qhdvfrfie4of4ozgxid5q6-205588137573.asia-east1.run.app/",
+  "minSdkVersion": 24,
+  "orientation": "portrait",
+  "fingerprints": []
+}

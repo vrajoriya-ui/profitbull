@@ -1,0 +1,4705 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import zlib from 'zlib';
+import { fileURLToPath } from 'url';
+import { marketEngine } from './server/marketEngine.ts';
+import { algoEngine } from './server/algoEngine.ts';
+import { liveMarketFetcher } from './server/liveMarketFetcher.ts';
+import { angelBrokerService } from './server/angelBrokerService.ts';
+import {
+  subscriptionService,
+  subscriptionEvents,
+  normalizeMobileNumber,
+  SubscriptionRealtimeEvent,
+  RAZORPAY_BASE_LINK,
+  UNAUTHORIZED_MOBILE_MSG,
+  EXPIRED_SUBSCRIPTION_MSG,
+} from './server/subscriptionService.ts';
+import { tradeHistoryService } from './server/tradeHistoryService.ts';
+import { getDb } from './server/db.ts';
+import { foTradingEngine } from './server/foTradingEngine.ts';
+import { androidReleaseService } from './server/androidReleaseService.ts';
+import { androidApkService } from './server/androidApkService.ts';
+import { buildAndroidStudioProjectZip } from './server/androidProjectZip.ts';
+import {
+  createRateLimiter,
+  extractBearerToken,
+  extractEventStreamToken,
+} from './server/security.ts';
+import type { Request, Response, NextFunction } from 'express';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function startServer() {
+  const app = express();
+  const isProd = process.env.NODE_ENV === 'production';
+  // Dev server must always run on port 3000; production honors PORT env var if provided
+  const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
+
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Zero-dependency Brotli / Gzip response compression (cuts JSON & bundle traffic by 75–85% on slow networks)
+  app.use((req, res, next) => {
+    if (
+      req.method === 'HEAD' ||
+      req.path.includes('/events') ||
+      req.path.includes('download-project') ||
+      req.path === '/api/app/android/download' ||
+      req.path.startsWith('/downloads/')
+    ) {
+      return next();
+    }
+    const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const useBrotli = acceptEncoding.includes('br');
+    const useGzip = !useBrotli && acceptEncoding.includes('gzip');
+    if (!useBrotli && !useGzip) {
+      return next();
+    }
+
+    const origSend = res.send.bind(res);
+
+    const sendCompressed = (rawBuf: Buffer, contentType: string) => {
+      if (
+        res.headersSent ||
+        res.statusCode === 204 ||
+        res.statusCode === 304 ||
+        res.getHeader('Content-Encoding') ||
+        rawBuf.length < 1024
+      ) {
+        if (!res.getHeader('Content-Type')) {
+          res.setHeader('Content-Type', contentType);
+        }
+        return origSend(rawBuf);
+      }
+      const lowerCt = String(res.getHeader('Content-Type') || contentType).toLowerCase();
+      if (
+        lowerCt.includes('text/event-stream') ||
+        lowerCt.includes('application/zip') ||
+        lowerCt.includes('image/png') ||
+        lowerCt.includes('image/jpeg') ||
+        lowerCt.includes('image/webp')
+      ) {
+        return origSend(rawBuf);
+      }
+
+      try {
+        const compressed = useBrotli
+          ? zlib.brotliCompressSync(rawBuf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : zlib.gzipSync(rawBuf, { level: 6 });
+
+        if (compressed.length >= rawBuf.length) {
+          return origSend(rawBuf);
+        }
+        if (!res.getHeader('Content-Type')) {
+          res.setHeader('Content-Type', contentType);
+        }
+        res.setHeader('Content-Encoding', useBrotli ? 'br' : 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', compressed.length);
+        return res.end(compressed);
+      } catch {
+        return origSend(rawBuf);
+      }
+    };
+
+    res.json = ((body: any) => {
+      const jsonStr = JSON.stringify(body);
+      const buf = Buffer.from(jsonStr, 'utf8');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return sendCompressed(buf, 'application/json; charset=utf-8');
+    }) as typeof res.json;
+
+    next();
+  });
+
+  // Reusable weak-ETag conditional JSON responder (returns 0-byte 304 Not Modified when unchanged on 3G/4G/5G)
+  const VOLATILE_ETAG_KEYS = new Set([
+    'istTime',
+    'lastRefreshTime',
+    'lastHeartbeat',
+    'latencyMs',
+    'checkedAt',
+    'lastCheckedAt',
+    'updatedAt',
+    'lastSyncTime',
+  ]);
+  const sendJsonWithEtag = (
+    req: Request,
+    res: Response,
+    payload: unknown,
+    cacheControl = 'private, no-cache'
+  ) => {
+    const hashableJson = JSON.stringify(payload, (key, value) =>
+      VOLATILE_ETAG_KEYS.has(key) ? undefined : value
+    );
+    const etag = `W/"${crypto.createHash('sha1').update(hashableJson).digest('hex').slice(0, 16)}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', cacheControl);
+    res.removeHeader('Pragma');
+    res.removeHeader('Expires');
+    const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+    if (ifNoneMatch && ifNoneMatch === etag) {
+      return res.status(304).end();
+    }
+    return res.json(payload);
+  };
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+  app.use(express.json({ limit: '2mb' }));
+
+  const statusPollRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 180,
+    keyPrefix: 'status',
+  });
+  const authRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 120,
+    keyPrefix: 'auth',
+  });
+  const paymentRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 20,
+    keyPrefix: 'payment',
+  });
+  const adminRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 180,
+    keyPrefix: 'admin',
+  });
+
+  const extractDeviceIdHeader = (req: Request): string | null => {
+    const raw = req.headers['x-device-id'];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    return null;
+  };
+
+  const requireAuthenticatedUser = (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+    if (!auth.valid || !auth.session || !auth.payload) {
+      return res.status(auth.errorCode === 'EMAIL_NOT_APPROVED' ? 403 : 401).json({
+        success: false,
+        errorCode: auth.errorCode || 'AUTH_REQUIRED',
+        error: auth.errorMessage || 'Authentication required.',
+      });
+    }
+    (req as any).authSession = auth.session;
+    (req as any).authPayload = auth.payload;
+    next();
+  };
+
+  const requireActiveSubscriptionOrAdmin = (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+    if (!auth.valid || !auth.session) {
+      return res.status(auth.errorCode === 'EMAIL_NOT_APPROVED' ? 403 : 401).json({
+        success: false,
+        errorCode: auth.errorCode || 'AUTH_REQUIRED',
+        error: auth.errorMessage || 'Authentication required.',
+      });
+    }
+
+    const level = auth.session.accessLevel;
+    if (level === 'ADMIN_FULL') {
+      (req as any).authSession = auth.session;
+      return next();
+    }
+    if (level === 'ACTIVE_FULL') {
+      if (auth.session.disclaimerAccepted === false) {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'DISCLAIMER_REQUIRED',
+          latestDisclaimerVersion: auth.session.latestDisclaimerVersion || null,
+          error:
+            'Please read and accept the Share Market Trading Disclaimer before accessing the Subscriber Dashboard.',
+        });
+      }
+      (req as any).authSession = auth.session;
+      return next();
+    }
+
+    if (level === 'APPROVED_NO_SUBSCRIPTION') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'SUBSCRIPTION_REQUIRED',
+        error: EXPIRED_SUBSCRIPTION_MSG,
+      });
+    }
+
+    if (level === 'APPROVED_EXPIRED') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'SUBSCRIPTION_EXPIRED',
+        error: EXPIRED_SUBSCRIPTION_MSG,
+      });
+    }
+
+    return res.status(403).json({
+      success: false,
+      errorCode: 'EMAIL_NOT_APPROVED',
+      error: UNAUTHORIZED_MOBILE_MSG,
+    });
+  };
+
+  const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+    if (!auth.valid || !auth.session || !auth.payload) {
+      return res.status(401).json({
+        success: false,
+        errorCode: auth.errorCode || 'AUTH_REQUIRED',
+        error: auth.errorMessage || 'Admin authentication required.',
+      });
+    }
+    if (auth.session.role !== 'ADMIN' || auth.session.accessLevel !== 'ADMIN_FULL') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'ADMIN_FORBIDDEN',
+        error: 'Administrator privileges are required to access this endpoint.',
+      });
+    }
+    (req as any).authSession = auth.session;
+    next();
+  };
+
+  // Public Health & Plans Endpoints
+  app.get('/api/health', (req, res) => {
+    res.json({
+      status: 'OK',
+      istTime: marketEngine.formatISTTime(marketEngine.getISTDate()),
+      engine: 'NSE Smart Intraday Scanner v2.4',
+    });
+  });
+
+  // Authenticated Post-Deploy Static Outbound IP Verification Endpoint (for Cloud Run CI/CD & Admin scripts)
+  app.get('/api/health/outbound-ip', adminRateLimiter, async (req, res) => {
+    try {
+      const configuredDeployToken = String(process.env.DEPLOY_VERIFY_TOKEN || '').trim();
+      const providedDeployToken = String(req.headers['x-deploy-verify-token'] || '').trim();
+      let authorized = false;
+
+      if (configuredDeployToken && providedDeployToken) {
+        const expectedBuf = Buffer.from(configuredDeployToken, 'utf8');
+        const providedBuf = Buffer.from(providedDeployToken, 'utf8');
+        if (
+          expectedBuf.length === providedBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        const token = extractBearerToken(req);
+        const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+        if (
+          auth.valid &&
+          auth.session &&
+          auth.session.role === 'ADMIN' &&
+          auth.session.accessLevel === 'ADMIN_FULL'
+        ) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'AUTH_REQUIRED',
+          error:
+            'Administrator Bearer token or valid X-Deploy-Verify-Token header is required to verify outbound Static IP.',
+        });
+      }
+
+      await angelBrokerService.verifyStaticOutboundIp(true);
+      await angelBrokerService.verifyAngelNetworkReachability();
+      foTradingEngine.syncStaticIpMismatchAlert();
+      const report = angelBrokerService.getDeploymentVerificationReport();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(report.verified ? 200 : 503).json({
+        success: report.verified,
+        report,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to verify deployed backend outbound static IP.',
+      });
+    }
+  });
+
+  // Google Play / Android Trusted Web Activity (TWA) Public Endpoints
+  app.get('/.well-known/assetlinks.json', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+    const payload = androidReleaseService.buildAssetLinksPayload(requestHost);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(payload);
+  });
+
+  app.get('/privacy-policy', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(androidReleaseService.renderPrivacyPolicyHtml(requestHost));
+  });
+
+  app.get('/account-deletion', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(androidReleaseService.renderAccountDeletionHtml(requestHost));
+  });
+
+  // Public Official Profit Bull Android APK Metadata & Direct Download Endpoints (No Login Required)
+  app.get('/api/app/android/latest', statusPollRateLimiter, (req, res) => {
+    try {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const latest = androidApkService.getPublicLatest(requestHost);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...latest,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        available: false,
+        error: err?.message || 'Unable to check latest Android app release.',
+      });
+    }
+  });
+
+  const handlePublicApkDownload = (req: Request, res: Response) => {
+    try {
+      const isHead = req.method === 'HEAD';
+      const apk = androidApkService.preparePublishedApkDownload({
+        incrementDownloadCount: !isHead,
+      });
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', `attachment; filename="${apk.downloadFileName}"`);
+      res.setHeader('Content-Length', String(apk.fileSizeBytes));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-APK-Version', apk.versionName);
+      res.setHeader('X-APK-SHA256', apk.sha256Checksum);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (isHead) {
+        return res.status(200).end();
+      }
+      res.sendFile(apk.filePath, { acceptRanges: true }, (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).json({
+            success: false,
+            error: 'APK download interrupted. Please try again.',
+          });
+        }
+      });
+    } catch (err: any) {
+      if (req.method === 'HEAD') {
+        return res.status(err?.statusCode || 404).end();
+      }
+      res.status(err?.statusCode || 404).json({
+        success: false,
+        error:
+          err?.message ||
+          'No published Profit Bull Android APK is currently available for download.',
+      });
+    }
+  };
+
+  app.head('/api/app/android/download', statusPollRateLimiter, handlePublicApkDownload);
+  app.get('/api/app/android/download', statusPollRateLimiter, handlePublicApkDownload);
+  app.head('/downloads/profit-bull-latest.apk', statusPollRateLimiter, handlePublicApkDownload);
+  app.get('/downloads/profit-bull-latest.apk', statusPollRateLimiter, handlePublicApkDownload);
+
+  if (!isProd) {
+    app.get('/manifest.webmanifest', (req, res) => {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.json(androidReleaseService.buildPwaManifest(requestHost));
+    });
+  }
+
+  app.get('/api/subscriptions/plans', (req, res) => {
+    return sendJsonWithEtag(
+      req,
+      res,
+      {
+        plans: subscriptionService.getPlans(),
+        razorpayBaseLink: RAZORPAY_BASE_LINK,
+      },
+      'public, max-age=180, stale-while-revalidate=300'
+    );
+  });
+
+  app.get('/api/invite/:code', statusPollRateLimiter, (req, res) => {
+    const code = String(req.params.code || '');
+    const trackClick = req.query.track !== '0';
+    const invite = subscriptionService.resolvePublicInviteLink(code, trackClick);
+    if (!invite) {
+      return res.status(404).json({
+        success: false,
+        error: 'This subscriber invite link is invalid or has been paused by the Administrator.',
+      });
+    }
+    res.json({ success: true, invite });
+  });
+
+  // Authentication & Admin-Controlled Mobile Access Endpoints (OTP-based approval removed)
+  app.post('/api/auth/mobile-status', statusPollRateLimiter, (req, res) => {
+    try {
+      const { email, mobileNumber, identifier } = req.body || {};
+      const status = subscriptionService.checkMobileApprovalStatus({
+        email,
+        mobileNumber,
+        identifier,
+      });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to verify mobile number status.',
+      });
+    }
+  });
+
+  // Real-time SSE stream for subscriber Admin-approval & subscription updates
+  app.get('/api/auth/mobile-events', statusPollRateLimiter, (req, res) => {
+    try {
+      const rawMobile = String(req.query?.mobileNumber || '').trim();
+      const cleanMobile = normalizeMobileNumber(rawMobile);
+      if (!cleanMobile) {
+        return res.status(400).json({ success: false, error: 'Valid mobileNumber is required.' });
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const pushSnapshot = (reason: string) => {
+        if (res.writableEnded) return;
+        try {
+          const status = subscriptionService.checkMobileApprovalStatus({
+            mobileNumber: cleanMobile,
+          });
+          res.write(
+            `event: status\ndata: ${JSON.stringify({
+              reason,
+              ...status,
+              timestamp: new Date().toISOString(),
+            })}\n\n`
+          );
+        } catch {
+          // Ignore transient DB read errors on stream tick
+        }
+      };
+
+      pushSnapshot('connected');
+
+      const onRealtimeChange = (evt: SubscriptionRealtimeEvent) => {
+        if (evt.mobileNumber && evt.mobileNumber === cleanMobile) {
+          pushSnapshot(evt.type);
+        }
+      };
+
+      subscriptionEvents.on('change', onRealtimeChange);
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(': keepalive\n\n');
+        }
+      }, 20_000);
+
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        subscriptionEvents.off('change', onRealtimeChange);
+        if (!res.writableEnded) res.end();
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Unable to subscribe to mobile status events.',
+      });
+    }
+  });
+
+  // Real-time SSE stream for active session monitoring & immediate single-device termination push
+  app.get('/api/auth/session-events', statusPollRateLimiter, (req, res) => {
+    const token = extractEventStreamToken(req);
+    const headerDeviceId = extractDeviceIdHeader(req);
+    const initialAuth = subscriptionService.authenticateToken(token, headerDeviceId);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    if (!initialAuth.valid || !initialAuth.payload || !initialAuth.session) {
+      res.write(
+        `event: terminated\ndata: ${JSON.stringify({
+          errorCode: initialAuth.errorCode || 'SESSION_TERMINATED',
+          error: initialAuth.errorMessage || 'Your session has been terminated.',
+          timestamp: new Date().toISOString(),
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    const boundEmail = initialAuth.payload.email;
+    const boundSessionId = initialAuth.payload.sessionId;
+    const boundMobile = initialAuth.session.mobileNumber || null;
+
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        sessionId: boundSessionId,
+        deviceId: initialAuth.session.deviceId,
+        timestamp: new Date().toISOString(),
+      })}\n\n`
+    );
+
+    let closed = false;
+    const closeStream = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(keepAlive);
+      subscriptionEvents.off('change', onRealtimeChange);
+      if (!res.writableEnded) res.end();
+    };
+
+    const verifyAndTerminateIfInvalid = () => {
+      if (closed || res.writableEnded) return;
+      const latestAuth = subscriptionService.authenticateToken(token, headerDeviceId);
+      if (!latestAuth.valid) {
+        res.write(
+          `event: terminated\ndata: ${JSON.stringify({
+            errorCode: latestAuth.errorCode || 'SESSION_TERMINATED',
+            error: latestAuth.errorMessage || 'Your session has been terminated.',
+            timestamp: new Date().toISOString(),
+          })}\n\n`
+        );
+        closeStream();
+      }
+    };
+
+    const onRealtimeChange = (evt: SubscriptionRealtimeEvent) => {
+      if (closed || res.writableEnded) return;
+      const matchesUser =
+        (evt.email && evt.email === boundEmail) ||
+        (boundMobile && evt.mobileNumber && evt.mobileNumber === boundMobile) ||
+        (evt.terminatedSessionId && evt.terminatedSessionId === boundSessionId);
+
+      if (
+        evt.type === 'SESSION_TERMINATED' ||
+        evt.type === 'SUBSCRIBER_REMOVED' ||
+        (matchesUser && (evt.type === 'APPROVAL_UPDATED' || evt.type === 'SUBSCRIPTION_UPDATED' || evt.type === 'SESSION_STARTED')) ||
+        (evt.type === 'SESSION_STARTED' && evt.email === boundEmail && evt.newSessionId !== boundSessionId)
+      ) {
+        verifyAndTerminateIfInvalid();
+        if (!closed && !res.writableEnded && matchesUser && boundMobile && (evt.type === 'APPROVAL_UPDATED' || evt.type === 'SUBSCRIPTION_UPDATED')) {
+          try {
+            const status = subscriptionService.checkMobileApprovalStatus({ mobileNumber: boundMobile });
+            res.write(
+              `event: status\ndata: ${JSON.stringify({
+                reason: evt.type,
+                ...status,
+                timestamp: new Date().toISOString(),
+              })}\n\n`
+            );
+          } catch {
+            // Ignore transient status lookup errors
+          }
+        }
+      }
+    };
+
+    subscriptionEvents.on('change', onRealtimeChange);
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 20_000);
+
+    req.on('close', closeStream);
+  });
+
+  // Direct Admin-controlled single-device subscriber login via registered mobile number (no OTP)
+  app.post('/api/auth/mobile-login', authRateLimiter, (req, res) => {
+    try {
+      const { mobileNumber, identifier, fullName, inviteCode, deviceId, deviceLabel, preferredLanguage } = req.body || {};
+      const resolvedDeviceId =
+        typeof deviceId === 'string' && deviceId.trim()
+          ? deviceId.trim()
+          : extractDeviceIdHeader(req) || undefined;
+      const result = subscriptionService.loginSubscriberByMobile({
+        mobileNumber,
+        identifier,
+        fullName,
+        inviteCode,
+        deviceId: resolvedDeviceId,
+        deviceLabel: typeof deviceLabel === 'string' ? deviceLabel : undefined,
+        preferredLanguage: typeof preferredLanguage === 'string' ? preferredLanguage : undefined,
+        ipAddress: req.ip,
+      });
+      if (result.session.role === 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'ADMIN_USE_DEDICATED_LOGIN',
+          error: 'Please use the dedicated Admin Login page to access the Admin Console.',
+        });
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: err?.errorCode || 'MOBILE_ACCESS_DENIED',
+        approvalStatus: err?.approvalStatus,
+        isActive: err?.isActive,
+        subscriptionStatus: err?.subscriptionStatus,
+        mobileNumber: err?.mobileNumber,
+        error: err?.message || UNAUTHORIZED_MOBILE_MSG,
+      });
+    }
+  });
+
+  // Obsolete OTP endpoints permanently disabled (410 Gone)
+  app.post('/api/auth/request-otp', authRateLimiter, (_req, res) => {
+    res.status(410).json({
+      success: false,
+      errorCode: 'OTP_DISABLED',
+      error: 'OTP-based verification has been removed. Access is controlled by Admin approval.',
+    });
+  });
+
+  app.post('/api/auth/verify-otp', authRateLimiter, (_req, res) => {
+    res.status(410).json({
+      success: false,
+      errorCode: 'OTP_DISABLED',
+      error: 'OTP-based verification has been removed. Access is controlled by Admin approval.',
+    });
+  });
+
+  app.post('/api/auth/admin-login', authRateLimiter, (req, res) => {
+    try {
+      const { email, passcode, deviceId, deviceLabel } = req.body || {};
+      const resolvedDeviceId =
+        typeof deviceId === 'string' && deviceId.trim()
+          ? deviceId.trim()
+          : extractDeviceIdHeader(req) || undefined;
+      const result = subscriptionService.loginAdminWithPasscode(
+        String(email || ''),
+        String(passcode || ''),
+        req.ip,
+        {
+          deviceId: resolvedDeviceId,
+          deviceLabel: typeof deviceLabel === 'string' ? deviceLabel : undefined,
+        }
+      );
+      if (result.session.role !== 'ADMIN' || result.session.accessLevel !== 'ADMIN_FULL') {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'ADMIN_FORBIDDEN',
+          error: 'Only authorized administrator accounts can access the Admin Console.',
+        });
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 401).json({
+        success: false,
+        error: err?.message || 'Admin login failed.',
+      });
+    }
+  });
+
+  app.post('/api/auth/request-approval', authRateLimiter, (req, res) => {
+    try {
+      const { email, mobileNumber, identifier, fullName, inviteCode } = req.body || {};
+      const record = subscriptionService.submitApprovalRequest(
+        { email, mobileNumber, identifier, inviteCode },
+        fullName,
+        undefined,
+        req.ip
+      );
+      res.status(201).json({
+        success: true,
+        record,
+        message: UNAUTHORIZED_MOBILE_MSG,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'SELF_REGISTRATION_DISABLED',
+        error: err?.message || UNAUTHORIZED_MOBILE_MSG,
+      });
+    }
+  });
+
+  // Subscriber Subscription Request Workflow Endpoints
+  app.post('/api/subscriptions/request', authRateLimiter, (req, res) => {
+    try {
+      const {
+        mobileNumber,
+        identifier,
+        fullName,
+        email,
+        notes,
+        planCode,
+        transactionRef,
+        requestType,
+      } = req.body || {};
+
+      let allowEarlyRenewal = false;
+      let resolvedMobile = mobileNumber;
+      const token = extractBearerToken(req);
+      if (token && (requestType === 'RENEWAL' || requestType === 'UPGRADE')) {
+        const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+        if (auth.valid && auth.session && auth.session.mobileNumber) {
+          const requestedNorm = mobileNumber ? normalizeMobileNumber(String(mobileNumber)) : auth.session.mobileNumber;
+          if (requestedNorm === auth.session.mobileNumber) {
+            allowEarlyRenewal = true;
+            resolvedMobile = auth.session.mobileNumber;
+          }
+        }
+      }
+
+      const validPlanCode =
+        planCode === 'MONTHLY' || planCode === 'QUARTERLY' ? planCode : undefined;
+
+      const result = subscriptionService.submitSubscriptionRequest({
+        mobileNumber: resolvedMobile,
+        identifier,
+        fullName,
+        email,
+        notes,
+        planCode: validPlanCode,
+        transactionRef: typeof transactionRef === 'string' ? transactionRef : undefined,
+        allowEarlyRenewal,
+        ipAddress: req.ip,
+      });
+      res.status(201).json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'SUBSCRIPTION_REQUEST_FAILED',
+        error: err?.message || 'Unable to submit subscription request.',
+      });
+    }
+  });
+
+  app.post('/api/subscriptions/acknowledge-approval', authRateLimiter, (req, res) => {
+    try {
+      const { mobileNumber, requestId } = req.body || {};
+      const token = extractBearerToken(req);
+      let verifiedEmail: string | undefined;
+      if (token) {
+        const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+        if (auth.valid && auth.session) {
+          verifiedEmail = auth.session.email;
+        }
+      }
+      const result = subscriptionService.acknowledgeApprovalPopup({
+        mobileNumber: typeof mobileNumber === 'string' ? mobileNumber : undefined,
+        requestId: typeof requestId === 'string' ? requestId : undefined,
+        email: verifiedEmail,
+        ipAddress: req.ip,
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to acknowledge approval notification.',
+      });
+    }
+  });
+
+  app.get('/api/auth/session', requireAuthenticatedUser, (req, res) => {
+    const authSession = (req as any).authSession;
+    const authPayload = (req as any).authPayload;
+    const refreshedToken = authPayload
+      ? subscriptionService.refreshSubscriberTokenToPlanExpiry(authPayload, authSession)
+      : null;
+    res.json({
+      success: true,
+      session: authSession,
+      ...(refreshedToken ? { refreshedToken } : {}),
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuthenticatedUser, (req, res) => {
+    const auth = (req as any).authSession;
+    subscriptionService.logoutSession({
+      email: auth.email,
+      role: auth.role,
+      ipAddress: req.ip,
+    });
+    res.json({ success: true, message: 'Logged out successfully.' });
+  });
+
+  // Share Market Trading Disclaimer Gate Endpoints (Requires authenticated session)
+  app.get('/api/disclaimer/current', requireAuthenticatedUser, (req, res) => {
+    const auth = (req as any).authSession;
+    const disclaimer = subscriptionService.getActiveDisclaimerVersion();
+    res.json({
+      success: true,
+      disclaimer,
+      accepted: auth.role === 'ADMIN' ? true : Boolean(auth.disclaimerAccepted),
+      acceptedVersion: auth.acceptedDisclaimerVersion || null,
+      acceptedAt: auth.disclaimerAcceptedAt || null,
+    });
+  });
+
+  app.post('/api/disclaimer/accept', requireAuthenticatedUser, (req, res) => {
+    try {
+      const auth = (req as any).authSession;
+      const { version, agreed } = req.body || {};
+      const result = subscriptionService.acceptDisclaimerVersion({
+        email: auth.email,
+        version: String(version || ''),
+        agreed: Boolean(agreed),
+        ipAddress: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      });
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'DISCLAIMER_ACCEPT_FAILED',
+        error: err?.message || 'Unable to save disclaimer acceptance.',
+      });
+    }
+  });
+
+  // Subscriber Display Language Preference Endpoint
+  app.patch('/api/subscriber/language', requireAuthenticatedUser, (req, res) => {
+    try {
+      const auth = (req as any).authSession;
+      const { language } = req.body || {};
+      const result = subscriptionService.updateSubscriberLanguage({
+        email: auth.email,
+        language: String(language || ''),
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to update language preference.',
+      });
+    }
+  });
+
+  app.post('/api/subscriber/language', requireAuthenticatedUser, (req, res) => {
+    try {
+      const auth = (req as any).authSession;
+      const { language } = req.body || {};
+      const result = subscriptionService.updateSubscriberLanguage({
+        email: auth.email,
+        language: String(language || ''),
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to update language preference.',
+      });
+    }
+  });
+
+  // Protected Payment Endpoints (Approved Authenticated Users & Admin)
+  app.post('/api/payments/create-order', paymentRateLimiter, requireAuthenticatedUser, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { planCode } = req.body || {};
+      const order = await subscriptionService.createPaymentOrder({
+        email: session.email,
+        planCode: planCode === 'QUARTERLY' ? 'QUARTERLY' : 'MONTHLY',
+        ipAddress: req.ip,
+      });
+      res.status(201).json({ success: true, ...order });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to create payment order.',
+      });
+    }
+  });
+
+  app.post('/api/payments/verify', paymentRateLimiter, requireAuthenticatedUser, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const {
+        orderId,
+        transactionId,
+        razorpaySignature,
+        checkoutProofSignature,
+        simulateStatus,
+        failureReason,
+      } = req.body || {};
+
+      const result = await subscriptionService.verifyAndActivatePayment({
+        authenticatedEmail: session.email,
+        orderId: String(orderId || ''),
+        transactionId: String(transactionId || ''),
+        razorpaySignature,
+        checkoutProofSignature,
+        simulateStatus,
+        failureReason,
+        ipAddress: req.ip,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Payment verification failed.',
+      });
+    }
+  });
+
+  // Protected Per-Subscriber Personal Broker API Endpoints (Approved & Active Subscription Users Only)
+  app.get('/api/subscriber/broker-api', requireActiveSubscriptionOrAdmin, (req, res) => {
+    const session = (req as any).authSession;
+    res.json({
+      success: true,
+      config: subscriptionService.getSubscriberBrokerApi(session.email),
+    });
+  });
+
+  app.post('/api/subscriber/broker-api', authRateLimiter, requireActiveSubscriptionOrAdmin, (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { brokerName, clientCode, apiKey, mpin, totpSecret, clearTotpSecret } = req.body || {};
+      const config = subscriptionService.saveSubscriberBrokerApi({
+        email: session.email,
+        mobileNumber: session.mobileNumber,
+        brokerName,
+        clientCode,
+        apiKey,
+        mpin,
+        totpSecret,
+        clearTotpSecret: Boolean(clearTotpSecret),
+        ipAddress: req.ip,
+      });
+      res.status(200).json({
+        success: true,
+        message: 'Your personal Broker API details have been encrypted and saved.',
+        config,
+        session: subscriptionService.buildSessionResponse(session.email, session.role),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to save Broker API details.',
+      });
+    }
+  });
+
+  app.post('/api/subscriber/broker-api/test', authRateLimiter, requireActiveSubscriptionOrAdmin, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { oneTimeTotp, verifyGateway } = req.body || {};
+      const result = await subscriptionService.testSubscriberBrokerApi({
+        email: session.email,
+        oneTimeTotp,
+        verifyGateway: verifyGateway !== false,
+        ipAddress: req.ip,
+      });
+      if (result.success && session.role !== 'ADMIN') {
+        const subId = resolveAccountSubscriberId(session);
+        foTradingEngine.updateStrategyConfig(
+          { executionMode: 'BROKER_LIVE', isAutoEnabled: true },
+          session.email,
+          subId
+        );
+        foTradingEngine
+          .reconcileBrokerOrderBook(subId, {
+            role: 'SUBSCRIBER',
+            subscriberEmail: session.email,
+          })
+          .catch(() => {});
+      }
+      res.json({
+        success: result.success,
+        message: result.message,
+        config: result.config,
+        session: subscriptionService.buildSessionResponse(session.email, session.role),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to verify Broker API credentials.',
+      });
+    }
+  });
+
+  app.delete('/api/subscriber/broker-api', requireActiveSubscriptionOrAdmin, (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const deleted = subscriptionService.deleteSubscriberBrokerApi(session.email, req.ip);
+      res.json({
+        success: true,
+        deleted,
+        config: null,
+        message: deleted
+          ? 'Your saved Broker API details have been removed.'
+          : 'No saved Broker API details found.',
+        session: subscriptionService.buildSessionResponse(session.email, session.role),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to remove Broker API details.',
+      });
+    }
+  });
+
+  const buildQuoteLtpMap = (state: any): Map<string, number> => {
+    const map = new Map<string, number>(liveMarketFetcher.getAllStockLtpMap());
+    const lists = [
+      state?.step1Gainers,
+      state?.step1Losers,
+      state?.step3QualifiedList,
+      state?.finalShortlist,
+    ];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item?.symbol && typeof item.ltp === 'number') {
+          map.set(item.symbol, item.ltp);
+        }
+      }
+    }
+    return map;
+  };
+
+  const lastAutoReconcileByUser = new Map<string, number>();
+
+  const resolveAccountSubscriberId = (session: any): string => {
+    if (session?.subscriberId && String(session.subscriberId).trim() && session.subscriberId !== 'admin') {
+      return String(session.subscriberId).trim();
+    }
+    if (session?.role === 'ADMIN') {
+      try {
+        const db = getDb();
+        const adminUser = db
+          .prepare(
+            `SELECT u.id
+             FROM Admin_Users a
+             JOIN Users u ON LOWER(u.email) = LOWER(a.email)
+             WHERE a.is_active = 1
+             LIMIT 1`
+          )
+          .get() as { id?: string } | undefined;
+        if (adminUser?.id) return adminUser.id;
+      } catch {
+        // fallback below
+      }
+    }
+    return String(session?.subscriberId || 'admin');
+  };
+
+  const mergePersistedAlgoOrders = (
+    persisted: any[],
+    inMemory: any[]
+  ): any[] => {
+    const out: any[] = [];
+    const seenIds = new Set<string>();
+    const seenBrokerIds = new Set<string>();
+    for (const item of [...persisted, ...inMemory]) {
+      if (!item || !item.id) continue;
+      if (seenIds.has(item.id)) continue;
+      const bId =
+        typeof item.brokerOrderId === 'string' &&
+        item.brokerOrderId.trim() &&
+        !item.brokerOrderId.startsWith('PAPER-')
+          ? item.brokerOrderId.trim()
+          : '';
+      if (bId && seenBrokerIds.has(bId)) continue;
+      seenIds.add(item.id);
+      if (bId) seenBrokerIds.add(bId);
+      out.push(item);
+    }
+    return out;
+  };
+
+  const buildScopedAlgoState = (baseAlgo: any, session: any, quoteLtpMap?: Map<string, number>) => {
+    if (!session || session.role === 'ADMIN') {
+      const adminSubId = resolveAccountSubscriberId(session);
+      const adminProj = tradeHistoryService.getSubscriberAlgoProjection(adminSubId, quoteLtpMap);
+      const mergedOpen = mergePersistedAlgoOrders(
+        adminProj.activePositions,
+        baseAlgo?.activePositions || []
+      );
+      const mergedHistory = mergePersistedAlgoOrders(
+        adminProj.tradeHistory,
+        baseAlgo?.tradeHistory || []
+      );
+      const totalUnrealizedPnl = Number(
+        mergedOpen.reduce((sum, p) => sum + Number(p.pnl || 0), 0).toFixed(2)
+      );
+      const totalRealizedPnl = Number(
+        mergedHistory.reduce((sum, t) => sum + Number(t.pnl || 0), 0).toFixed(2)
+      );
+      return {
+        ...baseAlgo,
+        activePositions: mergedOpen,
+        tradeHistory: mergedHistory,
+        totalUnrealizedPnl,
+        totalRealizedPnl,
+        usedMargin: Number(
+          Math.max(Number(baseAlgo?.usedMargin || 0), adminProj.usedMargin).toFixed(2)
+        ),
+      };
+    }
+    const subProjection = tradeHistoryService.getSubscriberAlgoProjection(
+      session.subscriberId,
+      quoteLtpMap
+    );
+    const initialCap = Number(baseAlgo?.initialCapital || 250000);
+    const availableCap = Math.max(
+      0,
+      Number((initialCap - subProjection.usedMargin + subProjection.totalRealizedPnl).toFixed(2))
+    );
+    const scopedLogs = [
+      ...subProjection.activePositions.map((p) => ({
+        id: `log-open-${p.id}`,
+        timestamp: p.entryTime,
+        symbol: p.symbol,
+        action: 'ORDER_PLACED' as const,
+        message: `${p.side} ${p.optionSymbol || p.symbol} @ ₹${p.entryPrice.toFixed(2)}`,
+        details: `Qty ${p.quantity} · Target ₹${p.targetPrice.toFixed(2)} · SL ₹${p.stopLossPrice.toFixed(2)}`,
+      })),
+      ...subProjection.tradeHistory.slice(0, 20).map((t) => ({
+        id: `log-closed-${t.id}`,
+        timestamp: t.exitTime || t.entryTime,
+        symbol: t.symbol,
+        action: (t.status === 'TARGET_HIT'
+          ? 'TARGET_REACHED'
+          : t.status === 'SL_HIT'
+          ? 'SL_TRIGGERED'
+          : t.status === 'SQUARED_OFF'
+          ? 'AUTO_SQUAREOFF'
+          : 'MANUAL_EXIT') as any,
+        message: `${t.status.replace(/_/g, ' ')}: ${t.optionSymbol || t.symbol}`,
+        details: `Entry ₹${t.entryPrice.toFixed(2)} → Exit ₹${(t.exitPrice ?? t.currentPrice).toFixed(2)} · P&L ${t.pnl >= 0 ? '+' : ''}₹${t.pnl.toFixed(2)}`,
+      })),
+    ];
+
+    const subConfig = foTradingEngine.getStrategyConfig(session.subscriberId);
+    const subBrokerStatus = subscriptionService.getBrokerStatusForSubscriber(session.email);
+
+    return {
+      ...baseAlgo,
+      isEnabled: subConfig.isAutoEnabled,
+      executionMode: subConfig.executionMode,
+      availableCapital: availableCap,
+      usedMargin: subProjection.usedMargin,
+      totalRealizedPnl: subProjection.totalRealizedPnl,
+      totalUnrealizedPnl: subProjection.totalUnrealizedPnl,
+      brokerStatus: subBrokerStatus,
+      activePositions: subProjection.activePositions,
+      tradeHistory: subProjection.tradeHistory,
+      decisionLogs: scopedLogs,
+    };
+  };
+
+  const scopeScannerStateForSession = (state: any, session: any) => {
+    if (!state?.algoEngine) return state;
+    const quoteLtpMap = buildQuoteLtpMap(state);
+    if (session?.role === 'ADMIN') {
+      tradeHistoryService.syncAdminAlgoOrders(state.algoEngine.activePositions || [], true);
+      tradeHistoryService.syncAdminAlgoOrders(state.algoEngine.tradeHistory || [], false);
+      const adminSession = {
+        ...session,
+        subscriberId: resolveAccountSubscriberId(session),
+      };
+      const adminFoDashboard = foTradingEngine.getDashboardForSession(adminSession, state, quoteLtpMap);
+      const mergedAdminAlgo = buildScopedAlgoState(state.algoEngine, adminSession, quoteLtpMap);
+      return {
+        ...state,
+        algoEngine: {
+          ...mergedAdminAlgo,
+          foDashboard: adminFoDashboard,
+          autoTradingDiagnostic: adminFoDashboard.autoTradingDiagnostic,
+        },
+      };
+    }
+    if (!session) return state;
+    const subFoDashboard = foTradingEngine.getDashboardForSession(session, state, quoteLtpMap);
+    const scopedAlgo = buildScopedAlgoState(state.algoEngine, session, quoteLtpMap);
+
+    const sanitizeSubscriberStock = (stock: any) => ({
+      ...stock,
+      volume: 0,
+      turnoverCr: 0,
+      oiChangePercent: 0,
+      referenceCandle: {
+        open: 0,
+        high: 0,
+        low: 0,
+        close: 0,
+        isCompleted: false,
+      },
+    });
+
+    const sanitizeSubscriberAlert = (alert: any) => ({
+      ...alert,
+      referenceLevel: 0,
+      oiChangePercent: 0,
+    });
+
+    const sanitizeSubscriberFoSignal = (sig: any) => ({
+      ...sig,
+      reason: 'Qualified F&O Setup',
+      optionVolume: 0,
+      openInterest: 0,
+      bidAskSpreadPct: 0,
+      liquidityScore: 0,
+      selectionScore: 0,
+      volume: 0,
+    });
+
+    const sanitizedFoDashboard = subFoDashboard
+      ? {
+          ...subFoDashboard,
+          signals: Array.isArray(subFoDashboard.signals)
+            ? subFoDashboard.signals.map(sanitizeSubscriberFoSignal)
+            : [],
+          top2HighVolumeSignals: Array.isArray(subFoDashboard.top2HighVolumeSignals)
+            ? subFoDashboard.top2HighVolumeSignals.map(sanitizeSubscriberFoSignal)
+            : [],
+        }
+      : subFoDashboard;
+
+    return {
+      ...state,
+      marketSentiment: undefined,
+      nifty50: state.nifty50
+        ? {
+            ...state.nifty50,
+            candleStatus: 'PENDING',
+            marketDirection: 'NEUTRAL',
+            candle915To925: {
+              open: 0,
+              high: 0,
+              low: 0,
+              close: 0,
+              isCompleted: false,
+            },
+          }
+        : state.nifty50,
+      step1Gainers: [],
+      step1Losers: [],
+      step2QualifiedGainers: [],
+      step2QualifiedLosers: [],
+      step3QualifiedList: [],
+      top2Bullish: Array.isArray(state.top2Bullish)
+        ? state.top2Bullish.map(sanitizeSubscriberStock)
+        : [],
+      top2Bearish: Array.isArray(state.top2Bearish)
+        ? state.top2Bearish.map(sanitizeSubscriberStock)
+        : [],
+      finalShortlist: Array.isArray(state.finalShortlist)
+        ? state.finalShortlist.map(sanitizeSubscriberStock)
+        : [],
+      activeAlerts: Array.isArray(state.activeAlerts)
+        ? state.activeAlerts.map(sanitizeSubscriberAlert)
+        : [],
+      algoEngine: {
+        ...scopedAlgo,
+        decisionLogs: [],
+        foDashboard: sanitizedFoDashboard,
+        autoTradingDiagnostic: sanitizedFoDashboard?.autoTradingDiagnostic,
+      },
+    };
+  };
+
+  // Strictly Protected Scanner, Trade History, F&O & Algo Endpoints (Active Subscription or Admin Required)
+  app.use(
+    [
+      '/api/market-data',
+      '/api/refresh',
+      '/api/mode',
+      '/api/alert-mode',
+      '/api/trigger-test-alert',
+      '/api/reset-alerts',
+      '/api/performance',
+      '/api/trades',
+      '/api/algo',
+      '/api/fo',
+      '/api/paper',
+    ],
+    requireActiveSubscriptionOrAdmin
+  );
+
+  // Main Market Data endpoint with ETag 304 conditional responses (0 bytes when unchanged on 3G/4G/5G)
+  app.get('/api/market-data', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      await liveMarketFetcher.ensureWarmOrWait(1500);
+      const state = marketEngine.refreshMarketData(false);
+      const scoped = scopeScannerStateForSession(state, session);
+      return sendJsonWithEtag(req, res, scoped);
+    } catch (err: any) {
+      console.error('Error fetching market data:', err);
+      res.status(500).json({ error: 'Failed to process market data', message: err?.message });
+    }
+  });
+
+  // Force Refresh (bounded wait so UI never hangs if external NSE/Yahoo endpoints stall)
+  app.post('/api/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      await Promise.race([
+        liveMarketFetcher.refreshLiveMarket(),
+        new Promise<void>((resolve) => setTimeout(resolve, 5500)),
+      ]);
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(true);
+      res.json(scopeScannerStateForSession(state, session));
+    } catch (err: any) {
+      res.status(500).json({ error: 'Failed to force refresh', message: err?.message });
+    }
+  });
+
+  // Switch Live vs Market Session Replay
+  app.post('/api/mode', (req, res) => {
+    const session = (req as any).authSession;
+    const { mode, replayTimeMinutes } = req.body;
+    if (mode === 'LIVE' || mode === 'REPLAY') {
+      marketEngine.setMode(mode, replayTimeMinutes);
+      const state = marketEngine.refreshMarketData(true);
+      return res.json({ success: true, state: scopeScannerStateForSession(state, session) });
+    }
+    res.status(400).json({ error: 'Invalid mode. Must be LIVE or REPLAY.' });
+  });
+
+  // Alert Mode toggle (LTP Instant vs Candle Confirmed)
+  app.post('/api/alert-mode', (req, res) => {
+    const { mode } = req.body;
+    if (mode === 'LTP_INSTANT' || mode === 'CANDLE_CONFIRMED') {
+      marketEngine.setAlertMode(mode);
+      return res.json({ success: true, mode });
+    }
+    res.status(400).json({ error: 'Invalid alert mode.' });
+  });
+
+  // Trigger Test Alert (for audio & vibration validation)
+  app.post('/api/trigger-test-alert', (req, res) => {
+    const { type } = req.body;
+    const alertType = type === 'BUY_PUT' ? 'BUY PUT BREAKDOWN' : 'BUY CALL BREAKOUT';
+    const alert = marketEngine.triggerManualTestAlert(alertType);
+    res.json({ success: true, alert });
+  });
+
+  // Reset Alerts
+  app.post('/api/reset-alerts', (req, res) => {
+    marketEngine.resetAlerts();
+    res.json({ success: true });
+  });
+
+  // Historical Performance Log (Strictly Subscriber-Isolated; pre-update history hidden from subscribers)
+  app.get('/api/performance', (req, res) => {
+    const session = (req as any).authSession;
+    const records = tradeHistoryService.getSubscriberPerformanceRecords(
+      session?.subscriberId,
+      session?.role === 'ADMIN'
+    );
+    return sendJsonWithEtag(req, res, { records });
+  });
+
+  // Daily Performance Summary + Full Daily Trading Record Dashboard (Subscriber-Isolated / Admin View)
+  app.get('/api/performance/dashboard', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const periodRaw = String(req.query.period || 'ALL').toUpperCase();
+      const period =
+        periodRaw === 'DAILY' || periodRaw === 'WEEKLY' || periodRaw === 'MONTHLY' || periodRaw === 'ALL'
+          ? periodRaw
+          : 'ALL';
+      const date = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+      const dateFrom =
+        typeof req.query.dateFrom === 'string' && req.query.dateFrom.trim()
+          ? req.query.dateFrom.trim()
+          : undefined;
+      const dateTo =
+        typeof req.query.dateTo === 'string' && req.query.dateTo.trim()
+          ? req.query.dateTo.trim()
+          : undefined;
+      const requestedSubscriberId =
+        typeof req.query.subscriberId === 'string' && req.query.subscriberId.trim()
+          ? req.query.subscriberId.trim()
+          : undefined;
+
+      const data = tradeHistoryService.getPerformanceDashboardData({
+        session,
+        period,
+        date,
+        dateFrom,
+        dateTo,
+        subscriberId: session?.role === 'ADMIN' ? requestedSubscriberId : undefined,
+        includeArchived: true,
+      });
+
+      const state = marketEngine.refreshMarketData(false);
+      const apiHealth = foTradingEngine.getApiHealthStatus();
+      const top2HighVolumeSignals = foTradingEngine.getTop2HighVolumeSignals(state);
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...data,
+        apiHealth,
+        top2HighVolumeSignals,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'PERFORMANCE_DASHBOARD_ERROR',
+        error: err?.message || 'Failed to load performance dashboard.',
+      });
+    }
+  });
+
+  // Subscriber / Admin Daily Performance CSV Export
+  app.get('/api/performance/export', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const periodRaw = String(req.query.period || 'ALL').toUpperCase();
+      const period =
+        periodRaw === 'DAILY' || periodRaw === 'WEEKLY' || periodRaw === 'MONTHLY' || periodRaw === 'ALL'
+          ? periodRaw
+          : 'ALL';
+      const date = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+      const dateFrom =
+        typeof req.query.dateFrom === 'string' && req.query.dateFrom.trim()
+          ? req.query.dateFrom.trim()
+          : undefined;
+      const dateTo =
+        typeof req.query.dateTo === 'string' && req.query.dateTo.trim()
+          ? req.query.dateTo.trim()
+          : undefined;
+
+      const data = tradeHistoryService.getPerformanceDashboardData({
+        session,
+        period,
+        date,
+        dateFrom,
+        dateTo,
+        includeArchived: true,
+      });
+      const csv = tradeHistoryService.exportDailyRecordsCsv(data.records, session?.role === 'ADMIN');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="profit-bull-daily-performance-${data.selectedDate || 'report'}.csv"`
+      );
+      res.send(csv);
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to export performance report.',
+      });
+    }
+  });
+
+  // Private Subscriber Trading History Endpoints
+  app.get('/api/trades/export', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const result = tradeHistoryService.getSubscriberTrades({
+        session,
+        requestedSubscriberId:
+          typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
+        symbol: typeof req.query.symbol === 'string' ? req.query.symbol : undefined,
+        tradeType: typeof req.query.tradeType === 'string' ? req.query.tradeType : undefined,
+        dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+        pnlFilter: typeof req.query.pnlFilter === 'string' ? req.query.pnlFilter : undefined,
+      });
+      const csv = tradeHistoryService.exportTradesCsv(
+        result.trades,
+        session?.role === 'ADMIN'
+      );
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="trading-history-${session?.subscriberId || 'account'}.csv"`
+      );
+      res.send(csv);
+    } catch (err: any) {
+      res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: err?.errorCode || 'TRADE_ACCESS_DENIED',
+        error: err?.message || 'Access denied.',
+      });
+    }
+  });
+
+  app.get('/api/trades', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const result = tradeHistoryService.getSubscriberTrades({
+        session,
+        requestedSubscriberId:
+          typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
+        symbol: typeof req.query.symbol === 'string' ? req.query.symbol : undefined,
+        tradeType: typeof req.query.tradeType === 'string' ? req.query.tradeType : undefined,
+        dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+        pnlFilter: typeof req.query.pnlFilter === 'string' ? req.query.pnlFilter : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        subscriberId: session?.subscriberId || null,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: err?.errorCode || 'TRADE_ACCESS_DENIED',
+        error: err?.message || 'Access denied.',
+      });
+    }
+  });
+
+  app.get('/api/trades/:id', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const trade = tradeHistoryService.getTradeByIdForSession(req.params.id, session);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({ success: true, trade });
+    } catch (err: any) {
+      res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: err?.errorCode || 'TRADE_ACCESS_DENIED',
+        error: err?.message || 'Access denied.',
+      });
+    }
+  });
+
+  app.post(['/api/trades', '/api/algo/place-trade'], (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+
+      if (
+        session?.role !== 'ADMIN' &&
+        body.subscriberId &&
+        String(body.subscriberId) !== session.subscriberId
+      ) {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'TRADE_ACCESS_DENIED',
+          error: 'Access denied: Subscribers cannot record trades under another subscriber ID.',
+        });
+      }
+
+      const targetSubscriberId =
+        session?.role === 'ADMIN' && body.subscriberId
+          ? String(body.subscriberId)
+          : session.subscriberId;
+
+      const trade = tradeHistoryService.recordTrade({
+        subscriberId: targetSubscriberId,
+        subscriberEmail: session?.role === 'ADMIN' && body.subscriberId ? undefined : session.email,
+        subscriberName: session?.role === 'ADMIN' && body.subscriberId ? undefined : session.fullName,
+        subscriberMobile: session?.role === 'ADMIN' && body.subscriberId ? undefined : session.mobileNumber,
+        symbol: body.symbol,
+        stockName: body.stockName || body.name || body.symbol,
+        optionSymbol: body.optionSymbol,
+        tradeType: body.tradeType || body.side || 'BUY',
+        quantity: Number(body.quantity || 1),
+        entryPrice: Number(body.entryPrice),
+        exitPrice: body.exitPrice !== undefined && body.exitPrice !== null ? Number(body.exitPrice) : undefined,
+        tradeDate: body.tradeDate,
+        tradeTime: body.tradeTime,
+        tradeStatus: body.tradeStatus || body.status,
+        executionMode: body.executionMode || algoEngine.getState().executionMode,
+        brokerOrderId: body.brokerOrderId,
+        instrumentType: body.instrumentType,
+        optionType: body.optionType,
+        metadata: body.metadata || {
+          targetPrice: body.targetPrice,
+          stopLossPrice: body.stopLossPrice,
+        },
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: session.email,
+        actorRole: session.role,
+        action: 'SUBSCRIBER_TRADE_RECORDED',
+        targetEmail: trade.subscriberEmail || session.email,
+        entityType: 'Subscriber_Trade_History',
+        entityId: trade.id,
+        details: {
+          subscriberId: trade.subscriberId,
+          symbol: trade.symbol,
+          tradeType: trade.tradeType,
+          quantity: trade.quantity,
+          entryPrice: trade.entryPrice,
+          exitPrice: trade.exitPrice,
+          pnl: trade.pnl,
+          tradeStatus: trade.tradeStatus,
+        },
+        ipAddress: req.ip,
+      });
+
+      const currentState = marketEngine.refreshMarketData(false);
+      res.status(201).json({
+        success: true,
+        trade,
+        state: buildScopedAlgoState(
+          algoEngine.getState(),
+          session,
+          buildQuoteLtpMap(currentState)
+        ),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to record trade.',
+      });
+    }
+  });
+
+  // Algo Trading Control Endpoints
+  app.post('/api/algo/toggle', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const enabled = Boolean(req.body?.enabled);
+      const ipConn = angelBrokerService.getConnectivityStatus();
+      if (session?.role === 'ADMIN') {
+        algoEngine.setAlgoEnabled(enabled);
+        foTradingEngine.updateStrategyConfig({ isAutoEnabled: enabled }, session.email);
+        return res.json({
+          success: true,
+          isEnabled: enabled,
+          warning:
+            enabled && ipConn.liveOrdersBlocked && algoEngine.getState().executionMode === 'BROKER_LIVE'
+              ? `Auto-Trading armed, but live orders are held until Static IP verification passes (Actual: ${ipConn.actualOutgoingIp || 'checking'} vs Registered: ${ipConn.registeredStaticIp}).`
+              : undefined,
+          state: algoEngine.getState(),
+        });
+      }
+      const updatedCfg = foTradingEngine.updateStrategyConfig(
+        { isAutoEnabled: enabled },
+        session?.email || 'subscriber',
+        session?.subscriberId
+      );
+      return res.json({
+        success: true,
+        isEnabled: updatedCfg.isAutoEnabled,
+        state: buildScopedAlgoState(algoEngine.getState(), session),
+      });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to toggle Auto-Trading.',
+      });
+    }
+  });
+
+  app.post('/api/algo/mode', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { mode } = req.body || {};
+      if (mode !== 'PAPER_TRADING' && mode !== 'BROKER_LIVE') {
+        return res.status(400).json({ success: false, error: 'Invalid mode' });
+      }
+      const ipConn = angelBrokerService.getConnectivityStatus();
+
+      if (session?.role === 'ADMIN') {
+        const brokerConnected = angelBrokerService.hasVerifiedLiveSession();
+        algoEngine.setExecutionMode(mode);
+        foTradingEngine.updateStrategyConfig({ executionMode: mode }, session.email);
+        return res.json({
+          success: true,
+          mode,
+          brokerAuthenticated: brokerConnected,
+          warning:
+            mode === 'BROKER_LIVE' && !brokerConnected
+              ? 'Switched to Broker Live Mode. Authenticate Angel One SmartAPI credentials before live orders can be routed.'
+              : mode === 'BROKER_LIVE' && ipConn.liveOrdersBlocked
+              ? `Switched to Broker Live Mode. Live order placement is held until Static IP verification passes (Actual: ${ipConn.actualOutgoingIp || 'checking'} vs Registered: ${ipConn.registeredStaticIp}).`
+              : undefined,
+          state: algoEngine.getState(),
+        });
+      }
+
+      const subBrokerConnected = angelBrokerService.hasVerifiedSubscriberSession(session?.email);
+      foTradingEngine.updateStrategyConfig(
+        { executionMode: mode },
+        session?.email || 'subscriber',
+        session?.subscriberId
+      );
+      return res.json({
+        success: true,
+        mode,
+        brokerAuthenticated: subBrokerConnected,
+        warning:
+          mode === 'BROKER_LIVE' && !subBrokerConnected
+            ? 'Switched to Broker Live Mode. Connect your personal Angel One SmartAPI credentials to route live orders.'
+            : undefined,
+        state: buildScopedAlgoState(algoEngine.getState(), session),
+      });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to update execution mode.',
+      });
+    }
+  });
+
+  app.post('/api/algo/settings', (req, res) => {
+    const session = (req as any).authSession;
+    const { maxOpenPositions, capitalPerTrade, targetPct, stopLossPct, trailingStopLossEnabled } = req.body;
+    algoEngine.updateRiskSettings({
+      maxOpenPositions: typeof maxOpenPositions === 'number' ? maxOpenPositions : undefined,
+      capitalPerTrade: typeof capitalPerTrade === 'number' ? capitalPerTrade : undefined,
+      targetPct: typeof targetPct === 'number' ? targetPct : undefined,
+      stopLossPct: typeof stopLossPct === 'number' ? stopLossPct : undefined,
+      trailingStopLossEnabled: typeof trailingStopLossEnabled === 'boolean' ? trailingStopLossEnabled : undefined,
+    });
+    res.json({
+      success: true,
+      state: buildScopedAlgoState(algoEngine.getState(), session),
+    });
+  });
+
+  app.post('/api/algo/trailing-sl', (req, res) => {
+    const session = (req as any).authSession;
+    const { enabled } = req.body;
+    algoEngine.setTrailingStopLoss(Boolean(enabled));
+    res.json({
+      success: true,
+      state: buildScopedAlgoState(algoEngine.getState(), session),
+    });
+  });
+
+  app.post('/api/algo/close-position', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { positionId, exitPrice } = req.body || {};
+      const timeStr = marketEngine.formatISTTime(marketEngine.getISTDate());
+      const currentState = marketEngine.refreshMarketData(false);
+      const quoteMap = buildQuoteLtpMap(currentState);
+
+      const dbTrade = tradeHistoryService.getTradeById(String(positionId || ''));
+      if (dbTrade) {
+        const resolvedExit =
+          typeof exitPrice === 'number' && exitPrice > 0
+            ? exitPrice
+            : quoteMap.get(dbTrade.symbol) ?? dbTrade.entryPrice;
+
+        if (dbTrade.instrumentType === 'ATM_OPTION') {
+          const foClose = await foTradingEngine.closeFOTrade({
+            tradeId: dbTrade.id,
+            session,
+            exitPrice: typeof exitPrice === 'number' && exitPrice > 0 ? exitPrice : undefined,
+            status: 'MANUAL_EXIT',
+          });
+          return res.json({
+            success: true,
+            trade: foClose.trade,
+            foSession: foClose.session,
+            state: buildScopedAlgoState(algoEngine.getState(), session, quoteMap),
+          });
+        }
+
+        const closedTrade = tradeHistoryService.closeTrade({
+          tradeId: dbTrade.id,
+          session,
+          exitPrice: resolvedExit,
+          exitTime: timeStr,
+          status: 'MANUAL_EXIT',
+        });
+        return res.json({
+          success: true,
+          trade: closedTrade,
+          state: buildScopedAlgoState(algoEngine.getState(), session, quoteMap),
+        });
+      }
+
+      if (session?.role === 'ADMIN') {
+        const ok = await algoEngine.manualClosePosition(positionId, timeStr);
+        if (ok) {
+          tradeHistoryService.syncAdminAlgoOrders(algoEngine.getState().tradeHistory || [], false);
+        }
+        return res.json({ success: ok, state: algoEngine.getState() });
+      }
+
+      return res.status(404).json({
+        success: false,
+        errorCode: 'TRADE_NOT_FOUND',
+        error: 'Open position not found for your account.',
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'TRADE_ACCESS_DENIED',
+        error: err?.message || 'Unable to close position.',
+      });
+    }
+  });
+
+  app.post('/api/algo/square-off-all', async (req, res) => {
+    const session = (req as any).authSession;
+    const timeStr = marketEngine.formatISTTime(marketEngine.getISTDate());
+    const currentState = marketEngine.refreshMarketData(false);
+    const quoteMap = buildQuoteLtpMap(currentState);
+
+    let count = tradeHistoryService.squareOffAllForSubscriber(
+      session?.subscriberId || '',
+      timeStr,
+      quoteMap
+    );
+    if (session?.role === 'ADMIN') {
+      const engineCount = await algoEngine.squareOffAll(timeStr);
+      tradeHistoryService.syncAdminAlgoOrders(algoEngine.getState().tradeHistory || [], false);
+      count = Math.max(count, engineCount);
+    }
+
+    res.json({
+      success: true,
+      squaredOffCount: count,
+      state: buildScopedAlgoState(algoEngine.getState(), session, quoteMap),
+    });
+  });
+
+  // Read-Only Auto Trading Execution Diagnostic (NEVER places any order)
+  app.get('/api/algo/auto-trading-diagnostic', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const state = marketEngine.refreshMarketData(false);
+      const refreshBooks = req.query.refreshBooks !== '0';
+      const brokerCtx =
+        session?.role === 'ADMIN'
+          ? { role: 'ADMIN' as const }
+          : { role: 'SUBSCRIBER' as const, subscriberEmail: session?.email };
+      const subId = resolveAccountSubscriberId(session);
+      const diagnostic = await foTradingEngine.getAutoTradingDiagnostic(
+        state,
+        subId,
+        refreshBooks,
+        brokerCtx
+      );
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        diagnostic,
+        brokerStatus:
+          session?.role === 'ADMIN'
+            ? angelBrokerService.getStatus()
+            : subscriptionService.getBrokerStatusForSubscriber(session.email),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to compute auto-trading diagnostic.',
+      });
+    }
+  });
+
+  app.post(['/api/algo/reset', '/api/algo/new-session'], (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role === 'ADMIN') {
+      algoEngine.resetAccount();
+      marketEngine.resetAlerts();
+      return res.json({
+        success: true,
+        message: 'Live scanner session refreshed. Permanent trade database records remain intact.',
+        state: algoEngine.getState(),
+        brokerStatus: angelBrokerService.getStatus(),
+      });
+    }
+
+    // For subscribers: only square off open positions cleanly; never delete DB records or alter other users
+    const timeStr = marketEngine.formatISTTime(marketEngine.getISTDate());
+    tradeHistoryService.squareOffAllForSubscriber(session?.subscriberId || '', timeStr);
+    const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
+    res.json({
+      success: true,
+      message: 'New session started for your subscriber account.',
+      state: scopedState,
+      brokerStatus: scopedState.brokerStatus,
+    });
+  });
+
+  // Angel One SmartAPI Integration Endpoints (Scoped per role)
+  app.get('/api/algo/angel/status', (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role !== 'ADMIN') {
+      return res.json(subscriptionService.getBrokerStatusForSubscriber(session.email));
+    }
+    res.json(angelBrokerService.getStatus());
+  });
+
+  app.get('/api/algo/angel/egress-ip', async (req, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      if (forceRefresh || !angelBrokerService.getOutboundIpInfo().actualOutgoingIp) {
+        await angelBrokerService.verifyStaticOutboundIp(forceRefresh);
+        foTradingEngine.syncStaticIpMismatchAlert();
+      }
+      const info = angelBrokerService.getOutboundIpInfo();
+      const connectivity = angelBrokerService.getConnectivityStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        ...info,
+        connectivity,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Unable to verify outbound Static IP.',
+      });
+    }
+  });
+
+  app.post('/api/algo/angel/connect', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { apiKey, clientCode, mpin, totp, totpSecret } = req.body;
+
+      if (session?.role !== 'ADMIN') {
+        subscriptionService.saveSubscriberBrokerApi({
+          email: session.email,
+          mobileNumber: session.mobileNumber,
+          brokerName: 'Angel One SmartAPI',
+          clientCode,
+          apiKey,
+          mpin,
+          totpSecret,
+          ipAddress: req.ip,
+        });
+        const testRes = await subscriptionService.testSubscriberBrokerApi({
+          email: session.email,
+          oneTimeTotp: totp,
+          verifyGateway: true,
+          ipAddress: req.ip,
+        });
+        if (testRes.success) {
+          const subId = resolveAccountSubscriberId(session);
+          foTradingEngine.updateStrategyConfig(
+            { executionMode: 'BROKER_LIVE', isAutoEnabled: true },
+            session.email,
+            subId
+          );
+          foTradingEngine
+            .reconcileBrokerOrderBook(subId, {
+              role: 'SUBSCRIBER',
+              subscriberEmail: session.email,
+            })
+            .catch(() => {});
+        }
+        const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
+        return res.status(testRes.success ? 200 : 400).json({
+          success: testRes.success,
+          message: testRes.message,
+          error: testRes.success ? undefined : testRes.message,
+          brokerStatus: scopedState.brokerStatus,
+          algoState: scopedState,
+        });
+      }
+
+      const result = await angelBrokerService.connect({
+        apiKey,
+        clientCode,
+        mpin,
+        totp,
+        totpSecret,
+      });
+      if (result.success) {
+        algoEngine.syncRealBrokerMargin();
+        algoEngine.setExecutionMode('BROKER_LIVE');
+        foTradingEngine.updateStrategyConfig({ executionMode: 'BROKER_LIVE' }, session.email);
+        const adminSubId = resolveAccountSubscriberId(session);
+        foTradingEngine.reconcileBrokerOrderBook(adminSubId, { role: 'ADMIN' }).catch(() => {});
+      }
+      res.status(result.success ? 200 : 400).json({
+        ...result,
+        error: result.success ? undefined : result.message,
+        brokerStatus: angelBrokerService.getStatus(),
+        algoState: buildScopedAlgoState(algoEngine.getState(), session),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to connect Angel One SmartAPI',
+      });
+    }
+  });
+
+  app.post(['/api/algo/angel/disconnect', '/api/algo/angel/clear-credentials'], (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role !== 'ADMIN') {
+      subscriptionService.deleteSubscriberBrokerApi(session.email, req.ip);
+      foTradingEngine.updateStrategyConfig(
+        { executionMode: 'PAPER_TRADING' },
+        session.email,
+        session.subscriberId
+      );
+      const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
+      return res.json({
+        success: true,
+        message: 'Your personal Angel One SmartAPI credentials have been removed.',
+        brokerStatus: scopedState.brokerStatus,
+        algoState: scopedState,
+      });
+    }
+
+    angelBrokerService.clearCredentials();
+    algoEngine.setExecutionMode('PAPER_TRADING');
+    algoEngine.setUseRealMoney(false);
+    foTradingEngine.updateStrategyConfig({ executionMode: 'PAPER_TRADING' }, session.email);
+    algoEngine.addSessionLog(
+      'SYSTEM',
+      'EVALUATING',
+      'ANGEL ONE CREDENTIALS CLEARED: Disconnected from broker.',
+      'API key and login credentials wiped. Trading engine switched to Paper Trading Mode.'
+    );
+    res.json({
+      success: true,
+      message: 'Angel One SmartAPI credentials cleared. Account disconnected.',
+      brokerStatus: angelBrokerService.getStatus(),
+      algoState: algoEngine.getState(),
+    });
+  });
+
+  app.post('/api/algo/angel/set-key', (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'Subscribers manage their personal API credentials from My Plan.',
+      });
+    }
+    const { apiKey } = req.body;
+    if (apiKey && typeof apiKey === 'string') {
+      angelBrokerService.setApiKey(apiKey);
+      return res.json({
+        success: true,
+        brokerStatus: angelBrokerService.getStatus(),
+      });
+    }
+    res.status(400).json({ error: 'Valid API Key required.' });
+  });
+
+  app.post('/api/algo/angel/sync-funds', async (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role !== 'ADMIN') {
+      try {
+        const subCtx = { role: 'SUBSCRIBER' as const, subscriberEmail: session.email };
+        const funds = await angelBrokerService.fetchRMSBalance(subCtx);
+        const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
+        return res.json({
+          success: true,
+          funds,
+          brokerStatus: scopedState.brokerStatus,
+          algoState: scopedState,
+        });
+      } catch (e: any) {
+        return res.status(500).json({
+          success: false,
+          error: e?.message || 'Failed to sync your Angel One RMS balance.',
+        });
+      }
+    }
+    try {
+      const funds = await angelBrokerService.fetchRMSBalance({ role: 'ADMIN' });
+      algoEngine.syncRealBrokerMargin();
+      res.json({
+        success: true,
+        funds,
+        brokerStatus: angelBrokerService.getStatus(),
+        algoState: algoEngine.getState(),
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Failed to sync RMS balance' });
+    }
+  });
+
+  // Live Angel Book — Order Book, Trade Book, Positions & Funds (strictly role/account isolated)
+  app.get(['/api/algo/angel/book', '/api/algo/angel/order-book'], async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const brokerCtx =
+        session?.role === 'ADMIN'
+          ? { role: 'ADMIN' as const }
+          : { role: 'SUBSCRIBER' as const, subscriberEmail: session?.email };
+      const book = await angelBrokerService.getAngelBookSnapshot(brokerCtx);
+      // Throttled automatic Order Book & API trade history sync (once every 20s per user while connected)
+      if (book.connected && book.isRealSessionAuthenticated) {
+        const subId = resolveAccountSubscriberId(session);
+        const lastSyncMs = lastAutoReconcileByUser.get(subId) || 0;
+        if (Date.now() - lastSyncMs >= 20_000) {
+          lastAutoReconcileByUser.set(subId, Date.now());
+          foTradingEngine.reconcileBrokerOrderBook(subId, brokerCtx).catch(() => {});
+        }
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        book,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to fetch Angel One Order Book.',
+      });
+    }
+  });
+
+  app.post('/api/algo/angel/cancel-order', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const orderId = String(req.body?.orderId || '').trim();
+      const varietyRaw = String(req.body?.variety || 'NORMAL').trim().toUpperCase();
+      const allowedVarieties = new Set(['NORMAL', 'STOPLOSS', 'AMO', 'ROBO']);
+      const variety = allowedVarieties.has(varietyRaw) ? varietyRaw : 'NORMAL';
+
+      if (!orderId || orderId.length > 64) {
+        return res.status(400).json({
+          success: false,
+          error: 'A valid Angel One Order ID is required.',
+        });
+      }
+
+      const brokerCtx =
+        session?.role === 'ADMIN'
+          ? { role: 'ADMIN' as const }
+          : { role: 'SUBSCRIBER' as const, subscriberEmail: session?.email };
+
+      const cancelResult = await angelBrokerService.cancelOrderLive(orderId, variety, brokerCtx);
+      const subId = resolveAccountSubscriberId(session);
+      await foTradingEngine.reconcileBrokerOrderBook(subId, brokerCtx).catch(() => {});
+      const book = await angelBrokerService.getAngelBookSnapshot(brokerCtx);
+      res.status(cancelResult.success ? 200 : 400).json({
+        success: cancelResult.success,
+        message: cancelResult.message,
+        error: cancelResult.success ? undefined : cancelResult.message,
+        orderId,
+        book,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to cancel Angel One order.',
+      });
+    }
+  });
+
+  app.post('/api/algo/angel/reconcile-orders', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const brokerCtx =
+        session?.role === 'ADMIN'
+          ? { role: 'ADMIN' as const }
+          : { role: 'SUBSCRIBER' as const, subscriberEmail: session?.email };
+      const subscriberKey = resolveAccountSubscriberId(session);
+      const reconciliation = await foTradingEngine.reconcileBrokerOrderBook(subscriberKey, brokerCtx);
+      lastAutoReconcileByUser.set(subscriberKey, Date.now());
+      const book = await angelBrokerService.getAngelBookSnapshot(brokerCtx);
+      const summaryMessage = reconciliation.error
+        ? reconciliation.error
+        : `Synchronized ${reconciliation.syncedCount} existing order(s), imported ${reconciliation.importedCount} API fill(s), and closed ${reconciliation.closedCount} position(s) from Angel One Order Book.`;
+      res.json({
+        success: !reconciliation.error,
+        error: reconciliation.error || undefined,
+        reconciliation: {
+          ...reconciliation,
+          updatedTrades: reconciliation.syncedCount + reconciliation.importedCount,
+          message: summaryMessage,
+        },
+        book,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to reconcile Angel One Order Book.',
+      });
+    }
+  });
+
+  app.post('/api/algo/angel/update-funds', (req, res) => {
+    const session = (req as any).authSession;
+    if (session?.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+    const { net, cash } = req.body;
+    if (typeof net === 'number' && net >= 0) {
+      angelBrokerService.setCustomMargin(net, typeof cash === 'number' ? cash : undefined);
+      algoEngine.syncRealBrokerMargin();
+      return res.json({
+        success: true,
+        brokerStatus: angelBrokerService.getStatus(),
+        algoState: algoEngine.getState(),
+      });
+    }
+    res.status(400).json({ error: 'Valid net balance required.' });
+  });
+
+  app.post('/api/algo/real-money', (req, res) => {
+    const session = (req as any).authSession;
+    const body = req.body || {};
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : Boolean(body.useRealMoney);
+    const rawPct = body.allocPct !== undefined ? body.allocPct : body.allocatedPct;
+    const allocPct = typeof rawPct === 'number' && Number.isFinite(rawPct) ? rawPct : undefined;
+    algoEngine.setUseRealMoney(enabled, allocPct);
+    res.json({
+      success: true,
+      algoState: buildScopedAlgoState(algoEngine.getState(), session),
+    });
+  });
+
+  app.post('/api/algo/angel/routing-contract', (req, res) => {
+    const session = (req as any).authSession;
+    const {
+      reset,
+      variety,
+      exchange,
+      producttype,
+      ordertype,
+      duration,
+      targetPct,
+      stopLossPct,
+      trailingStopLossEnabled,
+    } = req.body || {};
+
+    if (reset) {
+      const routingContract = angelBrokerService.resetRoutingContract();
+      algoEngine.updateRiskSettings({ targetPct: 1.5, stopLossPct: 0.8 });
+      algoEngine.addSessionLog(
+        'ANGEL_ONE',
+        'EVALUATING',
+        'SMARTAPI ROUTING CONTRACT RESET TO DEFAULTS.',
+        `Variety: ${routingContract.variety}, Exchange: ${routingContract.exchange}, Product: ${routingContract.producttype}, OrderType: ${routingContract.ordertype}, Duration: ${routingContract.duration}.`
+      );
+      return res.json({
+        success: true,
+        routingContract,
+        algoState: buildScopedAlgoState(algoEngine.getState(), session),
+      });
+    }
+
+    const allowedVarieties = new Set(['NORMAL', 'STOPLOSS', 'AMO', 'ROBO']);
+    const allowedExchanges = new Set(['AUTO', 'NFO', 'NSE', 'BSE', 'BFO', 'MCX']);
+    const allowedProducts = new Set(['INTRADAY', 'CARRYFORWARD', 'DELIVERY']);
+    const allowedOrderTypes = new Set(['MARKET', 'LIMIT', 'STOPLOSS_LIMIT', 'STOPLOSS_MARKET']);
+    const allowedDurations = new Set(['DAY', 'IOC']);
+
+    const updates: Record<string, string> = {};
+    if (allowedVarieties.has(variety)) updates.variety = variety;
+    if (allowedExchanges.has(exchange)) updates.exchange = exchange;
+    if (allowedProducts.has(producttype)) updates.producttype = producttype;
+    if (allowedOrderTypes.has(ordertype)) updates.ordertype = ordertype;
+    if (allowedDurations.has(duration)) updates.duration = duration;
+
+    const routingContract = angelBrokerService.updateRoutingContract(updates);
+
+    const riskUpdates: {
+      targetPct?: number;
+      stopLossPct?: number;
+      trailingStopLossEnabled?: boolean;
+    } = {};
+    if (typeof targetPct === 'number' && !Number.isNaN(targetPct) && targetPct >= 0.1 && targetPct <= 50) {
+      riskUpdates.targetPct = Number(targetPct.toFixed(2));
+    }
+    if (typeof stopLossPct === 'number' && !Number.isNaN(stopLossPct) && stopLossPct >= 0.1 && stopLossPct <= 50) {
+      riskUpdates.stopLossPct = Number(stopLossPct.toFixed(2));
+    }
+    if (typeof trailingStopLossEnabled === 'boolean') {
+      riskUpdates.trailingStopLossEnabled = trailingStopLossEnabled;
+    }
+    if (Object.keys(riskUpdates).length > 0) {
+      algoEngine.updateRiskSettings(riskUpdates);
+    }
+
+    const updatedState = algoEngine.getState();
+    algoEngine.addSessionLog(
+      'ANGEL_ONE',
+      'EVALUATING',
+      'SMARTAPI ROUTING CONTRACT MANUALLY UPDATED.',
+      `Variety: ${routingContract.variety} · Exchange: ${routingContract.exchange} · Product: ${routingContract.producttype} · Execution: ${routingContract.ordertype} · Duration: ${routingContract.duration} · Target: +${updatedState.targetPct}% · SL: -${updatedState.stopLossPct}%.`
+    );
+
+    res.json({
+      success: true,
+      routingContract,
+      algoState: buildScopedAlgoState(algoEngine.getState(), session),
+    });
+  });
+
+  // ============================================================================
+  // Profit Bull Automated NSE F&O Intraday Trading Endpoints (/api/fo/*)
+  // ============================================================================
+  app.get('/api/fo/dashboard', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const dashboard = foTradingEngine.getDashboardForSession(session, state, quoteLtpMap);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_DASHBOARD_ERROR',
+        error: err?.message || 'Failed to load F&O dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/fo/daily-profit-target', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const subId = resolveAccountSubscriberId(session);
+      const targetInr = Number(body.dailyProfitTargetInr);
+      const isAdmin = session?.role === 'ADMIN';
+      const result = foTradingEngine.updateDailyProfitTarget({
+        targetInr,
+        scope: 'SUBSCRIBER',
+        subscriberId: subId,
+        changedByRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
+        changedByIdentifier: session?.mobileNumber || session?.email || subId,
+      });
+      subscriptionService.logAudit({
+        actorEmail: session?.email || session?.mobileNumber || subId,
+        actorRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
+        action: 'DAILY_PROFIT_TARGET_UPDATED',
+        entityType: 'Daily_Profit_Target',
+        entityId: subId,
+        details: {
+          previousTargetInr: result.previousTargetInr,
+          updatedTargetInr: result.dailyProfitTargetInr,
+          scope: 'SUBSCRIBER',
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const dashboard = foTradingEngine.getDashboardForSession(session, state, quoteLtpMap);
+      res.json({
+        success: true,
+        dailyProfitTargetInr: result.dailyProfitTargetInr,
+        historyEntry: result.historyEntry,
+        dashboard,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to update Daily Profit Target.',
+      });
+    }
+  });
+
+  app.post('/api/fo/execute-signal', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const subId = resolveAccountSubscriberId(session);
+      const result = await foTradingEngine.executeSignalForAccount({
+        subscriberId: subId,
+        subscriberEmail: session?.email,
+        subscriberName: session?.fullName,
+        subscriberMobile: session?.mobileNumber,
+        signal: {
+          signalId: body.signalId,
+          symbol: body.symbol,
+          name: body.name,
+          optionType:
+            body.optionType === 'PE' ? 'PE' : body.optionType === 'FUT' ? 'FUT' : 'CE',
+          tradeSide: body.tradeSide === 'SELL' ? 'SELL' : 'BUY',
+          strikePrice: typeof body.strikePrice === 'number' ? body.strikePrice : undefined,
+          optionSymbol: body.optionSymbol,
+          lotSize: typeof body.lotSize === 'number' ? body.lotSize : undefined,
+          underlyingSpot: typeof body.underlyingSpot === 'number' ? body.underlyingSpot : undefined,
+          entryPrice: typeof body.entryPrice === 'number' ? body.entryPrice : undefined,
+          isValidSignal: body.isValidSignal,
+          productType: body.productType || body.producttype,
+        },
+        requestedLots: typeof body.lots === 'number' ? body.lots : undefined,
+        bypassValidSignalCheck: Boolean(body.bypassValidSignalCheck && session?.role === 'ADMIN'),
+      });
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      res.status(201).json({
+        success: true,
+        trade: result.trade,
+        session: result.session,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_EXECUTION_BLOCKED',
+        error: err?.message || 'Order blocked by F&O risk rules.',
+      });
+    }
+  });
+
+  app.post('/api/fo/auto-execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const subId = resolveAccountSubscriberId(session);
+      const result = await foTradingEngine.autoExecuteNextSignal({
+        subscriberId: subId,
+        subscriberEmail: session?.email,
+        subscriberName: session?.fullName,
+        subscriberMobile: session?.mobileNumber,
+        tradeSide: body.tradeSide === 'SELL' ? 'SELL' : 'BUY',
+        preferredCategory:
+          body.category === 'NIFTY' ||
+          body.category === 'BANKNIFTY' ||
+          body.category === 'FO_STOCK' ||
+          body.category === 'COMMODITY'
+            ? body.category
+            : undefined,
+        scannerState: state,
+        universeLtpMap: quoteLtpMap,
+      });
+      marketEngine.invalidateCache();
+      res.status(201).json({
+        success: true,
+        trade: result.trade,
+        session: result.session,
+        signal: result.signal,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_AUTO_EXECUTE_BLOCKED',
+        error: err?.message || 'Unable to auto-execute next signal.',
+      });
+    }
+  });
+
+  // High-Volume Top-2 Automatic Trade Execution (Max 2 active trades at a time, duplicate & API health guarded)
+  app.post('/api/fo/auto-execute-top2', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const subId = resolveAccountSubscriberId(session);
+      const result = await foTradingEngine.autoExecuteTop2HighVolume({
+        subscriberId: subId,
+        subscriberEmail: session?.email,
+        subscriberName: session?.fullName,
+        subscriberMobile: session?.mobileNumber,
+        tradeSide: body.tradeSide === 'SELL' ? 'SELL' : body.tradeSide === 'BUY' ? 'BUY' : undefined,
+        scannerState: state,
+        universeLtpMap: quoteLtpMap,
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || 'system',
+        actorRole: session?.role || 'SUBSCRIBER',
+        action: 'FO_AUTO_EXECUTE_TOP2',
+        targetEmail: session?.email || null,
+        entityType: 'Subscriber_Trade_History',
+        details: {
+          subscriberId: subId,
+          executedCount: result.executedTrades.length,
+          tradeIds: result.executedTrades.map((t) => t.id),
+          skippedReasons: result.skippedReasons,
+        },
+        ipAddress: req.ip,
+      });
+
+      marketEngine.invalidateCache();
+      res.status(201).json({
+        success: true,
+        executedTrades: result.executedTrades,
+        skippedReasons: result.skippedReasons,
+        top2Signals: result.top2Signals,
+        session: result.session,
+        apiHealth: result.apiHealth,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_TOP2_AUTO_EXECUTE_BLOCKED',
+        error: err?.message || 'Unable to auto-execute Top 2 high-volume trades.',
+      });
+    }
+  });
+
+  app.post('/api/fo/close-position', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { tradeId, exitPrice, status } = req.body || {};
+      const result = await foTradingEngine.closeFOTrade({
+        tradeId: String(tradeId || ''),
+        session,
+        exitPrice: typeof exitPrice === 'number' ? exitPrice : undefined,
+        status:
+          status === 'TARGET_HIT' ||
+          status === 'SL_HIT' ||
+          status === 'MANUAL_EXIT' ||
+          status === 'SQUARED_OFF'
+            ? status
+            : undefined,
+      });
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      res.json({
+        success: true,
+        trade: result.trade,
+        session: result.session,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_CLOSE_FAILED',
+        error: err?.message || 'Failed to close F&O position.',
+      });
+    }
+  });
+
+  app.post(['/api/fo/square-off', '/api/fo/verify-squareoff'], async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const subId = resolveAccountSubscriberId(session);
+      const verification = await foTradingEngine.verifySquareOffWithBroker(
+        subId,
+        undefined,
+        session?.fullName
+      );
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      res.json({
+        success: true,
+        verification,
+        session: verification.session,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_SQUAREOFF_ERROR',
+        error: err?.message || 'Failed to square off and verify broker positions.',
+      });
+    }
+  });
+
+  app.post('/api/fo/reset-next-day', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const subId = resolveAccountSubscriberId(session);
+      const nextTradingDate =
+        typeof req.body?.nextTradingDate === 'string' && req.body.nextTradingDate.trim()
+          ? req.body.nextTradingDate.trim()
+          : undefined;
+      const resetSession = await foTradingEngine.resetTradingRulesForNextDay(subId, nextTradingDate);
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      res.json({
+        success: true,
+        session: resetSession,
+        dashboard: foTradingEngine.getDashboardForSession(session, state, quoteLtpMap),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'FO_RESET_ERROR',
+        error: err?.message || 'Failed to reset trading rules for next trading day.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Dedicated Paper Trading Option Dashboard Endpoints (/api/paper/*)
+  // Strictly isolated PAPER_TRADING mode — zero orders sent to Angel One SmartAPI
+  // ============================================================================
+  const buildPaperDashboardPayload = (session: any) => {
+    const subId = resolveAccountSubscriberId(session);
+    const state = marketEngine.refreshMarketData(false);
+    const quoteLtpMap = buildQuoteLtpMap(state);
+    const config = foTradingEngine.getStrategyConfig(session?.role === 'ADMIN' ? undefined : subId);
+    const paperProjection = tradeHistoryService.getPaperTradingProjection(subId, quoteLtpMap, {
+      nifty: state.nifty50?.ltp,
+      bankNifty: state.bankNifty?.ltp,
+    });
+    const signals = foTradingEngine.generateFOSignals(state, config);
+    return {
+      ...paperProjection,
+      signals,
+      fixedLots: config.fixedLots,
+      riskRewardRatio: config.riskRewardRatio,
+      stopLossPct: config.stopLossPct,
+      targetPct: config.targetPct,
+    };
+  };
+
+  app.get('/api/paper/dashboard', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const dashboard = buildPaperDashboardPayload(session);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Paper Trading dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/paper/execute-signal', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const subId = resolveAccountSubscriberId(session);
+      const result = await foTradingEngine.executeSignalForAccount({
+        subscriberId: subId,
+        subscriberEmail: session?.email,
+        subscriberName: session?.fullName,
+        subscriberMobile: session?.mobileNumber,
+        signal: {
+          signalId: body.signalId,
+          symbol: body.symbol,
+          name: body.name,
+          optionType:
+            body.optionType === 'PE' ? 'PE' : body.optionType === 'FUT' ? 'FUT' : 'CE',
+          tradeSide: body.tradeSide === 'SELL' ? 'SELL' : 'BUY',
+          strikePrice: typeof body.strikePrice === 'number' ? body.strikePrice : undefined,
+          optionSymbol: body.optionSymbol,
+          lotSize: typeof body.lotSize === 'number' ? body.lotSize : undefined,
+          underlyingSpot: typeof body.underlyingSpot === 'number' ? body.underlyingSpot : undefined,
+          entryPrice: typeof body.entryPrice === 'number' ? body.entryPrice : undefined,
+          isValidSignal: true,
+          productType: 'INTRADAY',
+        },
+        requestedLots: typeof body.lots === 'number' ? body.lots : 1,
+        bypassValidSignalCheck: true,
+        forceExecutionMode: 'PAPER_TRADING',
+      });
+      res.status(201).json({
+        success: true,
+        trade: result.trade,
+        dashboard: buildPaperDashboardPayload(session),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'PAPER_EXECUTION_ERROR',
+        error: err?.message || 'Failed to place paper option trade.',
+      });
+    }
+  });
+
+  app.post('/api/paper/close-position', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required.' });
+      }
+      const existing = tradeHistoryService.getTradeById(tradeId);
+      if (!existing || existing.executionMode !== 'PAPER_TRADING') {
+        return res.status(404).json({
+          success: false,
+          error: 'Paper trading position not found.',
+        });
+      }
+      const subId = resolveAccountSubscriberId(session);
+      if (session?.role !== 'ADMIN' && existing.subscriberId !== subId) {
+        return res.status(403).json({
+          success: false,
+          error: 'Access denied: You can only close your own paper positions.',
+        });
+      }
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const closed = await foTradingEngine.closeFOTrade({
+        tradeId,
+        session: { ...session, subscriberId: subId },
+        exitPrice:
+          typeof req.body?.exitPrice === 'number' && req.body.exitPrice > 0
+            ? req.body.exitPrice
+            : undefined,
+        status: 'MANUAL_EXIT',
+      });
+      res.json({
+        success: true,
+        trade: closed.trade,
+        dashboard: buildPaperDashboardPayload(session),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to close paper position.',
+      });
+    }
+  });
+
+  app.post('/api/paper/square-off', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const subId = resolveAccountSubscriberId(session);
+      const state = marketEngine.refreshMarketData(false);
+      const quoteLtpMap = buildQuoteLtpMap(state);
+      const proj = tradeHistoryService.getPaperTradingProjection(subId, quoteLtpMap, {
+        nifty: state.nifty50?.ltp,
+        bankNifty: state.bankNifty?.ltp,
+      });
+      let closedCount = 0;
+      for (const pos of proj.activePositions) {
+        await foTradingEngine.closeFOTrade({
+          tradeId: pos.id,
+          session: { ...session, subscriberId: subId },
+          exitPrice: pos.currentOptionPremium ?? pos.currentPrice,
+          status: 'SQUARED_OFF',
+        });
+        closedCount++;
+      }
+      res.json({
+        success: true,
+        closedCount,
+        dashboard: buildPaperDashboardPayload(session),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to square off paper positions.',
+      });
+    }
+  });
+
+  app.post('/api/paper/reset', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const subId = resolveAccountSubscriberId(session);
+      const clearedCount = tradeHistoryService.resetPaperTradesForSubscriber(subId);
+      res.json({
+        success: true,
+        clearedCount,
+        message: `Paper trading ledger reset (${clearedCount} simulated trade(s) archived). Angel One live API records are untouched.`,
+        dashboard: buildPaperDashboardPayload(session),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to reset paper trading session.',
+      });
+    }
+  });
+
+  // Real-Time Admin Console SSE stream (supports EventSource ?token= or Authorization Bearer header)
+  app.get('/api/admin/events', adminRateLimiter, (req, res) => {
+    const token = extractEventStreamToken(req);
+    const auth = subscriptionService.authenticateToken(token);
+    if (!auth.valid || !auth.session || !auth.payload) {
+      return res.status(401).json({
+        success: false,
+        errorCode: auth.errorCode || 'AUTH_REQUIRED',
+        error: auth.errorMessage || 'Admin authentication required.',
+      });
+    }
+    if (auth.session.role !== 'ADMIN' || auth.session.accessLevel !== 'ADMIN_FULL') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'ADMIN_FORBIDDEN',
+        error: 'Administrator privileges are required to access this stream.',
+      });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    try {
+      const counts = subscriptionService.getAdminSummaryCounts();
+      res.write(
+        `event: connected\ndata: ${JSON.stringify({
+          type: 'CONNECTED',
+          ...counts,
+        })}\n\n`
+      );
+    } catch {
+      res.write(`event: connected\ndata: ${JSON.stringify({ type: 'CONNECTED' })}\n\n`);
+    }
+
+    const onRealtimeChange = (evt: SubscriptionRealtimeEvent) => {
+      if (res.writableEnded) return;
+      res.write(`event: sync\ndata: ${JSON.stringify(evt)}\n\n`);
+    };
+
+    subscriptionEvents.on('change', onRealtimeChange);
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      subscriptionEvents.off('change', onRealtimeChange);
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  // Admin Subscription Management Endpoints (Strictly Admin Role Only)
+  app.use('/api/admin', adminRateLimiter, requireAdmin);
+
+  // Lightweight Admin summary counts for fast navigation badge sync (ETag 304 supported)
+  app.get('/api/admin/summary', (req, res) => {
+    return sendJsonWithEtag(req, res, {
+      success: true,
+      summary: subscriptionService.getAdminSummaryCounts(),
+      apiHealth: foTradingEngine.getApiHealthStatus(),
+    });
+  });
+
+  app.get('/api/admin/subscriptions', (req, res) => {
+    return sendJsonWithEtag(req, res, subscriptionService.getAdminDashboardData());
+  });
+
+  app.post('/api/admin/approved-emails', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const {
+        email,
+        mobileNumber,
+        fullName,
+        status,
+        isActive,
+        notes,
+        planCode,
+        startDate,
+        amountPaid,
+      } = req.body || {};
+
+      const record = subscriptionService.upsertApprovedEmail({
+        actorEmail: session.email,
+        email,
+        mobileNumber,
+        fullName,
+        status,
+        isActive: typeof isActive === 'boolean' ? isActive : undefined,
+        notes,
+        ipAddress: req.ip,
+      });
+
+      let assignedSubscription = null;
+      if (
+        (planCode === 'MONTHLY' || planCode === 'QUARTERLY') &&
+        record.status === 'APPROVED' &&
+        record.isActive
+      ) {
+        assignedSubscription = await subscriptionService.assignSubscriptionManually({
+          actorEmail: session.email,
+          mobileNumber: record.mobileNumber || undefined,
+          email: record.email,
+          fullName: record.fullName || undefined,
+          planCode,
+          startDate,
+          amountPaid: typeof amountPaid === 'number' ? amountPaid : undefined,
+          notes: notes || 'Assigned on subscriber approval',
+          ipAddress: req.ip,
+        });
+      }
+
+      res.status(201).json({
+        success: true,
+        record,
+        subscription: assignedSubscription,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to save subscriber record.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/approved-emails/:id', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { mobileNumber, fullName, email, notes, status, isActive } = req.body || {};
+      const record = subscriptionService.updateApprovedSubscriberByAdmin({
+        actorEmail: session.email,
+        id: req.params.id,
+        mobileNumber,
+        fullName,
+        email,
+        notes,
+        status,
+        isActive: typeof isActive === 'boolean' ? isActive : undefined,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        record,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update subscriber record.',
+      });
+    }
+  });
+
+  // Obsolete Admin OTP endpoint permanently disabled (410 Gone)
+  app.post('/api/admin/otps/generate', (_req, res) => {
+    res.status(410).json({
+      success: false,
+      errorCode: 'OTP_DISABLED',
+      error: 'OTP generation has been removed. Approve subscriber mobile numbers directly.',
+    });
+  });
+
+  app.delete('/api/admin/approved-emails/:id', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const deleted = subscriptionService.removeApprovedEmail(session.email, req.params.id, req.ip);
+      if (!deleted) {
+        return res.status(404).json({ success: false, error: 'Approved subscriber record not found.' });
+      }
+      res.json({
+        success: true,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to remove approved subscriber.',
+      });
+    }
+  });
+
+  // Admin Subscription Request Review & Approval Workflow Endpoints
+  app.get('/api/admin/subscription-requests', (req, res) => {
+    try {
+      const statusParam =
+        req.query.status === 'PENDING' ||
+        req.query.status === 'APPROVED' ||
+        req.query.status === 'REJECTED'
+          ? req.query.status
+          : undefined;
+      const requests = subscriptionService.listSubscriptionRequests(statusParam);
+      const pendingCount = subscriptionService.listSubscriptionRequests('PENDING').length;
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.json({
+        success: true,
+        requests,
+        pendingCount,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load subscription requests.',
+      });
+    }
+  });
+
+  app.post('/api/admin/subscription-requests/:id/approve', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { planCode, startDate, notes } = req.body || {};
+      const result = await subscriptionService.approveSubscriptionRequest({
+        requestId: req.params.id,
+        planCode,
+        startDate,
+        notes,
+        actorEmail: session.email,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        ...result,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'APPROVAL_FAILED',
+        error: err?.message || 'Failed to approve subscription request.',
+      });
+    }
+  });
+
+  app.post('/api/admin/subscription-requests/:id/reject', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { reason } = req.body || {};
+      const request = subscriptionService.rejectSubscriptionRequest({
+        requestId: req.params.id,
+        reason,
+        actorEmail: session.email,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        request,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'REJECTION_FAILED',
+        error: err?.message || 'Failed to reject subscription request.',
+      });
+    }
+  });
+
+  app.post('/api/admin/subscribers/:id/approve-plan', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { planCode, startDate, notes } = req.body || {};
+      const result = await subscriptionService.approveSubscriberWithPlanByAdmin({
+        subscriberRecordId: req.params.id,
+        planCode,
+        startDate,
+        notes,
+        actorEmail: session.email,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        ...result,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'APPROVAL_FAILED',
+        error: err?.message || 'Failed to approve subscriber with plan.',
+      });
+    }
+  });
+
+  app.post('/api/admin/subscriptions/assign', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { email, mobileNumber, identifier, fullName, planCode, amountPaid, transactionId, startDate, notes } =
+        req.body || {};
+      const subscription = await subscriptionService.assignSubscriptionManually({
+        actorEmail: session.email,
+        email,
+        mobileNumber,
+        identifier,
+        fullName,
+        planCode: planCode === 'QUARTERLY' ? 'QUARTERLY' : 'MONTHLY',
+        amountPaid: typeof amountPaid === 'number' ? amountPaid : undefined,
+        transactionId,
+        startDate,
+        notes,
+        ipAddress: req.ip,
+      });
+      res.status(201).json({
+        success: true,
+        subscription,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to assign subscription.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/subscriptions/:id', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { action, startDate, planCode } = req.body || {};
+      const subscription = await subscriptionService.updateSubscriptionByAdmin({
+        actorEmail: session.email,
+        subscriptionId: req.params.id,
+        action,
+        startDate,
+        planCode: planCode === 'QUARTERLY' || planCode === 'MONTHLY' ? planCode : undefined,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        subscription,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update subscription.',
+      });
+    }
+  });
+
+  app.post('/api/admin/plans', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { monthlyPrice, quarterlyPrice, monthlyDescription, quarterlyDescription } = req.body || {};
+      subscriptionService.updatePlanPricing({
+        actorEmail: session.email,
+        monthlyPrice: Number(monthlyPrice),
+        quarterlyPrice: Number(quarterlyPrice),
+        monthlyDescription,
+        quarterlyDescription,
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update plan pricing.',
+      });
+    }
+  });
+
+  app.post('/api/admin/subscribers/logout', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const { email, approvedId, mobileNumber, all } = req.body || {};
+      const result = all
+        ? subscriptionService.forceLogoutAllSubscribers({
+            actorEmail: admin.email,
+            ipAddress: req.ip,
+          })
+        : subscriptionService.forceLogoutSubscriber({
+            actorEmail: admin.email,
+            targetEmail: email ? String(email) : undefined,
+            approvedId: approvedId ? String(approvedId) : undefined,
+            mobileNumber: mobileNumber ? String(mobileNumber) : undefined,
+            ipAddress: req.ip,
+          });
+      res.json({
+        success: true,
+        ...result,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to log out subscriber(s).',
+      });
+    }
+  });
+
+  app.post('/api/admin/invite-links', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const { campaignName, targetPlan, targetMobile, welcomeNote, customCode } = req.body || {};
+      const link = subscriptionService.createInviteLink({
+        actorEmail: admin.email,
+        campaignName,
+        targetPlan,
+        targetMobile,
+        welcomeNote,
+        customCode,
+        ipAddress: req.ip,
+      });
+      res.status(201).json({
+        success: true,
+        link,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to generate subscriber link.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/invite-links/:id', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const { isActive } = req.body || {};
+      const link = subscriptionService.toggleInviteLinkStatus({
+        actorEmail: admin.email,
+        id: req.params.id,
+        isActive: Boolean(isActive),
+        ipAddress: req.ip,
+      });
+      res.json({
+        success: true,
+        link,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update subscriber link.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/invite-links/:id', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const deleted = subscriptionService.deleteInviteLink(admin.email, req.params.id, req.ip);
+      if (!deleted) {
+        return res.status(404).json({ success: false, error: 'Subscriber link not found.' });
+      }
+      res.json({
+        success: true,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to delete subscriber link.',
+      });
+    }
+  });
+
+  app.get('/api/admin/subscriptions/export', (req, res) => {
+    const csv = subscriptionService.exportSubscriptionsCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="nse-scanner-subscriptions.csv"');
+    res.send(csv);
+  });
+
+  // Admin All Trading History & Filtered Export Endpoints (Strictly Admin Role Only)
+  app.get('/api/admin/trades', (req, res) => {
+    try {
+      const result = tradeHistoryService.listAdminAllTrades({
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        subscriberId:
+          typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
+        symbol: typeof req.query.symbol === 'string' ? req.query.symbol : undefined,
+        tradeType:
+          req.query.tradeType === 'BUY' || req.query.tradeType === 'SELL'
+            ? req.query.tradeType
+            : 'ALL',
+        dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+        pnlFilter:
+          req.query.pnlFilter === 'PROFIT' ||
+          req.query.pnlFilter === 'LOSS' ||
+          req.query.pnlFilter === 'BREAKEVEN'
+            ? req.query.pnlFilter
+            : 'ALL',
+      });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load all subscribers trading history.',
+      });
+    }
+  });
+
+  app.get('/api/admin/trades/export', (req, res) => {
+    try {
+      const result = tradeHistoryService.listAdminAllTrades({
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        subscriberId:
+          typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
+        symbol: typeof req.query.symbol === 'string' ? req.query.symbol : undefined,
+        tradeType:
+          req.query.tradeType === 'BUY' || req.query.tradeType === 'SELL'
+            ? req.query.tradeType
+            : 'ALL',
+        dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+        pnlFilter:
+          req.query.pnlFilter === 'PROFIT' ||
+          req.query.pnlFilter === 'LOSS' ||
+          req.query.pnlFilter === 'BREAKEVEN'
+            ? req.query.pnlFilter
+            : 'ALL',
+      });
+      const csv = tradeHistoryService.exportTradesCsv(result.trades, true);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="nse-scanner-all-trading-history.csv"'
+      );
+      res.send(csv);
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to export trading history.',
+      });
+    }
+  });
+
+  app.get('/api/admin/disclaimer', (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...subscriptionService.getAdminDisclaimerOverview(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load disclaimer overview.',
+      });
+    }
+  });
+
+  app.post('/api/admin/disclaimer/publish', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const { version, title, sections, mandatoryCheckboxText } = req.body || {};
+      const published = subscriptionService.publishDisclaimerVersion({
+        actorEmail: admin.email,
+        version,
+        title,
+        sections,
+        mandatoryCheckboxText,
+        ipAddress: req.ip,
+      });
+      res.status(201).json({
+        success: true,
+        disclaimer: published,
+        overview: subscriptionService.getAdminDisclaimerOverview(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to publish new disclaimer version.',
+      });
+    }
+  });
+
+  // Admin F&O Strategy Configuration & Subscriber Risk Monitor Endpoints (Strictly Admin Role Only)
+  app.get('/api/admin/fo/overview', (req, res) => {
+    try {
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      return sendJsonWithEtag(req, res, { success: true, overview });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load Admin F&O monitor overview.',
+      });
+    }
+  });
+
+  app.post('/api/admin/fo/config', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can modify live trading or critical risk settings.',
+        });
+      }
+      const body = req.body || {};
+      const config = foTradingEngine.updateStrategyConfig(
+        body,
+        admin.email,
+        typeof body.subscriberId === 'string' ? body.subscriberId : undefined
+      );
+      if (!body.subscriberId) {
+        if (config.executionMode === 'PAPER_TRADING' || config.executionMode === 'BROKER_LIVE') {
+          algoEngine.setExecutionMode(config.executionMode);
+        }
+        algoEngine.setAlgoEnabled(Boolean(config.isAutoEnabled && !config.emergencyStopActive));
+      }
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'FO_STRATEGY_CONFIG_UPDATED',
+        entityType: 'FO_Strategy_Config',
+        entityId: typeof body.subscriberId === 'string' ? body.subscriberId : 'GLOBAL',
+        details: {
+          isAutoEnabled: config.isAutoEnabled,
+          scannerEnabled: config.scannerEnabled,
+          executionMode: config.executionMode,
+          maxNormalTrades: config.maxNormalTrades,
+          riskAmountPerTradeInr: config.riskAmountPerTradeInr,
+          dailyLossLimitInr: config.dailyLossLimitInr,
+          maxOpenPositions: config.maxOpenPositions,
+          stopLossPct: config.stopLossPct,
+          targetPct: config.targetPct,
+          riskRewardRatio: config.riskRewardRatio,
+          noRecoveryAveraging: config.noRecoveryAveraging,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        config,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update F&O strategy configuration.',
+      });
+    }
+  });
+
+  // Admin Daily Profit Target Limit Update (Global default applied to all subscribers OR specific subscriber account)
+  app.post('/api/admin/fo/daily-profit-target', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can update daily profit target limits.',
+        });
+      }
+      const body = req.body || {};
+      const targetInr = Number(body.dailyProfitTargetInr);
+      const subscriberId =
+        typeof body.subscriberId === 'string' && body.subscriberId.trim()
+          ? body.subscriberId.trim()
+          : null;
+      const scope: 'GLOBAL' | 'SUBSCRIBER' = subscriberId ? 'SUBSCRIBER' : 'GLOBAL';
+      const applyToAllSubscribers = body.applyToAllSubscribers !== false;
+
+      const result = foTradingEngine.updateDailyProfitTarget({
+        targetInr,
+        scope,
+        subscriberId,
+        applyToAllSubscribers,
+        changedByRole: 'ADMIN',
+        changedByIdentifier: admin.email || 'Admin',
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ADMIN_DAILY_PROFIT_TARGET_UPDATED',
+        entityType: 'Daily_Profit_Target',
+        entityId: subscriberId || 'GLOBAL',
+        details: {
+          scope,
+          previousTargetInr: result.previousTargetInr,
+          updatedTargetInr: result.dailyProfitTargetInr,
+          applyToAllSubscribers,
+          affectedSubscribers: result.affectedSubscribers,
+        },
+        ipAddress: req.ip,
+      });
+
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        dailyProfitTargetInr: result.dailyProfitTargetInr,
+        previousTargetInr: result.previousTargetInr,
+        affectedSubscribers: result.affectedSubscribers,
+        historyEntry: result.historyEntry,
+        history: foTradingEngine.getDailyProfitTargetHistory(30),
+        overview,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to update Daily Profit Target Limit.',
+      });
+    }
+  });
+
+  // Admin Emergency STOP ALL TRADING: Halts Auto-Trading + Scanner & Squares-Off All Open Intraday Positions
+  app.post('/api/admin/fo/emergency-stop', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can trigger Emergency STOP ALL TRADING.',
+        });
+      }
+      const result = await foTradingEngine.triggerEmergencyStopAll(admin.email);
+      algoEngine.setAlgoEnabled(false);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'EMERGENCY_STOP_ALL_TRADING',
+        entityType: 'FO_Strategy_Config',
+        entityId: 'GLOBAL',
+        details: {
+          closedPositionsCount: result.closedPositionsCount,
+          cancelledPendingCount: result.cancelledPendingCount,
+          stoppedAt: result.stoppedAt,
+        },
+        ipAddress: req.ip,
+      });
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        result,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Emergency stop execution failed.',
+      });
+    }
+  });
+
+  // Admin Clear Emergency Stop Lock (keeps Auto Trading OFF until Admin explicitly re-enables)
+  app.post('/api/admin/fo/resume-after-stop', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can clear Emergency Stop.',
+        });
+      }
+      const config = foTradingEngine.clearEmergencyStop(admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'EMERGENCY_STOP_CLEARED',
+        entityType: 'FO_Strategy_Config',
+        entityId: 'GLOBAL',
+        details: { clearedBy: admin.email },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        config,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to clear Emergency Stop.',
+      });
+    }
+  });
+
+  // Admin Mandatory Pre-Live Verification Suite (Section 10)
+  app.post('/api/admin/fo/run-verification-suite', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can run the pre-live verification suite.',
+        });
+      }
+      const preLiveTesting = await foTradingEngine.runMandatoryVerificationSuite(admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'PRELIVE_VERIFICATION_SUITE_RUN',
+        entityType: 'FO_PreLive_Testing_Status',
+        entityId: 'GLOBAL',
+        details: {
+          allPassed: preLiveTesting.allPassed,
+          passedChecks: preLiveTesting.checks.filter((c) => c.passed).map((c) => c.key),
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        preLiveTesting,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to execute pre-live verification suite.',
+      });
+    }
+  });
+
+  // Admin Angel One Static Outbound IP Verification & Connectivity Status
+  app.get('/api/admin/angel/connectivity-status', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only authorized Admin users can inspect Angel One API connectivity status.',
+      });
+    }
+    foTradingEngine.syncStaticIpMismatchAlert();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      connectivity: angelBrokerService.getConnectivityStatus(),
+    });
+  });
+
+  app.post('/api/admin/angel/verify-static-ip', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can run Static IP verification.',
+        });
+      }
+      const connectivity = await angelBrokerService.verifyStaticOutboundIp(true);
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ANGEL_STATIC_IP_VERIFIED',
+        entityType: 'Angel_Static_IP',
+        entityId: connectivity.registeredStaticIp,
+        details: {
+          registeredStaticIp: connectivity.registeredStaticIp,
+          actualOutgoingIp: connectivity.actualOutgoingIp,
+          staticIpVerificationStatus: connectivity.staticIpVerificationStatus,
+          natGatewayStatus: connectivity.natGatewayStatus,
+          liveOrdersBlocked: connectivity.liveOrdersBlocked,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to verify outbound Static IP.',
+      });
+    }
+  });
+
+  app.post('/api/admin/angel/static-ip-config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can update Registered Static IPs.',
+        });
+      }
+      const {
+        reservedStaticIp,
+        approvedIps,
+        primaryIp,
+        secondaryIp,
+        useCurrentOutgoingIp,
+        clearFixedIps,
+        explicitAdminAuthorization,
+      } = req.body || {};
+      const connectivity = await angelBrokerService.updateRegisteredStaticIps({
+        reservedStaticIp: typeof reservedStaticIp === 'string' ? reservedStaticIp : undefined,
+        approvedIps: Array.isArray(approvedIps) ? approvedIps : undefined,
+        primaryIp: typeof primaryIp === 'string' ? primaryIp : undefined,
+        secondaryIp: typeof secondaryIp === 'string' ? secondaryIp : undefined,
+        useCurrentOutgoingIp: Boolean(useCurrentOutgoingIp),
+        clearFixedIps: Boolean(clearFixedIps),
+        explicitAdminAuthorization: Boolean(explicitAdminAuthorization),
+        actorEmail: admin.email,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ANGEL_STATIC_IP_CONFIG_UPDATED',
+        entityType: 'Angel_Static_IP_Config',
+        entityId: connectivity.reservedStaticIp || connectivity.registeredStaticIp || 'unconfigured',
+        details: {
+          reservedStaticIp: connectivity.reservedStaticIp,
+          approvedOutboundIps: connectivity.approvedOutboundIps,
+          actualOutgoingIp: connectivity.actualOutgoingIp,
+          staticIpVerificationStatus: connectivity.staticIpVerificationStatus,
+          liveOrdersBlocked: connectivity.liveOrdersBlocked,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update Registered Static IP configuration.',
+      });
+    }
+  });
+
+  app.get('/api/admin/angel/deployment-report', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can access the Static IP Deployment Report.',
+        });
+      }
+      const shouldRefresh = String(req.query.refresh || '').trim() === '1';
+      if (shouldRefresh) {
+        await angelBrokerService.verifyStaticOutboundIp(true);
+        await angelBrokerService.verifyAngelNetworkReachability();
+      }
+      foTradingEngine.syncStaticIpMismatchAlert();
+      const connectivity = angelBrokerService.getConnectivityStatus();
+      const report = angelBrokerService.getDeploymentVerificationReport();
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        report,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to generate Static IP Deployment Report.',
+      });
+    }
+  });
+
+  app.get('/api/admin/angel/ip-audit-log', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only authorized Admin users can view the IP verification audit log.',
+      });
+    }
+    const limit = Math.max(5, Math.min(100, Number(req.query.limit || 25) || 25));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      approvedOutboundIps: angelBrokerService.getApprovedOutboundIps(),
+      connectivity: angelBrokerService.getConnectivityStatus(),
+      auditLog: angelBrokerService.getRecentIpVerificationAuditLog(limit),
+      ipHistory: angelBrokerService.getOutboundIpHistory(limit),
+      apiErrorLogs: angelBrokerService.getRecentApiErrorLogs(limit),
+    });
+  });
+
+  app.post('/api/admin/angel/auto-recover', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can run SmartAPI automatic recovery.',
+        });
+      }
+      const connectivity = await angelBrokerService.recoverSmartApiConnectivity('MANUAL_ADMIN_RECOVERY', {
+        actorEmail: admin.email,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ANGEL_SMARTAPI_AUTO_RECOVERY',
+        entityType: 'Angel_Connectivity',
+        entityId: connectivity.actualOutgoingIp || 'dynamic',
+        details: {
+          actualOutgoingIp: connectivity.actualOutgoingIp,
+          previousOutgoingIp: connectivity.previousOutgoingIp,
+          autoReconnectStatus: connectivity.autoReconnectStatus,
+          apiConnectionStatus: connectivity.apiConnectionStatus,
+          detail: connectivity.lastAutoReconnectDetail,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to run SmartAPI auto-recovery.',
+      });
+    }
+  });
+
+  app.post('/api/admin/angel/approve-dynamic-ip', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can approve a new outbound IP.',
+        });
+      }
+      const connectivity = await angelBrokerService.approveDynamicOutboundIp({
+        actorEmail: admin.email,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ANGEL_DYNAMIC_IP_APPROVED',
+        entityType: 'Angel_Outbound_IP_History',
+        entityId: connectivity.actualOutgoingIp || 'dynamic',
+        details: {
+          actualOutgoingIp: connectivity.actualOutgoingIp,
+          previousOutgoingIp: connectivity.previousOutgoingIp,
+          autoReconnectStatus: connectivity.autoReconnectStatus,
+          staticIpVerificationStatus: connectivity.staticIpVerificationStatus,
+          liveOrdersBlocked: connectivity.liveOrdersBlocked,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Unable to approve new outbound IP.',
+      });
+    }
+  });
+
+  app.post('/api/admin/angel/static-proxy', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can configure a Static Egress Proxy.',
+        });
+      }
+      const { proxyUrl, clearProxy } = req.body || {};
+      const connectivity = await angelBrokerService.updateStaticProxyConfig({
+        proxyUrl: typeof proxyUrl === 'string' ? proxyUrl : undefined,
+        clearProxy: Boolean(clearProxy),
+        actorEmail: admin.email,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: clearProxy ? 'ANGEL_STATIC_PROXY_CLEARED' : 'ANGEL_STATIC_PROXY_LOCKED',
+        entityType: 'Angel_Static_IP_Config',
+        entityId: connectivity.actualOutgoingIp || connectivity.registeredStaticIp || 'global',
+        details: {
+          staticProxyConfigured: connectivity.staticProxyConfigured,
+          staticProxyMasked: connectivity.staticProxyMasked,
+          actualOutgoingIp: connectivity.actualOutgoingIp,
+          natGatewayStatus: connectivity.natGatewayStatus,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to configure Static Egress Proxy.',
+      });
+    }
+  });
+
+  app.post('/api/admin/fo/subscriber-action', async (req, res) => {
+    try {
+      const { action, subscriberId, alertId, nextTradingDate } = req.body || {};
+      if (action === 'FORCE_SQUARE_OFF' || action === 'VERIFY_BROKER') {
+        if (!subscriberId) {
+          return res.status(400).json({ success: false, error: 'subscriberId is required.' });
+        }
+        await foTradingEngine.verifySquareOffWithBroker(String(subscriberId));
+      } else if (action === 'UNLOCK_DAY') {
+        if (!subscriberId) {
+          return res.status(400).json({ success: false, error: 'subscriberId is required.' });
+        }
+        foTradingEngine.unlockOrResetSubscriberDay(String(subscriberId));
+      } else if (action === 'RESET_NEXT_DAY') {
+        if (!subscriberId) {
+          return res.status(400).json({ success: false, error: 'subscriberId is required.' });
+        }
+        await foTradingEngine.resetTradingRulesForNextDay(
+          String(subscriberId),
+          typeof nextTradingDate === 'string' ? nextTradingDate : undefined
+        );
+      } else if (action === 'RESOLVE_ALERT') {
+        if (!alertId) {
+          return res.status(400).json({ success: false, error: 'alertId is required.' });
+        }
+        foTradingEngine.resolveAlert(String(alertId));
+      } else {
+        return res.status(400).json({ success: false, error: 'Unsupported F&O admin action.' });
+      }
+
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.json({
+        success: true,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to execute F&O subscriber action.',
+      });
+    }
+  });
+
+  // Admin Live Market API Health Inspection & Failure Protection Verification
+  app.post('/api/admin/fo/api-health', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const { simulateOffline, reason } = req.body || {};
+      if (typeof simulateOffline === 'boolean') {
+        const offlineReason = simulateOffline
+          ? String(reason || 'Live market API connection failed (simulated)')
+          : undefined;
+        liveMarketFetcher.setSimulatedApiFailure(simulateOffline, offlineReason);
+        if (simulateOffline) {
+          foTradingEngine.protectOpenPositionsOnApiFailure(
+            offlineReason || 'Live market API connection failed'
+          );
+        }
+        subscriptionService.logAudit({
+          actorEmail: admin.email,
+          actorRole: 'ADMIN',
+          action: simulateOffline ? 'MARKET_API_FAILURE_TRIGGERED' : 'MARKET_API_RESTORED',
+          entityType: 'Market_API_Health',
+          details: { simulateOffline, reason: reason || null },
+          ipAddress: req.ip,
+        });
+      }
+      marketEngine.invalidateCache();
+      const state = marketEngine.refreshMarketData(false);
+      res.json({
+        success: true,
+        apiHealth: foTradingEngine.getApiHealthStatus(),
+        overview: foTradingEngine.getAdminMonitorOverview(state),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update API health status.',
+      });
+    }
+  });
+
+  // Admin All-Subscribers Daily Performance Report & Export
+  app.get('/api/admin/performance/daily-report', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const periodRaw = String(req.query.period || 'ALL').toUpperCase();
+      const period =
+        periodRaw === 'DAILY' || periodRaw === 'WEEKLY' || periodRaw === 'MONTHLY' || periodRaw === 'ALL'
+          ? periodRaw
+          : 'ALL';
+      const date = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+      const dateFrom =
+        typeof req.query.dateFrom === 'string' && req.query.dateFrom.trim()
+          ? req.query.dateFrom.trim()
+          : undefined;
+      const dateTo =
+        typeof req.query.dateTo === 'string' && req.query.dateTo.trim()
+          ? req.query.dateTo.trim()
+          : undefined;
+      const subscriberId =
+        typeof req.query.subscriberId === 'string' && req.query.subscriberId.trim()
+          ? req.query.subscriberId.trim()
+          : undefined;
+
+      const report = tradeHistoryService.getPerformanceDashboardData({
+        session,
+        period,
+        date,
+        dateFrom,
+        dateTo,
+        subscriberId,
+        includeArchived: true,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json({
+        success: true,
+        ...report,
+        apiHealth: foTradingEngine.getApiHealthStatus(),
+        top2HighVolumeSignals: foTradingEngine.getTop2HighVolumeSignals(state),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load admin daily performance report.',
+      });
+    }
+  });
+
+  app.get('/api/admin/performance/export', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const periodRaw = String(req.query.period || 'ALL').toUpperCase();
+      const period =
+        periodRaw === 'DAILY' || periodRaw === 'WEEKLY' || periodRaw === 'MONTHLY' || periodRaw === 'ALL'
+          ? periodRaw
+          : 'ALL';
+      const date = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+      const dateFrom =
+        typeof req.query.dateFrom === 'string' && req.query.dateFrom.trim()
+          ? req.query.dateFrom.trim()
+          : undefined;
+      const dateTo =
+        typeof req.query.dateTo === 'string' && req.query.dateTo.trim()
+          ? req.query.dateTo.trim()
+          : undefined;
+      const subscriberId =
+        typeof req.query.subscriberId === 'string' && req.query.subscriberId.trim()
+          ? req.query.subscriberId.trim()
+          : undefined;
+
+      const report = tradeHistoryService.getPerformanceDashboardData({
+        session,
+        period,
+        date,
+        dateFrom,
+        dateTo,
+        subscriberId,
+        includeArchived: true,
+      });
+      const csv = tradeHistoryService.exportDailyRecordsCsv(report.records, true);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="profit-bull-admin-daily-report-${report.selectedDate || 'all'}.csv"`
+      );
+      res.send(csv);
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to export admin daily report.',
+      });
+    }
+  });
+
+  // Admin Android & Google Play Console Release Configuration Endpoints
+  app.get('/api/admin/android-release/config', (req, res) => {
+    try {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const config = androidReleaseService.getConfig(requestHost);
+      const readiness = androidReleaseService.getReadiness(requestHost);
+      const assetLinks = androidReleaseService.buildAssetLinksPayload(requestHost);
+      res.json({
+        success: true,
+        config,
+        readiness,
+        assetLinks,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load Android release configuration.',
+      });
+    }
+  });
+
+  app.put('/api/admin/android-release/config', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const updated = androidReleaseService.updateConfig(
+        req.body || {},
+        session?.email || 'ADMIN'
+      );
+      const readiness = androidReleaseService.getReadiness(requestHost);
+      const assetLinks = androidReleaseService.buildAssetLinksPayload(requestHost);
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || 'ADMIN',
+        actorRole: 'ADMIN',
+        action: 'ANDROID_RELEASE_CONFIG_UPDATED',
+        targetEmail: updated.supportEmail,
+        entityType: 'Android_Release_Config',
+        entityId: updated.packageName,
+        details: {
+          packageName: updated.packageName,
+          hostDomain: updated.hostDomain,
+          versionName: updated.versionName,
+          versionCode: updated.versionCode,
+          fingerprintCount: updated.sha256CertFingerprints.length,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        config: updated,
+        readiness,
+        assetLinks,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to save Android release configuration.',
+      });
+    }
+  });
+
+  app.get('/api/admin/android-release/download-project', (req, res) => {
+    try {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const config = androidReleaseService.getConfig(requestHost);
+      const zipBuffer = buildAndroidStudioProjectZip(config);
+      const safeSlug = config.packageName.replace(/[^a-z0-9._-]/gi, '_');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeSlug}-v${config.versionName}-android-studio.zip"`
+      );
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.send(zipBuffer);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to package Android Studio project ZIP.',
+      });
+    }
+  });
+
+  // Admin Android APK Distribution & Release Management (Strictly Admin Role Only)
+  app.get('/api/admin/android-apk', (req, res) => {
+    try {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const overview = androidApkService.getAdminOverview(requestHost);
+      res.json({
+        success: true,
+        ...overview,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to load Android APK management data.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/admin/android-apk/upload',
+    express.raw({
+      type: '*/*',
+      limit: '150mb',
+    }),
+    (req, res) => {
+      try {
+        const session = (req as any).authSession;
+        const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+        const decodeHeader = (raw: unknown): string => {
+          const s = String(raw || '').trim();
+          if (!s) return '';
+          try {
+            return decodeURIComponent(s);
+          } catch {
+            return s;
+          }
+        };
+
+        const originalFileName = decodeHeader(req.headers['x-apk-filename']) || 'ProfitBull.apk';
+        const versionName = decodeHeader(req.headers['x-apk-version']);
+        const versionCodeRaw = decodeHeader(req.headers['x-apk-version-code']);
+        const releaseNotes = decodeHeader(req.headers['x-apk-release-notes']);
+        const publishNow = decodeHeader(req.headers['x-apk-publish-now']).toLowerCase() !== 'false';
+        const replaceOldVersions =
+          decodeHeader(req.headers['x-apk-replace-old']).toLowerCase() === 'true';
+
+        const uploaded = androidApkService.uploadNewApk({
+          buffer,
+          originalFileName,
+          versionName,
+          versionCode: versionCodeRaw ? Number(versionCodeRaw) : undefined,
+          releaseNotes,
+          publishNow,
+          replaceOldVersions,
+          actorEmail: session?.email || 'ADMIN',
+        });
+
+        subscriptionService.logAudit({
+          actorEmail: session?.email || 'ADMIN',
+          actorRole: 'ADMIN',
+          action: uploaded.isPublished ? 'ANDROID_APK_UPLOADED_AND_PUBLISHED' : 'ANDROID_APK_UPLOADED',
+          targetEmail: session?.email || 'ADMIN',
+          entityType: 'Android_Apk_Releases',
+          entityId: uploaded.id,
+          details: {
+            versionName: uploaded.versionName,
+            versionCode: uploaded.versionCode,
+            fileSizeBytes: uploaded.fileSizeBytes,
+            sha256Checksum: uploaded.sha256Checksum,
+            isPublished: uploaded.isPublished,
+            replaceOldVersions,
+          },
+          ipAddress: req.ip,
+        });
+
+        res.status(201).json({
+          success: true,
+          release: uploaded,
+          ...androidApkService.getAdminOverview(requestHost),
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode || 400).json({
+          success: false,
+          error: err?.message || 'Failed to upload Android APK file.',
+        });
+      }
+    }
+  );
+
+  app.patch('/api/admin/android-apk/:id', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const id = String(req.params.id || '').trim();
+      const { versionName, versionCode, releaseNotes, isPublished } = req.body || {};
+
+      const updated = androidApkService.updateRelease(
+        id,
+        {
+          versionName: versionName !== undefined ? String(versionName) : undefined,
+          versionCode: versionCode !== undefined ? Number(versionCode) : undefined,
+          releaseNotes: releaseNotes !== undefined ? String(releaseNotes) : undefined,
+          isPublished: isPublished !== undefined ? Boolean(isPublished) : undefined,
+        },
+        session?.email || 'ADMIN'
+      );
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || 'ADMIN',
+        actorRole: 'ADMIN',
+        action:
+          isPublished === true
+            ? 'ANDROID_APK_PUBLISHED'
+            : isPublished === false
+            ? 'ANDROID_APK_UNPUBLISHED'
+            : 'ANDROID_APK_UPDATED',
+        targetEmail: session?.email || 'ADMIN',
+        entityType: 'Android_Apk_Releases',
+        entityId: updated.id,
+        details: {
+          versionName: updated.versionName,
+          versionCode: updated.versionCode,
+          isPublished: updated.isPublished,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        release: updated,
+        ...androidApkService.getAdminOverview(requestHost),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to update Android APK release.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/android-apk/:id', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const id = String(req.params.id || '').trim();
+      const deleted = androidApkService.deleteRelease(id);
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || 'ADMIN',
+        actorRole: 'ADMIN',
+        action: 'ANDROID_APK_DELETED',
+        targetEmail: session?.email || 'ADMIN',
+        entityType: 'Android_Apk_Releases',
+        entityId: deleted.deletedId,
+        details: { versionName: deleted.versionName },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        deleted,
+        ...androidApkService.getAdminOverview(requestHost),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to delete Android APK release.',
+      });
+    }
+  });
+
+  app.put('/api/admin/android-apk/settings', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const customDownloadUrl =
+        req.body && typeof req.body.customDownloadUrl === 'string'
+          ? req.body.customDownloadUrl
+          : '';
+      const settings = androidApkService.updateSettings(
+        { customDownloadUrl },
+        session?.email || 'ADMIN',
+        requestHost
+      );
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || 'ADMIN',
+        actorRole: 'ADMIN',
+        action: 'ANDROID_APK_SETTINGS_UPDATED',
+        targetEmail: session?.email || 'ADMIN',
+        entityType: 'Android_Apk_Settings',
+        entityId: '1',
+        details: {
+          customDownloadUrl: settings.customDownloadUrl,
+          effectiveDownloadUrl: settings.effectiveDownloadUrl,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        ...androidApkService.getAdminOverview(requestHost),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to save official APK download URL.',
+      });
+    }
+  });
+
+  // Explicit JSON 404 for unknown API routes so production SPA fallback never serves HTML to API calls
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      success: false,
+      errorCode: 'API_NOT_FOUND',
+      error: 'The requested API endpoint does not exist.',
+    });
+  });
+
+  // In development, initialize Vite middleware asynchronously so port 3000 binds immediately
+  // without blocking startup readiness checks; in production, serve built assets directly.
+  if (!isProd) {
+    const viteReadyPromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+        },
+        appType: 'spa',
+      })
+    );
+    viteReadyPromise.catch((err) => {
+      console.error('[Vite] Failed to initialize dev middleware:', err?.message || err);
+    });
+
+    // Vite 8 @vite/client unconditionally attempts a WebSocket connection to port 24678
+    // in middlewareMode even with hmr: false / ws: false, causing console + uncaught errors
+    // in single-port reverse-proxied preview environments. Neutralize the transport cleanly.
+    app.use('/@vite/client', (req, res, next) => {
+      const chunks: Buffer[] = [];
+      const origEnd = res.end.bind(res);
+
+      res.write = ((chunk: any, encoding?: any, cb?: any) => {
+        if (typeof encoding === 'function') {
+          cb = encoding;
+          encoding = undefined;
+        }
+        if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+          chunks.push(
+            Buffer.isBuffer(chunk)
+              ? chunk
+              : Buffer.from(String(chunk), typeof encoding === 'string' ? (encoding as BufferEncoding) : 'utf8')
+          );
+        }
+        if (typeof cb === 'function') cb();
+        return true;
+      }) as typeof res.write;
+
+      res.end = ((chunk?: any, encoding?: any, cb?: any) => {
+        if (typeof chunk === 'function') {
+          cb = chunk;
+          chunk = undefined;
+        } else if (typeof encoding === 'function') {
+          cb = encoding;
+          encoding = undefined;
+        }
+        if (chunk !== undefined && chunk !== null) {
+          chunks.push(
+            Buffer.isBuffer(chunk)
+              ? chunk
+              : Buffer.from(String(chunk), typeof encoding === 'string' ? (encoding as BufferEncoding) : 'utf8')
+          );
+        }
+
+        if (res.statusCode === 304 || chunks.length === 0) {
+          return origEnd(undefined, cb);
+        }
+
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const patched = raw
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            'transport.connect = async () => {}; transport.disconnect = async () => {}; transport.send = async () => {}; transport.connect(createHMRHandler(handleMessage));'
+          )
+          .replace('console.debug("[vite] connecting...");', 'console.debug("[vite] HMR disabled.");');
+
+        const buf = Buffer.from(patched, 'utf8');
+        if (!res.headersSent) {
+          res.setHeader('Content-Length', buf.length);
+        }
+        return origEnd(buf, cb);
+      }) as typeof res.end;
+
+      next();
+    });
+
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch((err) => next(err));
+    });
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    const STATIC_MIME: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+    const compressedStaticCache = new Map<
+      string,
+      { mtimeMs: number; etag: string; br: Buffer; gzip: Buffer }
+    >();
+
+    // Cached Brotli / Gzip static bundle delivery (cuts 3G/4G/5G JS/CSS download size by ~75–80%)
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+      const useBr = acceptEnc.includes('br');
+      const useGzip = !useBr && acceptEnc.includes('gzip');
+      if (!useBr && !useGzip) return next();
+
+      const rawPath = req.path === '/' ? '/index.html' : req.path;
+      const ext = path.extname(rawPath).toLowerCase();
+      const mime = STATIC_MIME[ext];
+      if (!mime) return next();
+
+      const resolved = path.resolve(distPath, `.${rawPath}`);
+      if (!resolved.startsWith(distPath + path.sep)) return next();
+
+      try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile() || stat.size < 1024) return next();
+
+        let entry = compressedStaticCache.get(resolved);
+        if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+          const rawBuf = fs.readFileSync(resolved);
+          const etag = `W/"${crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16)}"`;
+          const br = zlib.brotliCompressSync(rawBuf, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+          });
+          const gzip = zlib.gzipSync(rawBuf, { level: 6 });
+          if (compressedStaticCache.size >= 64) {
+            const firstKey = compressedStaticCache.keys().next().value;
+            if (firstKey) compressedStaticCache.delete(firstKey);
+          }
+          entry = { mtimeMs: stat.mtimeMs, etag, br, gzip };
+          compressedStaticCache.set(resolved, entry);
+        }
+
+        const isUnversionedShell =
+          rawPath.endsWith('index.html') ||
+          rawPath.endsWith('sw.js') ||
+          rawPath.endsWith('registerSW.js') ||
+          rawPath.endsWith('manifest.webmanifest');
+        const isImmutableAsset = rawPath.startsWith('/assets/');
+        res.setHeader(
+          'Cache-Control',
+          isUnversionedShell
+            ? 'no-cache, no-store, must-revalidate'
+            : isImmutableAsset
+            ? 'public, max-age=31536000, immutable'
+            : 'public, max-age=604800'
+        );
+        res.setHeader('ETag', entry.etag);
+        res.setHeader('Vary', 'Accept-Encoding');
+
+        if (req.headers['if-none-match'] === entry.etag) {
+          return res.status(304).end();
+        }
+
+        const outBuf = useBr ? entry.br : entry.gzip;
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Encoding', useBr ? 'br' : 'gzip');
+        res.setHeader('Content-Length', outBuf.length);
+        if (req.method === 'HEAD') {
+          return res.status(200).end();
+        }
+        return res.status(200).end(outBuf);
+      } catch {
+        return next();
+      }
+    });
+
+    app.use(
+      express.static(distPath, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (req.path.toLowerCase().startsWith('/admin')) {
+        res.setHeader('X-Robots-Tag', 'noindex, no-follow');
+      }
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  // Global Express error handler (malformed JSON, unexpected runtime errors)
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({
+        success: false,
+        errorCode: 'INVALID_JSON',
+        error: 'Malformed JSON request payload.',
+      });
+      return;
+    }
+    console.error('[ExpressError]', err?.message || err);
+    res.status(err?.statusCode || 500).json({
+      success: false,
+      errorCode: 'INTERNAL_SERVER_ERROR',
+      error: 'An unexpected server error occurred. Please try again.',
+    });
+  });
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
+  });
+  // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  httpServer.on('error', (err: any) => {
+    console.error('[Server] HTTP listen error:', err?.message || err);
+    if (err?.code === 'EADDRINUSE') {
+      process.exit(1);
+    }
+  });
+}
+
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[Process] Unhandled promise rejection:', reason?.message || reason);
+});
+
+process.on('uncaughtException', (err: any) => {
+  console.error('[Process] Uncaught exception:', err?.message || err);
+  if (err?.code === 'EADDRINUSE') {
+    process.exit(1);
+  }
+});
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});
