@@ -208,8 +208,8 @@ export const AdminAndroidAppPanel: React.FC<AdminAndroidAppPanelProps> = ({
     onConfirm({
       title: nextPublish ? `Publish APK v${rel.versionName}?` : `Unpublish APK v${rel.versionName}?`,
       message: nextPublish
-        ? `Publishing v${rel.versionName} will verify file integrity and make it immediately available for download on the Subscriber Login Page. Any previously published version will be unpublished automatically.`
-        : `Unpublishing v${rel.versionName} will immediately stop APK downloads on the Subscriber Login Page until another version is published.`,
+        ? `Publishing v${rel.versionName} will verify file integrity and make it immediately available for download on the Subscriber Page and Login Page. Any previously published version will be unpublished automatically.`
+        : `Unpublishing v${rel.versionName} will immediately stop APK downloads on the Subscriber Page and Login Page until another version is published.`,
       confirmLabel: nextPublish ? 'Publish Now' : 'Unpublish',
       tone: nextPublish ? 'primary' : 'warning',
       onConfirm: async () => {
@@ -337,7 +337,7 @@ export const AdminAndroidAppPanel: React.FC<AdminAndroidAppPanelProps> = ({
           <h2 className="font-display text-lg font-bold text-white">Android App Management</h2>
           <p className="text-xs text-slate-400 mt-0.5">
             Upload, verify, publish, and manage the official Profit Bull Android APK served on the
-            Subscriber Login Page.
+            Subscriber Page and Login Page.
           </p>
         </div>
         <button

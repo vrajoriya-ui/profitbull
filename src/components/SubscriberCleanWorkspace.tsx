@@ -57,6 +57,9 @@ const SensexOptionsDashboard = lazy(() =>
 const HighVolumeOptionsPanel = lazy(() =>
   import('./HighVolumeOptionsPanel').then((m) => ({ default: m.HighVolumeOptionsPanel }))
 );
+const AndroidAppDownloadCard = lazy(() =>
+  import('./AndroidAppDownloadCard').then((m) => ({ default: m.AndroidAppDownloadCard }))
+);
 
 const PanelLoadingFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
@@ -1730,6 +1733,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </div>
               )}
             </section>
+
+            {/* Download Profit Bull Android App (Available directly on Subscriber Dashboard) */}
+            <Suspense fallback={<PanelLoadingFallback />}>
+              <AndroidAppDownloadCard variant="subscriber" />
+            </Suspense>
           </div>
         )}
 
@@ -2014,6 +2022,10 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 onLogout={onLogout}
                 onOpenScanner={closeAccountDrawer}
               />
+            </Suspense>
+
+            <Suspense fallback={<PanelLoadingFallback />}>
+              <AndroidAppDownloadCard variant="subscriber" />
             </Suspense>
 
             <div className="flex items-center justify-end gap-4 pt-2 border-t border-slate-800/70 text-[11px] text-slate-500">

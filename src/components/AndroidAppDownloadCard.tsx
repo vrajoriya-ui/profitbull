@@ -23,7 +23,14 @@ function formatReleaseDate(iso: string | null | undefined): string {
   });
 }
 
-export const AndroidAppDownloadCard: React.FC = () => {
+interface AndroidAppDownloadCardProps {
+  variant?: 'login' | 'subscriber';
+}
+
+export const AndroidAppDownloadCard: React.FC<AndroidAppDownloadCardProps> = ({
+  variant = 'login',
+}) => {
+  const isSubscriberPage = variant === 'subscriber';
   const [apkInfo, setApkInfo] = useState<PublicAndroidApkSummary | null>(null);
   const [loadingInfo, setLoadingInfo] = useState<boolean>(true);
   const [checkingAgain, setCheckingAgain] = useState<boolean>(false);
@@ -162,7 +169,11 @@ export const AndroidAppDownloadCard: React.FC = () => {
   return (
     <section
       aria-label="Download Profit Bull Android App"
-      className="mt-5 rounded-2xl bg-[#0B1221] border border-slate-800/90 shadow-[0_14px_36px_-14px_rgba(0,0,0,0.65)] overflow-hidden pb-fade-in"
+      className={
+        isSubscriberPage
+          ? 'rounded-xl bg-[#0D1322] border border-slate-800/80 overflow-hidden pb-fade-in'
+          : 'mt-5 rounded-2xl bg-[#0B1221] border border-slate-800/90 shadow-[0_14px_36px_-14px_rgba(0,0,0,0.65)] overflow-hidden pb-fade-in'
+      }
     >
       <div className="p-5 sm:p-6">
         {/* Top Row: Profit Bull Logo + App Title */}
@@ -170,17 +181,28 @@ export const AndroidAppDownloadCard: React.FC = () => {
           <ProfitBullLogo variant="mark" size="md" />
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
-              <Smartphone size={13} aria-hidden="true" />
-              <span>Official Android App</span>
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs font-medium text-emerald-400">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <Smartphone size={13} aria-hidden="true" />
+                <span>Official Mobile App</span>
+              </span>
+              {apkInfo?.packageName && (
+                <span className="font-mono text-[11px] text-slate-400 truncate">
+                  · {apkInfo.packageName}
+                </span>
+              )}
             </div>
             <h2 className="font-display text-base font-bold text-white leading-snug mt-0.5">
-              PROFIT <span className="text-orange-400">BULL</span> for Android
+              PROFIT <span className="text-amber-400">BULL</span> for Android
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              {hasPublishedApk
+              {isSubscriberPage
+                ? hasPublishedApk
+                  ? 'Download the latest verified Profit Bull APK directly to your Android phone.'
+                  : 'Install Profit Bull on your phone for one-tap access to live signals and positions.'
+                : hasPublishedApk
                 ? 'Direct download of the latest approved APK. No login required.'
-                : 'Install Profit Bull directly on your Android phone. No login required.'}
+                : 'Install Profit Bull directly on your phone as a full-screen mobile app.'}
             </p>
           </div>
         </div>
@@ -188,35 +210,42 @@ export const AndroidAppDownloadCard: React.FC = () => {
         {/* Version, Size & Release Date Metadata Strip (shown when signed APK is published) */}
         {loadingInfo ? (
           <div className="mt-4 py-2.5 px-3.5 rounded-xl bg-[#0F182B] border border-slate-800 text-xs text-slate-400 flex items-center gap-2">
-            <RefreshCw size={13} className="animate-spin text-orange-400" />
+            <RefreshCw size={13} className="animate-spin text-amber-400" />
             <span>Checking latest approved Android APK...</span>
           </div>
         ) : hasPublishedApk && apkInfo ? (
-          <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-[#0F182B] border border-slate-800/80 px-3.5 py-2.5 text-center">
-            <div>
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Version
+          <div className="mt-4 space-y-2.5">
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#0F182B] border border-slate-800/80 px-3.5 py-2.5 text-center">
+              <div>
+                <div className="text-[11px] font-medium text-slate-400">Version</div>
+                <div className="text-xs sm:text-[13px] font-bold text-white font-mono tabular-nums mt-0.5">
+                  v{apkInfo.versionName}
+                </div>
               </div>
-              <div className="text-xs sm:text-[13px] font-bold text-white font-mono tabular-nums mt-0.5">
-                v{apkInfo.versionName}
+              <div className="border-x border-slate-800 px-1">
+                <div className="text-[11px] font-medium text-slate-400">File Size</div>
+                <div className="text-xs sm:text-[13px] font-bold text-white font-mono tabular-nums mt-0.5">
+                  {apkInfo.fileSizeFormatted || '—'}
+                </div>
               </div>
-            </div>
-            <div className="border-x border-slate-800 px-1">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                File Size
-              </div>
-              <div className="text-xs sm:text-[13px] font-bold text-white font-mono tabular-nums mt-0.5">
-                {apkInfo.fileSizeFormatted || '—'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Released
-              </div>
-              <div className="text-xs sm:text-[13px] font-bold text-white tabular-nums mt-0.5">
-                {formatReleaseDate(apkInfo.releaseDate)}
+              <div>
+                <div className="text-[11px] font-medium text-slate-400">Released</div>
+                <div className="text-xs sm:text-[13px] font-bold text-white tabular-nums mt-0.5">
+                  {formatReleaseDate(apkInfo.releaseDate)}
+                </div>
               </div>
             </div>
+            {apkInfo.releaseNotes && (
+              <p className="text-xs text-slate-300 leading-relaxed px-0.5">
+                <span className="font-semibold text-slate-200">What&apos;s new: </span>
+                {apkInfo.releaseNotes}
+              </p>
+            )}
+            {apkInfo.sha256Checksum && (
+              <div className="text-[11px] text-slate-400 font-mono truncate px-0.5">
+                SHA-256: {apkInfo.sha256Checksum.slice(0, 16)}…{apkInfo.sha256Checksum.slice(-8)}
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -237,7 +266,7 @@ export const AndroidAppDownloadCard: React.FC = () => {
               ) : (
                 <>
                   <Download size={17} />
-                  <span>Download Android App</span>
+                  <span>Download Android App (.apk)</span>
                 </>
               )}
             </button>
@@ -268,9 +297,9 @@ export const AndroidAppDownloadCard: React.FC = () => {
           ) : (
             <div className="rounded-xl bg-[#0F182B] border border-slate-800 px-4 py-3 flex items-center justify-between gap-3">
               <div className="text-xs text-slate-300 leading-relaxed">
-                <span className="font-semibold text-white">APK Package Pending Upload</span>
+                <span className="font-semibold text-white">Direct Mobile App Ready</span>
                 <span className="block text-[11px] text-slate-400 mt-0.5">
-                  Admin has not uploaded a signed .apk yet. You can still install Profit Bull immediately using the steps below.
+                  Follow the quick steps below to install Profit Bull on your home screen. Signed APK downloads activate automatically once published in Admin Console → Android App.
                 </span>
               </div>
               <button
@@ -279,8 +308,8 @@ export const AndroidAppDownloadCard: React.FC = () => {
                 disabled={checkingAgain}
                 className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors"
               >
-                <RefreshCw size={12} className={checkingAgain ? 'animate-spin text-orange-400' : ''} />
-                <span>Refresh</span>
+                <RefreshCw size={12} className={checkingAgain ? 'animate-spin text-amber-400' : ''} />
+                <span>Check APK</span>
               </button>
             </div>
           )}

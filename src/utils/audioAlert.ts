@@ -295,7 +295,7 @@ class SoundAlertManager {
       try {
         new Notification(title, {
           body,
-          icon: '/favicon.ico',
+          icon: '/profitbull-logo.png',
         });
       } catch (err) {
         console.warn('Notification dispatch error:', err);
