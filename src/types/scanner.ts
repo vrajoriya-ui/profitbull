@@ -1437,6 +1437,581 @@ export interface AngelBookSnapshot {
   };
 }
 
+// ============================================================================
+// BSE SENSEX OPTIONS TRADING SEGMENT TYPES
+// ============================================================================
+
+export type SensexOptionDirectionMode = 'BOTH' | 'CE_ONLY' | 'PE_ONLY';
+export type SensexStrikePreference = 'ATM' | 'ITM' | 'OTM';
+export type SensexOrderType = 'MARKET' | 'LIMIT';
+export type SensexExecutionMode = 'PAPER_TRADING' | 'LIVE';
+export type SensexSignalAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
+export type SensexExpiryKind = 'WEEKLY' | 'MONTHLY';
+
+export interface SensexExpiryInfo {
+  expiryRaw: string; // e.g. "28NOV2026"
+  expiryIso: string; // YYYY-MM-DD
+  expiryLabel: string; // e.g. "28 Nov (Weekly)"
+  kind: SensexExpiryKind;
+  daysToExpiry: number;
+  contractCount: number;
+}
+
+export interface SensexOptionContract {
+  exchange: 'BFO';
+  tradingsymbol: string;
+  symboltoken: string;
+  underlying: 'SENSEX';
+  strike: number;
+  optionType: 'CE' | 'PE';
+  expiryRaw: string;
+  expiryIso: string;
+  expiryKind: SensexExpiryKind;
+  lotSize: number;
+  tickSize: number;
+  freezeQty: number;
+  moneyness: 'ATM' | 'ITM' | 'OTM';
+  verifiedFromScripMaster: boolean;
+}
+
+export interface SensexOptionQuote {
+  contract: SensexOptionContract;
+  ltp: number;
+  open: number;
+  high: number;
+  low: number;
+  prevClose: number;
+  changePct: number;
+  premiumMove1mPct: number;
+  premiumMove5mPct: number;
+  volume: number;
+  volumeSpikeRatio: number;
+  openInterest: number;
+  oiChangePct: number;
+  bidPrice: number;
+  askPrice: number;
+  bidQty: number;
+  askQty: number;
+  spreadPct: number;
+  dataSource: 'ANGEL_SMARTAPI_BFO' | 'ESTIMATED_FALLBACK';
+  updatedAt: string;
+}
+
+export interface SensexOptionChainRow {
+  strike: number;
+  moneynessCe: 'ATM' | 'ITM' | 'OTM';
+  moneynessPe: 'ATM' | 'ITM' | 'OTM';
+  isAtm: boolean;
+  ce: SensexOptionQuote | null;
+  pe: SensexOptionQuote | null;
+}
+
+export interface SensexScannerSignal {
+  signalId: string;
+  action: SensexSignalAction;
+  optionType: 'CE' | 'PE';
+  strike: number;
+  moneyness: 'ATM' | 'ITM' | 'OTM';
+  tradingsymbol: string;
+  symboltoken: string;
+  exchange: 'BFO';
+  expiryRaw: string;
+  expiryKind: SensexExpiryKind;
+  lotSize: number;
+  spotPrice: number;
+  currentPremium: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  riskPerTradeInr: number;
+  suggestedLots: number;
+  quantity: number;
+  riskRewardRatio: number;
+  volume: number;
+  openInterest: number;
+  oiChangePct: number;
+  bidPrice: number;
+  askPrice: number;
+  spreadPct: number;
+  premiumMove1mPct: number;
+  premiumMove5mPct: number;
+  candle1mConfirmed: boolean;
+  candle5mConfirmed: boolean;
+  liquidityPassed: boolean;
+  spreadPassed: boolean;
+  oiPassed: boolean;
+  momentumScore: number;
+  confidenceLabel: 'HIGH' | 'MODERATE' | 'LOW';
+  qualified: boolean;
+  reasons: string[];
+  rejectionReasons: string[];
+  dataSource: 'ANGEL_SMARTAPI_BFO' | 'ESTIMATED_FALLBACK';
+  verifiedFromScripMaster: boolean;
+  generatedAt: string;
+}
+
+export interface SensexAdminConfig {
+  enabled: boolean;
+  directionMode: SensexOptionDirectionMode;
+  strikePreference: SensexStrikePreference;
+  lotQuantity: number;
+  useRiskBasedLots: boolean;
+  riskPerTradeInr: number;
+  riskRewardRatio: number;
+  stopLossPct: number;
+  targetPct: number;
+  trailingStopLossEnabled: boolean;
+  trailingTriggerPct: number;
+  trailingStepPct: number;
+  maxDailyLossInr: number;
+  maxDailyTrades: number;
+  maxOpenPositions: number;
+  tradingStartTime: string; // HH:MM IST e.g. "09:20"
+  tradingEndTime: string; // HH:MM IST e.g. "15:00"
+  mandatorySquareOffTime: string; // HH:MM IST e.g. "15:15"
+  orderType: SensexOrderType;
+  autoTradingEnabled: boolean;
+  executionMode: SensexExecutionMode;
+  paperValidationPassed: boolean;
+  paperValidatedAt: string | null;
+  liveModeAuthorized: boolean;
+  liveModeAuthorizedBy: string | null;
+  liveModeAuthorizedAt: string | null;
+  minVolume: number;
+  minOpenInterest: number;
+  maxSpreadPct: number;
+  preferredExpiryKind: 'NEAREST' | 'WEEKLY' | 'MONTHLY';
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface SensexTradeRecord {
+  id: string;
+  subscriberId: string;
+  subscriberEmail: string;
+  subscriberName: string;
+  tradeDate: string; // YYYY-MM-DD IST
+  executionMode: SensexExecutionMode;
+  exchange: 'BFO';
+  tradingsymbol: string;
+  symboltoken: string;
+  optionType: 'CE' | 'PE';
+  strike: number;
+  moneyness: 'ATM' | 'ITM' | 'OTM';
+  expiryRaw: string;
+  expiryKind: SensexExpiryKind;
+  side: 'BUY';
+  orderType: SensexOrderType;
+  lots: number;
+  lotSize: number;
+  quantity: number;
+  entryPrice: number;
+  currentPremium: number;
+  exitPrice: number | null;
+  stopLossPrice: number;
+  initialStopLossPrice: number;
+  targetPrice: number;
+  highestPremiumSeen: number;
+  trailingSlActive: boolean;
+  riskPerTradeInr: number;
+  riskRewardRatio: number;
+  grossPnl: number;
+  chargesInr: number;
+  netPnl: number;
+  pnlPercent: number;
+  status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAILING_SL_HIT' | 'SQUARED_OFF' | 'MANUAL_EXIT' | 'REJECTED';
+  orderStatus: 'PAPER_FILLED' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED' | 'EXIT_CONFIRMED';
+  brokerOrderId: string | null;
+  exitBrokerOrderId: string | null;
+  signalId: string | null;
+  entryTime: string;
+  exitTime: string | null;
+  exitReason: string | null;
+  notes: string | null;
+}
+
+export interface SensexBacktestTradeItem {
+  timestamp: string;
+  optionType: 'CE' | 'PE';
+  strike: number;
+  entryPremium: number;
+  exitPremium: number;
+  stopLoss: number;
+  target: number;
+  lots: number;
+  quantity: number;
+  outcome: 'TARGET_HIT' | 'SL_HIT' | 'TRAILING_SL' | 'EOD_SQUARE_OFF';
+  grossPnl: number;
+  chargesInr: number;
+  netPnl: number;
+}
+
+export interface SensexBacktestResult {
+  runAt: string;
+  source: string;
+  candlesAnalyzed: number;
+  spotRange: { low: number; high: number; start: number; end: number };
+  lotSize: number;
+  riskPerTradeInr: number;
+  riskRewardRatio: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRatePct: number;
+  netPnl: number;
+  maxDrawdownInr: number;
+  profitFactor: number;
+  trades: SensexBacktestTradeItem[];
+}
+
+export interface SensexAuditLogEntry {
+  id: string;
+  createdAt: string;
+  actorEmail: string;
+  subscriberId: string | null;
+  eventType: string;
+  executionMode: SensexExecutionMode;
+  tradingsymbol: string | null;
+  orderId: string | null;
+  status: 'OK' | 'BLOCKED' | 'ERROR';
+  detail: string;
+}
+
+export interface SensexDashboardData {
+  segmentName: 'SENSEX OPTIONS';
+  exchange: 'BSE / BFO';
+  istDate: string;
+  istTime: string;
+  marketOpen: boolean;
+  withinTradingWindow: boolean;
+  pastSquareOffTime: boolean;
+  refreshIntervalSeconds: number;
+  lastRefreshedAt: string;
+  nextRefreshAt: string;
+  indexQuote: {
+    symbol: 'SENSEX';
+    symboltoken: '99919000';
+    ltp: number;
+    open: number;
+    high: number;
+    low: number;
+    prevClose: number;
+    change: number;
+    changePercent: number;
+    atmStrike: number;
+    strikeStep: number;
+    trend1m: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+    trend5m: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+    momentum1mPct: number;
+    momentum5mPct: number;
+    dataSource: 'ANGEL_SMARTAPI_BSE' | 'YAHOO_BSESN' | 'FALLBACK_REF';
+    updatedAt: string;
+  };
+  contractMaster: {
+    loaded: boolean;
+    verifiedBfoContracts: number;
+    activeLotSize: number;
+    strikeStep: number;
+    selectedExpiry: SensexExpiryInfo | null;
+    availableExpiries: SensexExpiryInfo[];
+    lastLoadedAt: string | null;
+    error: string | null;
+  };
+  config: SensexAdminConfig;
+  liveSafety: {
+    staticIpVerified: boolean;
+    brokerAuthenticated: boolean;
+    paperValidationPassed: boolean;
+    liveModeAuthorized: boolean;
+    canPlaceLiveOrders: boolean;
+    blockingReasons: string[];
+  };
+  scanner: {
+    buyCeSignals: SensexScannerSignal[];
+    buyPeSignals: SensexScannerSignal[];
+    noTradeSignals: SensexScannerSignal[];
+    totalScanned: number;
+  };
+  optionChain: SensexOptionChainRow[];
+  summary: {
+    openPositionsCount: number;
+    todayTradesCount: number;
+    remainingTrades: number;
+    realizedPnl: number;
+    unrealizedPnl: number;
+    liveNetPnl: number;
+    winningTrades: number;
+    losingTrades: number;
+    dailyLossLimitReached: boolean;
+    dailyTradeLimitReached: boolean;
+    tradingBlockedReason: string | null;
+  };
+  openPositions: SensexTradeRecord[];
+  todayTrades: SensexTradeRecord[];
+  recentHistory: SensexTradeRecord[];
+  lastBacktest: SensexBacktestResult | null;
+}
+
+// ============================================================================
+// ADMIN CONSOLE: MANUAL STATIC OUTBOUND IP MANAGEMENT & GOOGLE CLOUD NAT
+// ============================================================================
+
+export type StaticIpTrafficLight = 'GREEN' | 'YELLOW' | 'RED';
+
+export type StaticIpConfigStatusCode =
+  | 'CONNECTED_VERIFIED'
+  | 'UPDATE_PENDING'
+  | 'CONNECTION_FAILED'
+  | 'UNCONFIGURED';
+
+export interface StaticIpHistoryRecord {
+  id: string;
+  createdAt: string;
+  actorEmail: string;
+  actorRole: 'SUPER_ADMIN' | 'ADMIN';
+  actionType:
+    | 'UPDATE_IP'
+    | 'ROLLBACK_IP'
+    | 'AUTO_ROLLBACK'
+    | 'TEST_CONNECTION'
+    | 'INFRA_SYNC';
+  previousIp: string | null;
+  requestedIp: string | null;
+  verifiedOutgoingIp: string | null;
+  status: 'VERIFIED' | 'FAILED_ROLLED_BACK' | 'FAILED' | 'PENDING';
+  gcpInfraSynced: boolean;
+  gcpOperationName: string | null;
+  reason: string | null;
+  detail: string;
+}
+
+export interface GcpStaticIpInfraStatus {
+  gcpApiConfigured: boolean;
+  authMode: 'CLOUD_RUN_METADATA_ADC' | 'SERVICE_ACCOUNT_ENV' | 'MANUAL_INFRA_ONLY';
+  projectId: string | null;
+  region: string;
+  cloudRunService: string | null;
+  cloudRunRevision: string | null;
+  vpcNetwork: string | null;
+  vpcSubnet: string | null;
+  vpcConnector: string | null;
+  vpcEgressMode: string;
+  routingMode: 'DIRECT_VPC_EGRESS' | 'SERVERLESS_VPC_CONNECTOR' | 'STATIC_PROXY' | 'UNCONFIGURED';
+  cloudRouterName: string | null;
+  cloudNatName: string | null;
+  cloudNatAllocationMode: 'MANUAL_ONLY' | 'AUTO_ONLY' | 'UNCONFIGURED';
+  reservedAddressName: string | null;
+  cloudNatLight: StaticIpTrafficLight;
+  cloudNatStatusLabel: string;
+  liveGcpNatIps: string[];
+  lastInfraCheckAt: string | null;
+  infraCheckNote: string;
+}
+
+export interface StaticIpManagementOverview {
+  isSuperAdmin: boolean;
+  updateInProgress: boolean;
+  currentStaticIp: string | null;
+  previousStaticIp: string | null;
+  actualOutgoingIp: string | null;
+  ipSource: 'ADMIN_DB' | 'ENV' | 'UNCONFIGURED';
+  probeSource: string | null;
+  ipConfigStatus: StaticIpConfigStatusCode;
+  ipConfigLight: StaticIpTrafficLight;
+  ipConfigStatusLabel: string;
+  cloudNatStatus: GcpStaticIpInfraStatus;
+  backendConnectionLight: StaticIpTrafficLight;
+  backendConnectionLabel: string;
+  angelApiLight: StaticIpTrafficLight;
+  angelApiStatusLabel: string;
+  angelApiReachable: boolean;
+  angelApiAuthenticated: boolean;
+  angelApiLatencyMs: number | null;
+  liveOrdersBlocked: boolean;
+  ipMismatchErrorDetails: string | null;
+  lastIpUpdateAt: string | null;
+  lastIpUpdateBy: string | null;
+  lastVerificationAt: string | null;
+  canRollback: boolean;
+  rollbackTargetIp: string | null;
+  history: StaticIpHistoryRecord[];
+}
+
+export interface StaticIpUpdateResponse {
+  success: boolean;
+  status: 'VERIFIED' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
+  message: string;
+  rolledBack: boolean;
+  previousStaticIp: string | null;
+  activeStaticIp: string | null;
+  measuredOutgoingIp: string | null;
+  gcpInfraSynced: boolean;
+  overview: StaticIpManagementOverview;
+}
+
+// ============================================================================
+// HIGH VOLUME OPTIONS TRADING & STRIKE PREMIUM-WISE TRAILING SL
+// ============================================================================
+
+export type HighVolumeOptionAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
+
+export interface NseOptionChainStrikeData {
+  symbol: string;
+  expiryDate: string;
+  strikePrice: number;
+  optionType: 'CE' | 'PE';
+  tradingsymbol: string;
+  symboltoken: string | null;
+  lotSize: number;
+  ltp: number;
+  change: number;
+  changePercent: number;
+  volume: number;
+  openInterest: number;
+  changeInOpenInterest: number;
+  pchangeInOpenInterest: number;
+  bidPrice: number;
+  askPrice: number;
+  bidQty: number;
+  askQty: number;
+  impliedVolatility: number;
+}
+
+export interface NseOptionChainSnapshot {
+  symbol: string;
+  isIndex: boolean;
+  spotPrice: number;
+  spotChange: number;
+  spotChangePercent: number;
+  expiryDates: string[];
+  activeExpiry: string | null;
+  timestamp: string;
+  fetchedAt: string;
+  source: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  liveDataAvailable: boolean;
+  error: string | null;
+  strikes: NseOptionChainStrikeData[];
+}
+
+export interface HighVolumeOptionSignal {
+  signalId: string;
+  symbol: string;
+  isIndex: boolean;
+  action: HighVolumeOptionAction;
+  optionType: 'CE' | 'PE' | null;
+  strikePrice: number | null;
+  expiryDate: string | null;
+  tradingsymbol: string | null;
+  symboltoken: string | null;
+  lotSize: number;
+  spotPrice: number;
+  spotChangePercent: number;
+  spotDirection: 'RISING' | 'FALLING' | 'RANGE_BOUND';
+  entryPrice: number;
+  premiumChangePercent: number;
+  volume: number;
+  averageChainVolume: number;
+  volumeSurgeRatio: number;
+  openInterest: number;
+  oiChange: number;
+  oiChangePercent: number;
+  bidPrice: number;
+  askPrice: number;
+  spreadPercent: number;
+  liquidityScore: number;
+  strengthScore: number;
+  trailingSlPoints: number;
+  trailingSlTierLabel: string;
+  initialStopLoss: number;
+  dataSource: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  confirmed: boolean;
+  rejectionReasons: string[];
+  confirmationNotes: string[];
+  scannedAt: string;
+}
+
+export interface HighVolumeOptionPosition {
+  id: string;
+  subscriberId: string;
+  subscriberEmail: string;
+  tradeDate: string;
+  executionMode: 'PAPER_TRADING' | 'LIVE';
+  symbol: string;
+  tradingsymbol: string;
+  symboltoken: string | null;
+  exchange: 'NFO';
+  optionType: 'CE' | 'PE';
+  strikePrice: number;
+  expiryDate: string;
+  lots: number;
+  lotSize: number;
+  quantity: number;
+  volumeAtEntry: number;
+  oiAtEntry: number;
+  oiChangePctAtEntry: number;
+  entryPrice: number;
+  currentPremium: number;
+  highestPremium: number;
+  trailingSlPoints: number;
+  trailingSlTierLabel: string;
+  initialStopLoss: number;
+  activeTrailingSl: number;
+  slRaisedCount: number;
+  grossPnl: number;
+  netPnl: number;
+  pnlPercent: number;
+  status: 'OPEN' | 'TRAILING_SL_EXIT' | 'MANUAL_EXIT' | 'SQUARED_OFF' | 'REJECTED';
+  orderStatus: 'PAPER_FILLED' | 'CONFIRMED' | 'PENDING_VERIFICATION' | 'REJECTED' | 'EXIT_CONFIRMED';
+  brokerOrderId: string | null;
+  exitBrokerOrderId: string | null;
+  entryTime: string;
+  exitTime: string | null;
+  exitPrice: number | null;
+  exitReason: string | null;
+}
+
+export interface HighVolumeOptionsConfig {
+  enabled: boolean;
+  autoExecuteEnabled: boolean;
+  executionMode: 'PAPER_TRADING' | 'LIVE';
+  minVolumeSurgeRatio: number;
+  minVolumeContracts: number;
+  minOiChangePercent: number;
+  minSpotMovePercent: number;
+  minPremiumMomentumPercent: number;
+  maxSpreadPercent: number;
+  defaultLots: number;
+  maxOpenPositions: number;
+  maxDailyTrades: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface HighVolumeOptionsDashboardData {
+  liveDataAvailable: boolean;
+  liveDataSourceUrl: 'https://www.nseindia.in/option-chain';
+  activeDataProvider: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  liveDataStatusMessage: string;
+  lastRefreshedAt: string | null;
+  istTime: string;
+  config: HighVolumeOptionsConfig;
+  trailingSlTable: Array<{ label: string; points: number }>;
+  qualifiedSignals: HighVolumeOptionSignal[];
+  noTradeSignals: HighVolumeOptionSignal[];
+  openPositions: HighVolumeOptionPosition[];
+  closedToday: HighVolumeOptionPosition[];
+  summary: {
+    qualifiedCount: number;
+    buyCeCount: number;
+    buyPeCount: number;
+    noTradeCount: number;
+    openPositionsCount: number;
+    todayTradesCount: number;
+    liveNetPnl: number;
+  };
+}
+
+
 
 
 

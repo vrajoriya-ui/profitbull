@@ -1,8 +1,47 @@
 import crypto from 'crypto';
+import dns from 'dns';
 import http from 'http';
 import https from 'https';
 import os from 'os';
 import tls from 'tls';
+
+const ipv4DnsLookup: typeof dns.lookup = ((
+  hostname: string,
+  options: any,
+  callback: any
+) => {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts =
+    typeof options === 'object' && options !== null
+      ? { ...options, family: 4, all: Boolean(options.all) }
+      : { family: 4 };
+  return dns.lookup(hostname, opts, cb);
+}) as typeof dns.lookup;
+
+const IPV4_HTTPS_AGENT = new https.Agent({
+  keepAlive: false,
+  lookup: ipv4DnsLookup,
+});
+
+function describeOutboundNetworkError(err: any, timeoutMs: number): string {
+  if (!err) return 'unknown network error';
+  const name = String(err?.name || '');
+  const code = err?.cause?.code || err?.code;
+  const msg = String(err?.cause?.message || err?.message || '').trim();
+  if (name === 'AbortError' || name === 'TimeoutError' || code === 20 || code === 'ETIMEDOUT' || /timed out|aborted/i.test(msg)) {
+    return `TIMEOUT after ${timeoutMs}ms`;
+  }
+  if (typeof code === 'string' && code.length > 0) {
+    if (/^(ENOTFOUND|EAI_AGAIN|EAI_NONAME|SERVFAIL)$/.test(code)) {
+      return `DNS ${code}${msg ? ` (${msg})` : ''}`;
+    }
+    if (/^(CERT_|ERR_TLS_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED|HOSTNAME_MISMATCH)/.test(code)) {
+      return `TLS ${code}${msg ? ` (${msg})` : ''}`;
+    }
+    return `${code}${msg && !msg.includes(code) ? ` (${msg})` : ''}`;
+  }
+  return msg || 'network request failed';
+}
 import {
   AngelApiConnectivityStatus,
   AngelApiErrorLogEntry,
@@ -35,6 +74,8 @@ export const ANGEL_SYMBOL_TOKENS: Record<string, { symboltoken: string; tradings
   'NIFTY 50': { symboltoken: '99926000', tradingsymbol: 'NIFTY' },
   BANKNIFTY: { symboltoken: '99926009', tradingsymbol: 'BANKNIFTY' },
   'BANK NIFTY': { symboltoken: '99926009', tradingsymbol: 'BANKNIFTY' },
+  SENSEX: { symboltoken: '99919000', tradingsymbol: 'SENSEX' },
+  'BSE SENSEX': { symboltoken: '99919000', tradingsymbol: 'SENSEX' },
   RELIANCE: { symboltoken: '2885', tradingsymbol: 'RELIANCE-EQ' },
   HDFCBANK: { symboltoken: '1333', tradingsymbol: 'HDFCBANK-EQ' },
   ICICIBANK: { symboltoken: '4963', tradingsymbol: 'ICICIBANK-EQ' },
@@ -107,6 +148,8 @@ const SMARTAPI_LTP_DATA_URL =
   'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getLtpData';
 const SMARTAPI_MARKET_QUOTE_URL =
   'https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/';
+const SMARTAPI_HISTORICAL_CANDLE_URL =
+  'https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData';
 const SMARTAPI_SEARCH_SCRIP_URL =
   'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/searchScrip';
 const SMARTAPI_SCRIP_MASTER_URL =
@@ -439,6 +482,9 @@ export class AngelBrokerService {
   // 3) MCX Commodity options ("CRUDEOIL|6100|CE") and futures ("CRUDEOIL") -> nearest-first contracts
   private mcxOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
   private mcxFutureIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  // 3b) BSE F&O (BFO) Index Options ("SENSEX|80500|CE") -> nearest-first official contracts
+  private bfoOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  private bfoSensexContracts: ScripMasterOptionEntry[] = [];
   // 4) NSE equity symbol ("RELIANCE" or "RELIANCE-EQ") -> { token, symbol }
   private nseEqBySymbol: Map<string, { token: string; symbol: string }> = new Map();
   private scripMasterLoadedAt: number = 0;
@@ -726,6 +772,8 @@ export class AngelBrokerService {
   }
 
   private getValidatedProxyUrl(): URL | null {
+    const envStaticProxy = this.parseAndValidateProxyUrl(process.env.STATIC_IP_PROXY_URL || '');
+    if (envStaticProxy) return envStaticProxy;
     if (this.persistedProxyUrl) {
       const parsedDb = this.parseAndValidateProxyUrl(this.persistedProxyUrl);
       if (parsedDb) return parsedDb;
@@ -734,6 +782,9 @@ export class AngelBrokerService {
   }
 
   private getStaticProxySource(): 'ADMIN_DB' | 'ENV' | null {
+    if (this.parseAndValidateProxyUrl(process.env.STATIC_IP_PROXY_URL || '')) {
+      return 'ENV';
+    }
     if (this.persistedProxyUrl && this.parseAndValidateProxyUrl(this.persistedProxyUrl)) {
       return 'ADMIN_DB';
     }
@@ -1468,7 +1519,14 @@ export class AngelBrokerService {
     }
 
     // Live-test the candidate Static Proxy BEFORE saving
-    const endpoints = ['https://api.ipify.org?format=json', 'https://ifconfig.me/ip'];
+    const endpoints = [
+      'https://api4.ipify.org?format=json',
+      'https://api.ipify.org?format=json',
+      'https://ipv4.icanhazip.com',
+      'https://checkip.amazonaws.com',
+      'https://ifconfig.me/ip',
+      'https://icanhazip.com',
+    ];
     let verifiedStaticIp: string | null = null;
     let lastErr = '';
     for (const endpoint of endpoints) {
@@ -1555,6 +1613,7 @@ export class AngelBrokerService {
 
   private getEnvReservedStaticIp(): string | null {
     const candidates = [
+      process.env.EXPECTED_STATIC_IP,
       process.env.ANGEL_RESERVED_STATIC_IP,
       process.env.ANGEL_REGISTERED_STATIC_IP,
       process.env.ANGEL_PUBLIC_IP,
@@ -1572,14 +1631,69 @@ export class AngelBrokerService {
     ip: string | null;
     source: 'ENV' | 'ADMIN_DB' | 'UNCONFIGURED';
   } {
+    if (this.persistedPrimaryIp && this.isValidIpv4(this.persistedPrimaryIp)) {
+      return { ip: this.persistedPrimaryIp, source: 'ADMIN_DB' };
+    }
     const envIp = this.getEnvReservedStaticIp();
     if (envIp) {
       return { ip: envIp, source: 'ENV' };
     }
-    if (this.persistedPrimaryIp && this.isValidIpv4(this.persistedPrimaryIp)) {
-      return { ip: this.persistedPrimaryIp, source: 'ADMIN_DB' };
-    }
     return { ip: null, source: 'UNCONFIGURED' };
+  }
+
+  /**
+   * Commits or rolls back the Super Admin managed Static External IPv4 atomically in SQLite
+   * and immediately verifies real backend outbound traffic without interrupting active sessions.
+   */
+  public async applyManagedStaticIpState(params: {
+    ip: string | null;
+    actorEmail: string;
+    auditEventType: string;
+    detail: string;
+    verifyNow?: boolean;
+  }): Promise<AngelApiConnectivityStatus> {
+    this.ensureStaticIpConfigTable();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const cleanIp = params.ip && this.isValidIpv4(params.ip) ? params.ip.trim() : null;
+
+    db.prepare(
+      `INSERT INTO Angel_Static_IP_Config
+       (id, primary_ip, secondary_ip, approved_ips_json, ip_lock_enforced, updated_by, updated_at)
+       VALUES ('global', ?, NULL, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         primary_ip = excluded.primary_ip,
+         secondary_ip = NULL,
+         approved_ips_json = excluded.approved_ips_json,
+         ip_lock_enforced = 1,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).run(
+      cleanIp || '',
+      JSON.stringify(cleanIp ? [cleanIp] : []),
+      params.actorEmail || 'super_admin',
+      nowIso
+    );
+
+    this.persistedPrimaryIp = cleanIp;
+    this.persistedSecondaryIp = null;
+    this.approvedOutboundIps = cleanIp ? [cleanIp] : [];
+    this.ipLockEnforced = true;
+    this.lastRejectedIp = null;
+
+    this.recordIpVerificationAudit({
+      eventType: params.auditEventType,
+      activeIp: this.detectedPublicIp,
+      matched: Boolean(cleanIp && this.detectedPublicIp === cleanIp),
+      actionTaken: cleanIp && this.detectedPublicIp === cleanIp ? 'VERIFIED' : 'ALERT',
+      detail: params.detail,
+      actorEmail: params.actorEmail || 'super_admin',
+    });
+
+    if (params.verifyNow === false) {
+      return this.getConnectivityStatus();
+    }
+    return this.verifyStaticOutboundIp(true);
   }
 
   public getRegisteredPrimaryIp(): string {
@@ -2268,13 +2382,14 @@ export class AngelBrokerService {
 
     const runProbe = async (): Promise<AngelApiConnectivityStatus> => {
       const endpoints = [
-        { url: 'https://api.ipify.org?format=json', label: 'api.ipify.org' },
-        { url: 'https://ifconfig.me/ip', label: 'ifconfig.me' },
-        { url: 'https://icanhazip.com', label: 'icanhazip.com' },
+        { url: 'https://api4.ipify.org', label: 'api4.ipify.org' },
+        { url: 'https://ipv4.icanhazip.com', label: 'ipv4.icanhazip.com' },
+        { url: 'https://checkip.amazonaws.com', label: 'checkip.amazonaws.com' },
       ];
       let measuredIp: string | null = null;
       let probeSource: string | null = null;
       let lastProbeErr: string | null = null;
+      const errors: string[] = [];
 
       for (const endpoint of endpoints) {
         try {
@@ -2282,13 +2397,16 @@ export class AngelBrokerService {
             endpoint.url,
             {
               method: 'GET',
-              headers: { Accept: 'application/json, text/plain' },
-              timeoutMs: 4000,
+              headers: {
+                Accept: 'text/plain, application/json',
+                'User-Agent': 'Profitbull-Backend/1.0',
+              },
+              timeoutMs: 8000,
             },
             true
           );
           if (!res.ok) {
-            lastProbeErr = `IP probe ${endpoint.label} returned HTTP ${res.status}`;
+            errors.push(`${endpoint.label}: HTTP ${res.status}`);
             continue;
           }
           const raw = res.rawText.trim();
@@ -2306,10 +2424,15 @@ export class AngelBrokerService {
             probeSource = endpoint.label;
             break;
           }
-          lastProbeErr = `Unexpected non-IPv4 response from ${endpoint.label}`;
+          errors.push(`${endpoint.label}: non-IPv4 response`);
         } catch (err: any) {
-          lastProbeErr = err?.message || `Unable to reach ${endpoint.label}`;
+          const detail = describeOutboundNetworkError(err, 8000);
+          errors.push(`${endpoint.label}: ${detail}`);
         }
+      }
+
+      if (!measuredIp && errors.length > 0) {
+        lastProbeErr = errors.join('; ');
       }
 
       const nowMs = Date.now();
@@ -2712,6 +2835,7 @@ export class AngelBrokerService {
     } else {
       natGatewayStatus = 'DYNAMIC_CLOUD_EGRESS_UNROUTED';
       natGatewayDetail =
+        this.ipMismatchErrorDetails ||
         report.blockReason ||
         `Static IP verification failed (${actualOutgoingIp || 'unknown'} vs reserved ${reservedStaticIp || 'unset'}). Live orders blocked.`;
     }
@@ -2845,8 +2969,23 @@ export class AngelBrokerService {
   ): Promise<{ ok: boolean; status: number; rawText: string }> {
     const targetUrl = new URL(targetUrlStr);
     const allowedHosts = allowIpEchoHost
-      ? new Set(['apiconnect.angelone.in', 'api.ipify.org', 'ifconfig.me'])
-      : new Set(['apiconnect.angelone.in']);
+      ? new Set([
+          'apiconnect.angelone.in',
+          'api.ipify.org',
+          'api4.ipify.org',
+          'icanhazip.com',
+          'ipv4.icanhazip.com',
+          'checkip.amazonaws.com',
+          'ifconfig.me',
+        ])
+      : new Set([
+          'apiconnect.angelone.in',
+          'api.ipify.org',
+          'api4.ipify.org',
+          'icanhazip.com',
+          'ipv4.icanhazip.com',
+          'checkip.amazonaws.com',
+        ]);
     if (targetUrl.protocol !== 'https:' || !allowedHosts.has(targetUrl.hostname.toLowerCase())) {
       throw new Error(`Blocked disallowed SmartAPI outbound host: ${targetUrl.hostname}`);
     }
@@ -2854,22 +2993,108 @@ export class AngelBrokerService {
     const timeoutMs = options.timeoutMs || 8000;
     const proxyUrl = overrideProxyUrl !== undefined ? overrideProxyUrl : this.getValidatedProxyUrl();
 
-    // Direct native fetch when no static proxy is configured
+    // Direct IPv4 HTTPS request using https.Agent with custom dns.lookup (family: 4)
+    // and explicit TLS SNI servername so cloud proxies never hit SSL/Socket error 20.
     if (!proxyUrl) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
-      try {
-        const res = await fetch(targetUrlStr, {
-          method: options.method || 'GET',
-          signal: controller.signal,
-          headers: options.headers,
-          body: options.body,
+      const directIpv4Https = (): Promise<{ ok: boolean; status: number; rawText: string }> =>
+        new Promise((resolve, reject) => {
+          const bodyBuf =
+            options.body !== undefined ? Buffer.from(options.body, 'utf8') : undefined;
+          const reqHeaders: Record<string, string> = {
+            Host: targetUrl.host,
+            'User-Agent': 'Profitbull-Backend/1.0',
+            ...(options.headers || {}),
+          };
+          if (bodyBuf && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
+            reqHeaders['Content-Length'] = String(bodyBuf.length);
+          }
+
+          let settled = false;
+          const finish = (
+            err?: Error,
+            result?: { ok: boolean; status: number; rawText: string }
+          ) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            if (err) reject(err);
+            else resolve(result!);
+          };
+
+          const req = https.request(
+            {
+              protocol: 'https:',
+              hostname: targetUrl.hostname,
+              port: Number(targetUrl.port || 443),
+              path: `${targetUrl.pathname}${targetUrl.search}`,
+              method: options.method || 'GET',
+              headers: reqHeaders,
+              agent: IPV4_HTTPS_AGENT,
+              servername: targetUrl.hostname,
+              timeout: timeoutMs,
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk: Buffer) => chunks.push(chunk));
+              res.on('end', () => {
+                const status = res.statusCode || 0;
+                const rawText = Buffer.concat(chunks).toString('utf8');
+                finish(undefined, {
+                  ok: status >= 200 && status < 300,
+                  status,
+                  rawText,
+                });
+              });
+              res.on('error', (err) => finish(err));
+            }
+          );
+
+          const hardTimer = setTimeout(() => {
+            const timeoutErr = new Error(`ETIMEDOUT after ${timeoutMs}ms`);
+            (timeoutErr as any).code = 'ETIMEDOUT';
+            req.destroy(timeoutErr);
+          }, timeoutMs);
+          hardTimer.unref?.();
+
+          req.on('timeout', () => {
+            const timeoutErr = new Error(`ETIMEDOUT after ${timeoutMs}ms`);
+            (timeoutErr as any).code = 'ETIMEDOUT';
+            req.destroy(timeoutErr);
+          });
+          req.on('error', (err) => finish(err));
+
+          if (bodyBuf) req.write(bodyBuf);
+          req.end();
         });
-        const rawText = await res.text();
-        return { ok: res.ok, status: res.status, rawText };
-      } finally {
-        clearTimeout(timer);
+
+      try {
+        return await directIpv4Https();
+      } catch (ipv4Err: any) {
+        const ipv4Reason = describeOutboundNetworkError(ipv4Err, timeoutMs);
+        // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        timer.unref?.();
+        try {
+          const res = await fetch(targetUrlStr, {
+            method: options.method || 'GET',
+            signal: controller.signal,
+            headers: {
+              'User-Agent': 'Profitbull-Backend/1.0',
+              ...(options.headers || {}),
+            },
+            body: options.body,
+          });
+          const rawText = await res.text();
+          return { ok: res.ok, status: res.status, rawText };
+        } catch (fetchErr: any) {
+          const fetchReason = describeOutboundNetworkError(fetchErr, timeoutMs);
+          throw new Error(
+            `HTTPS ${targetUrl.hostname} failed [IPv4 Agent: ${ipv4Reason}; Fetch Fallback: ${fetchReason}]`
+          );
+        } finally {
+          clearTimeout(timer);
+        }
       }
     }
 
@@ -3813,6 +4038,8 @@ export class AngelBrokerService {
         const nextIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextMcxOptIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextMcxFutIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextBfoOptIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextBfoSensexList: ScripMasterOptionEntry[] = [];
         const nextByTradingSymbol = new Map<string, ScripMasterOptionEntry>();
         const nextNseEq = new Map<string, { token: string; symbol: string }>();
 
@@ -3831,7 +4058,7 @@ export class AngelBrokerService {
             continue;
           }
 
-          if (exch !== 'NFO' && exch !== 'MCX') continue;
+          if (exch !== 'NFO' && exch !== 'MCX' && exch !== 'BFO') continue;
           const instr = String(item?.instrumenttype || '').toUpperCase();
           const isNfoValid =
             exch === 'NFO' &&
@@ -3839,7 +4066,10 @@ export class AngelBrokerService {
           const isMcxValid =
             exch === 'MCX' &&
             (instr === 'OPTFUT' || instr === 'OPTCOM' || instr === 'FUTCOM' || instr === 'FUTIDX');
-          if (!isNfoValid && !isMcxValid) continue;
+          const isBfoValid =
+            exch === 'BFO' &&
+            (instr === 'OPTIDX' || instr === 'FUTIDX');
+          if (!isNfoValid && !isMcxValid && !isBfoValid) continue;
 
           const expiryMs = parseAngelExpiryToMs(String(item?.expiry || ''));
           if (expiryMs < nowMs) continue;
@@ -3903,12 +4133,20 @@ export class AngelBrokerService {
             exch_seg: exch,
           };
           nextByTradingSymbol.set(sym, entry);
-          const targetOptMap = exch === 'MCX' ? nextMcxOptIndex : nextIndex;
+          const targetOptMap =
+            exch === 'MCX'
+              ? nextMcxOptIndex
+              : exch === 'BFO'
+              ? nextBfoOptIndex
+              : nextIndex;
           const bucket = targetOptMap.get(key);
           if (bucket) {
             bucket.push(entry);
           } else {
             targetOptMap.set(key, [entry]);
+          }
+          if (exch === 'BFO' && (baseName === 'SENSEX' || sym.startsWith('SENSEX'))) {
+            nextBfoSensexList.push(entry);
           }
         }
 
@@ -3926,10 +4164,18 @@ export class AngelBrokerService {
         for (const bucket of nextMcxFutIndex.values()) {
           bucket.sort((a, b) => a.expiryMs - b.expiryMs);
         }
+        for (const bucket of nextBfoOptIndex.values()) {
+          bucket.sort((a, b) => a.expiryMs - b.expiryMs);
+        }
+        nextBfoSensexList.sort((a, b) =>
+          a.expiryMs !== b.expiryMs ? a.expiryMs - b.expiryMs : a.strike - b.strike
+        );
 
         this.nfoOptionIndex = nextIndex;
         this.mcxOptionIndex = nextMcxOptIndex;
         this.mcxFutureIndex = nextMcxFutIndex;
+        this.bfoOptionIndex = nextBfoOptIndex;
+        this.bfoSensexContracts = nextBfoSensexList;
         this.nfoByTradingSymbol = nextByTradingSymbol;
         this.nseEqBySymbol = nextNseEq;
         this.scripMasterLoadedAt = Date.now();
@@ -4116,7 +4362,12 @@ export class AngelBrokerService {
             : []),
         ])
       );
-      const optionIndex = exchange === 'MCX' ? this.mcxOptionIndex : this.nfoOptionIndex;
+      const optionIndex =
+        exchange === 'MCX'
+          ? this.mcxOptionIndex
+          : exchange === 'BFO'
+          ? this.bfoOptionIndex
+          : this.nfoOptionIndex;
       for (const key of lookupKeys) {
         const candidates = optionIndex.get(key);
         const nearest = candidates ? pickActiveCandidate(candidates) : null;
@@ -4231,13 +4482,16 @@ export class AngelBrokerService {
       };
     }
 
-    // 1. Space-separated option format: "NIFTY 25700 CE", "CRUDEOIL 6150 CE", "GOLDM 77200 PE"
+    // 1. Space-separated option format: "NIFTY 25700 CE", "SENSEX 80500 CE", "CRUDEOIL 6150 CE"
     const optMatch = clean.match(/^([A-Z0-9&_\- ]+?)\s+(\d+(?:\.\d+)?)\s+(CE|PE)$/);
     if (optMatch) {
       const underlyingPart = optMatch[1].trim();
+      const isBfoSensex = underlyingPart === 'SENSEX' || underlyingPart === 'BSE SENSEX' || underlyingPart === 'BANKEX';
       const exchange =
         requestedExchange && requestedExchange !== 'AUTO'
           ? requestedExchange
+          : isBfoSensex
+          ? 'BFO'
           : isMcxCommoditySymbol(underlyingPart)
           ? 'MCX'
           : 'NFO';
@@ -4480,6 +4734,220 @@ export class AngelBrokerService {
       return Number.isFinite(ltp) && ltp > 0 ? ltp : null;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Return official BSE F&O (BFO) SENSEX option contracts loaded from Angel One OpenAPIScripMaster.json.
+   * Dynamically preserves official exchange tradingsymbol, symboltoken, lotsize, tickSize, freezeQty, and expiry.
+   */
+  public async getSensexOptionContracts(forceReload = false): Promise<{
+    loaded: boolean;
+    loadedAt: string | null;
+    error: string | null;
+    contracts: Array<{
+      exchange: 'BFO';
+      tradingsymbol: string;
+      symboltoken: string;
+      strike: number;
+      optionType: 'CE' | 'PE';
+      expiryRaw: string;
+      expiryMs: number;
+      lotSize: number;
+      tickSize: number;
+      freezeQty: number;
+    }>;
+  }> {
+    await this.ensureScripMasterLoaded(forceReload);
+    const nowMs = Date.now();
+    const active = this.bfoSensexContracts
+      .filter((c) => c.expiryMs >= nowMs && (c.optionType === 'CE' || c.optionType === 'PE'))
+      .map((c) => ({
+        exchange: 'BFO' as const,
+        tradingsymbol: c.symbol,
+        symboltoken: c.token,
+        strike: c.strike,
+        optionType: c.optionType as 'CE' | 'PE',
+        expiryRaw: c.expiryRaw,
+        expiryMs: c.expiryMs,
+        lotSize: c.lotsize,
+        tickSize: c.tickSize,
+        freezeQty: c.freezeQty,
+      }));
+    return {
+      loaded: this.scripMasterLoadedAt > 0,
+      loadedAt: this.scripMasterLoadedAt > 0 ? new Date(this.scripMasterLoadedAt).toISOString() : null,
+      error: this.scripMasterLastError,
+      contracts: active,
+    };
+  }
+
+  /**
+   * Batch-fetch FULL market quotes (LTP, OHLC, Volume, OI, NetChange, Best Bid/Ask depth)
+   * directly from Angel One SmartAPI `market/v1/quote/` (respects 50-token per-call limit).
+   */
+  public async fetchFullMarketQuotes(
+    exchange: 'BSE' | 'BFO' | 'NSE' | 'NFO' | 'MCX',
+    symbolTokens: string[],
+    ctx?: AngelBrokerSessionContext
+  ): Promise<
+    Map<
+      string,
+      {
+        symboltoken: string;
+        tradingsymbol: string;
+        ltp: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        netChange: number;
+        percentChange: number;
+        tradeVolume: number;
+        openInterest: number;
+        bidPrice: number;
+        askPrice: number;
+        bidQty: number;
+        askQty: number;
+      }
+    >
+  > {
+    const out = new Map<
+      string,
+      {
+        symboltoken: string;
+        tradingsymbol: string;
+        ltp: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        netChange: number;
+        percentChange: number;
+        tradeVolume: number;
+        openInterest: number;
+        bidPrice: number;
+        askPrice: number;
+        bidQty: number;
+        askQty: number;
+      }
+    >();
+    const auth = this.resolveActiveSessionAuth(ctx);
+    const uniqueTokens = Array.from(new Set(symbolTokens.map((t) => String(t || '').trim()).filter(Boolean)));
+    if (!auth.verified || uniqueTokens.length === 0) return out;
+
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < uniqueTokens.length; i += BATCH_SIZE) {
+      const batch = uniqueTokens.slice(i, i + BATCH_SIZE);
+      try {
+        const { ok, json } = await this.smartApiFetchWithRecovery(
+          SMARTAPI_MARKET_QUOTE_URL,
+          {
+            method: 'POST',
+            timeoutMs: 6500,
+            body: JSON.stringify({
+              mode: 'FULL',
+              exchangeTokens: {
+                [exchange]: batch,
+              },
+            }),
+          },
+          ctx
+        );
+        const fetched = Array.isArray(json?.data?.fetched) ? json.data.fetched : [];
+        if (ok && fetched.length > 0) {
+          for (const row of fetched) {
+            const token = String(row?.symbolToken || row?.symboltoken || '').trim();
+            if (!token) continue;
+            const buyDepth = Array.isArray(row?.depth?.buy) ? row.depth.buy : [];
+            const sellDepth = Array.isArray(row?.depth?.sell) ? row.depth.sell : [];
+            const bestBuy = buyDepth[0] || {};
+            const bestSell = sellDepth[0] || {};
+            const ltp = Number(row?.ltp || 0);
+            const close = Number(row?.close || ltp || 0);
+            const netChange = Number(row?.netChange ?? (close > 0 ? ltp - close : 0));
+            const percentChange = Number(
+              row?.percentChange ?? (close > 0 ? ((ltp - close) / close) * 100 : 0)
+            );
+            out.set(token, {
+              symboltoken: token,
+              tradingsymbol: String(row?.tradingSymbol || row?.tradingsymbol || ''),
+              ltp: Number.isFinite(ltp) ? ltp : 0,
+              open: Number(row?.open || ltp || 0),
+              high: Number(row?.high || ltp || 0),
+              low: Number(row?.low || ltp || 0),
+              close: Number.isFinite(close) ? close : 0,
+              netChange: Number.isFinite(netChange) ? netChange : 0,
+              percentChange: Number.isFinite(percentChange) ? percentChange : 0,
+              tradeVolume: Math.max(0, Number(row?.tradeVolume || row?.volume || 0)),
+              openInterest: Math.max(0, Number(row?.opnInterest || row?.openInterest || 0)),
+              bidPrice: Math.max(0, Number(bestBuy?.price || 0)),
+              askPrice: Math.max(0, Number(bestSell?.price || 0)),
+              bidQty: Math.max(0, Number(bestBuy?.quantity || 0)),
+              askQty: Math.max(0, Number(bestSell?.quantity || 0)),
+            });
+          }
+        }
+      } catch {
+        // Non-fatal: partial or fallback data handled gracefully by caller
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Fetch 1-minute or 5-minute historical OHLCV candles from Angel One SmartAPI.
+   */
+  public async fetchHistoricalCandles(
+    exchange: 'BSE' | 'BFO' | 'NSE' | 'NFO',
+    symboltoken: string,
+    interval: 'ONE_MINUTE' | 'FIVE_MINUTE',
+    fromdate: string,
+    todate: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<
+    Array<{
+      timestamp: string;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>
+  > {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified || !symboltoken) return [];
+    try {
+      const { ok, json } = await this.smartApiFetchWithRecovery(
+        SMARTAPI_HISTORICAL_CANDLE_URL,
+        {
+          method: 'POST',
+          timeoutMs: 6500,
+          body: JSON.stringify({
+            exchange,
+            symboltoken,
+            interval,
+            fromdate,
+            todate,
+          }),
+        },
+        ctx
+      );
+      const rows = Array.isArray(json?.data) ? json.data : [];
+      if (!ok || rows.length === 0) return [];
+      return rows
+        .filter((r: any) => Array.isArray(r) && r.length >= 6)
+        .map((r: any) => ({
+          timestamp: String(r[0]),
+          open: Number(r[1] || 0),
+          high: Number(r[2] || 0),
+          low: Number(r[3] || 0),
+          close: Number(r[4] || 0),
+          volume: Number(r[5] || 0),
+        }))
+        .filter((c: any) => Number.isFinite(c.close) && c.close > 0);
+    } catch {
+      return [];
     }
   }
 

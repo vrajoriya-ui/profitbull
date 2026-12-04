@@ -20,6 +20,9 @@ import {
 import { tradeHistoryService } from './server/tradeHistoryService.ts';
 import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
+import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
+import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
+import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import { androidApkService } from './server/androidApkService.ts';
 import { buildAndroidStudioProjectZip } from './server/androidProjectZip.ts';
@@ -1372,6 +1375,8 @@ async function startServer() {
       '/api/algo',
       '/api/fo',
       '/api/paper',
+      '/api/sensex',
+      '/api/high-volume-options',
     ],
     requireActiveSubscriptionOrAdmin
   );
@@ -2900,6 +2905,231 @@ async function startServer() {
     });
   });
 
+  // ============================================================================
+  // BSE SENSEX OPTIONS Trading Segment Endpoints (/api/sensex/*)
+  // Protected by requireActiveSubscriptionOrAdmin; strict per-subscriber isolation
+  // ============================================================================
+  const buildSensexActor = (session: any) => ({
+    subscriberId: resolveAccountSubscriberId(session),
+    email: String(session?.email || 'subscriber'),
+    fullName: String(session?.fullName || session?.email || 'Trader'),
+    role: (session?.role === 'ADMIN' ? 'ADMIN' : 'SUBSCRIBER') as 'ADMIN' | 'SUBSCRIBER',
+  });
+
+  app.get('/api/sensex/dashboard', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const expiryRaw =
+        typeof req.query.expiry === 'string' && req.query.expiry.trim()
+          ? req.query.expiry.trim()
+          : null;
+      const forceRefresh = String(req.query.refresh || '').trim() === '1';
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor, {
+        expiryRaw,
+        forceRefresh,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to load SENSEX Options dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/sensex/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const expiryRaw =
+        typeof req.body?.expiryRaw === 'string' && req.body.expiryRaw.trim()
+          ? req.body.expiryRaw.trim()
+          : null;
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor, {
+        expiryRaw,
+        forceRefresh: true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to refresh live SENSEX market data.',
+      });
+    }
+  });
+
+  app.post('/api/sensex/execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const body = req.body || {};
+      const trade = await sensexOptionsEngine.executeSignal(actor, {
+        signalId: typeof body.signalId === 'string' ? body.signalId : undefined,
+        tradingsymbol: typeof body.tradingsymbol === 'string' ? body.tradingsymbol : undefined,
+        lots: body.lots !== undefined ? Number(body.lots) : undefined,
+        orderType: body.orderType === 'LIMIT' || body.orderType === 'MARKET' ? body.orderType : undefined,
+      });
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, trade, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'SENSEX order execution blocked.',
+      });
+    }
+  });
+
+  app.post('/api/sensex/close-position', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required.' });
+      }
+      const trade = await sensexOptionsEngine.closePosition(actor, tradeId, 'Manual Exit', 'MANUAL_EXIT');
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, trade, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to exit SENSEX position.',
+      });
+    }
+  });
+
+  app.post('/api/sensex/square-off', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const result = await sensexOptionsEngine.squareOffOpenPositions(
+        actor,
+        'SELF',
+        'Subscriber Requested Same-Day Square-Off'
+      );
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, ...result, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to square off open SENSEX positions.',
+      });
+    }
+  });
+
+  app.post('/api/sensex/backtest', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const backtest = await sensexOptionsEngine.runBacktest({
+        riskPerTradeInr:
+          body.riskPerTradeInr !== undefined ? Number(body.riskPerTradeInr) : undefined,
+        riskRewardRatio:
+          body.riskRewardRatio !== undefined ? Number(body.riskRewardRatio) : undefined,
+        stopLossPct: body.stopLossPct !== undefined ? Number(body.stopLossPct) : undefined,
+        trailingStopLossEnabled:
+          typeof body.trailingStopLossEnabled === 'boolean'
+            ? body.trailingStopLossEnabled
+            : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, backtest });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to run SENSEX Options backtest.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // HIGH VOLUME OPTIONS & STRIKE PREMIUM-WISE TRAILING SL (/api/high-volume-options/*)
+  // Live Data Source: https://www.nseindia.in/option-chain (Fail-closed when unavailable)
+  // Protected by requireActiveSubscriptionOrAdmin; strict per-subscriber isolation
+  // ============================================================================
+  app.get('/api/high-volume-options/dashboard', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const forceRefresh = String(req.query.refresh || '').trim() === '1';
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to load High Volume Options dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/high-volume-options/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
+        forceRefresh: true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to refresh NSE Option Chain data.',
+      });
+    }
+  });
+
+  app.post('/api/high-volume-options/execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+      if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
+        return res.status(400).json({ success: false, error: 'Valid NSE option symbol is required.' });
+      }
+      const lots = req.body?.lots !== undefined ? Number(req.body.lots) : undefined;
+      const position = await highVolumeOptionsEngine.executeConfirmedSignal(actor, { symbol, lots });
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'High Volume Options order blocked.',
+      });
+    }
+  });
+
+  app.post('/api/high-volume-options/close', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required.' });
+      }
+      const position = await highVolumeOptionsEngine.closePosition(
+        actor,
+        tradeId,
+        'Manual exit requested'
+      );
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to exit High Volume Options position.',
+      });
+    }
+  });
+
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
 
@@ -3844,6 +4074,194 @@ async function startServer() {
     });
   });
 
+  // ============================================================================
+  // ADMIN CONSOLE: MANUAL STATIC OUTBOUND IP MANAGEMENT (SUPER ADMIN RBAC)
+  // ============================================================================
+
+  app.get('/api/admin/static-ip/overview', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized administrators can view Static Outbound IP Management.',
+        });
+      }
+      const forceProbe = String(req.query.refresh || '').trim() === '1';
+      const overview = await gcpStaticIpService.getOverview({
+        actorEmail: admin.email,
+        forceProbe,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Static Outbound IP overview.',
+      });
+    }
+  });
+
+  app.post('/api/admin/static-ip/test-connection', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized administrators can run Static IP connection tests.',
+        });
+      }
+      const isSuperAdmin = gcpStaticIpService.isSuperAdminEmail(admin.email);
+      const overview = await gcpStaticIpService.testConnection({
+        email: admin.email,
+        isSuperAdmin,
+      });
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'STATIC_IP_TEST_CONNECTION',
+        entityType: 'Static_Outbound_IP',
+        entityId: overview.currentStaticIp || 'unconfigured',
+        details: {
+          currentStaticIp: overview.currentStaticIp,
+          actualOutgoingIp: overview.actualOutgoingIp,
+          ipConfigStatus: overview.ipConfigStatus,
+          cloudNatStatus: overview.cloudNatStatus.cloudNatStatusLabel,
+          angelApiStatus: overview.angelApiStatusLabel,
+        },
+        ipAddress: req.ip,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        overview,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Static IP connection test failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/static-ip/update', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Administrator authentication is required.',
+        });
+      }
+      if (!gcpStaticIpService.isSuperAdminEmail(admin.email)) {
+        subscriptionService.logAudit({
+          actorEmail: admin.email,
+          actorRole: 'ADMIN',
+          action: 'STATIC_IP_UPDATE_DENIED_NOT_SUPER_ADMIN',
+          entityType: 'Static_Outbound_IP',
+          entityId: 'unauthorized',
+          details: { attemptedIp: String(req.body?.newStaticIp || '').slice(0, 64) },
+          ipAddress: req.ip,
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Only a Super Admin is authorized to update or replace the Static Outbound IP.',
+        });
+      }
+
+      const { newStaticIp, reason, explicitSuperAdminConfirmation } = req.body || {};
+      const result = await gcpStaticIpService.updateStaticIp({
+        newStaticIp: typeof newStaticIp === 'string' ? newStaticIp : '',
+        reason: typeof reason === 'string' ? reason : undefined,
+        actorEmail: admin.email,
+        explicitSuperAdminConfirmation: Boolean(explicitSuperAdminConfirmation),
+      });
+
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: result.success ? 'SUPER_ADMIN_STATIC_IP_UPDATED' : 'SUPER_ADMIN_STATIC_IP_UPDATE_ROLLED_BACK',
+        entityType: 'Static_Outbound_IP',
+        entityId: result.activeStaticIp || 'unconfigured',
+        details: {
+          status: result.status,
+          rolledBack: result.rolledBack,
+          previousStaticIp: result.previousStaticIp,
+          activeStaticIp: result.activeStaticIp,
+          measuredOutgoingIp: result.measuredOutgoingIp,
+          gcpInfraSynced: result.gcpInfraSynced,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(result.success ? 200 : 422).json(result);
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        status: 'FAILED',
+        error: err?.message || 'Unable to update Static Outbound IP.',
+      });
+    }
+  });
+
+  app.post('/api/admin/static-ip/rollback', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Administrator authentication is required.',
+        });
+      }
+      if (!gcpStaticIpService.isSuperAdminEmail(admin.email)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only a Super Admin is authorized to roll back the Static Outbound IP.',
+        });
+      }
+
+      const { reason, explicitSuperAdminConfirmation } = req.body || {};
+      const result = await gcpStaticIpService.rollbackStaticIp({
+        actorEmail: admin.email,
+        explicitSuperAdminConfirmation: Boolean(explicitSuperAdminConfirmation),
+        reason: typeof reason === 'string' ? reason : undefined,
+      });
+
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'SUPER_ADMIN_STATIC_IP_ROLLBACK',
+        entityType: 'Static_Outbound_IP',
+        entityId: result.activeStaticIp || 'unconfigured',
+        details: {
+          status: result.status,
+          previousStaticIp: result.previousStaticIp,
+          activeStaticIp: result.activeStaticIp,
+          measuredOutgoingIp: result.measuredOutgoingIp,
+          gcpInfraSynced: result.gcpInfraSynced,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(result.success ? 200 : 422).json(result);
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        status: 'FAILED',
+        error: err?.message || 'Unable to roll back Static Outbound IP.',
+      });
+    }
+  });
+
   app.post('/api/admin/angel/auto-recover', async (req, res) => {
     try {
       const admin = (req as any).authSession;
@@ -4451,6 +4869,170 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // Admin Console BSE SENSEX Options Controls & Audit Logs (/api/admin/sensex/*)
+  // ============================================================================
+  app.get('/api/admin/sensex/config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const actor = buildSensexActor(admin);
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      const auditLogs = sensexOptionsEngine.getAuditLogs(50);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: dashboard.config,
+        dashboard,
+        auditLogs,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load SENSEX admin settings.',
+      });
+    }
+  });
+
+  app.post('/api/admin/sensex/config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const updatedConfig = sensexOptionsEngine.updateConfig(req.body || {}, admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'SENSEX_OPTIONS_CONFIG_UPDATED',
+        entityType: 'Sensex_Options_Config',
+        entityId: 'global',
+        details: {
+          enabled: updatedConfig.enabled,
+          directionMode: updatedConfig.directionMode,
+          strikePreference: updatedConfig.strikePreference,
+          lotQuantity: updatedConfig.lotQuantity,
+          riskPerTradeInr: updatedConfig.riskPerTradeInr,
+          riskRewardRatio: updatedConfig.riskRewardRatio,
+          executionMode: updatedConfig.executionMode,
+          autoTradingEnabled: updatedConfig.autoTradingEnabled,
+        },
+        ipAddress: req.ip,
+      });
+      const actor = buildSensexActor(admin);
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      const auditLogs = sensexOptionsEngine.getAuditLogs(50);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: updatedConfig,
+        dashboard,
+        auditLogs,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update SENSEX Options configuration.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console High Volume Options Controls (/api/admin/high-volume-options/*)
+  // ============================================================================
+  app.get('/api/admin/high-volume-options/config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const actor = buildSensexActor(admin);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: dashboard.config, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load High Volume Options admin config.',
+      });
+    }
+  });
+
+  app.post('/api/admin/high-volume-options/config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const updatedConfig = highVolumeOptionsEngine.updateConfig(req.body || {}, admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'HIGH_VOLUME_OPTIONS_CONFIG_UPDATED',
+        entityType: 'High_Volume_Options_Config',
+        entityId: 'global',
+        details: {
+          enabled: updatedConfig.enabled,
+          autoExecuteEnabled: updatedConfig.autoExecuteEnabled,
+          executionMode: updatedConfig.executionMode,
+          minVolumeSurgeRatio: updatedConfig.minVolumeSurgeRatio,
+          minVolumeContracts: updatedConfig.minVolumeContracts,
+          minOiChangePercent: updatedConfig.minOiChangePercent,
+          defaultLots: updatedConfig.defaultLots,
+        },
+        ipAddress: req.ip,
+      });
+      const actor = buildSensexActor(admin);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: updatedConfig, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update High Volume Options config.',
+      });
+    }
+  });
+
+  app.get('/api/admin/sensex/audit-logs', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    const limit = Number(req.query.limit || 60);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      auditLogs: sensexOptionsEngine.getAuditLogs(limit),
+    });
+  });
+
+  app.post('/api/admin/sensex/square-off-all', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const actor = buildSensexActor(admin);
+      const result = await sensexOptionsEngine.squareOffOpenPositions(
+        actor,
+        'ALL_SUBSCRIBERS',
+        'Admin Mandatory Square-Off (All Open SENSEX Positions)'
+      );
+      const dashboard = await sensexOptionsEngine.getDashboardData(actor);
+      const auditLogs = sensexOptionsEngine.getAuditLogs(50);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, ...result, dashboard, auditLogs });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to square off all open SENSEX positions.',
+      });
+    }
+  });
+
   // Explicit JSON 404 for unknown API routes so production SPA fallback never serves HTML to API calls
   app.use('/api', (_req, res) => {
     res.status(404).json({
@@ -4675,6 +5257,8 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
+    sensexOptionsEngine.startBackgroundScheduler();
+    highVolumeOptionsEngine.startBackgroundScheduler();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;

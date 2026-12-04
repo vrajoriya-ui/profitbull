@@ -51,6 +51,12 @@ const AngelOrderBookPanel = lazy(() =>
 const PaperTradingDashboard = lazy(() =>
   import('./PaperTradingDashboard').then((m) => ({ default: m.PaperTradingDashboard }))
 );
+const SensexOptionsDashboard = lazy(() =>
+  import('./SensexOptionsDashboard').then((m) => ({ default: m.SensexOptionsDashboard }))
+);
+const HighVolumeOptionsPanel = lazy(() =>
+  import('./HighVolumeOptionsPanel').then((m) => ({ default: m.HighVolumeOptionsPanel }))
+);
 
 const PanelLoadingFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
@@ -151,9 +157,9 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   );
 
   // Interactive states for Signals & Positions
-  const [signalSource, setSignalSource] = useState<'OPTIONS' | 'STOCKS'>('OPTIONS');
+  const [signalSource, setSignalSource] = useState<'OPTIONS' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'>('OPTIONS');
   const [categoryFilter, setCategoryFilter] = useState<
-    'ALL' | 'NIFTY' | 'BANKNIFTY' | 'FO_STOCK' | 'COMMODITY'
+    'ALL' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'FO_STOCK' | 'COMMODITY'
   >('ALL');
   const [positionsSubTab, setPositionsSubTab] = useState<'OPEN' | 'ORDER_BOOK' | 'PAPER'>(
     activeTab === 'paper-trading' ? 'PAPER' : 'OPEN'
@@ -1005,7 +1011,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   // Dashboard default signal source: show Options if any exist, otherwise Stocks if stocks exist
   const dashboardDefaultSource: 'OPTIONS' | 'STOCKS' =
     allQualifiedOptionsCount > 0 ? 'OPTIONS' : qualifiedStocks.length > 0 ? 'STOCKS' : 'OPTIONS';
-  const [dashboardSignalView, setDashboardSignalView] = useState<'OPTIONS' | 'STOCKS' | null>(null);
+  const [dashboardSignalView, setDashboardSignalView] = useState<'OPTIONS' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS' | null>(null);
   const activeDashboardSignalMode = dashboardSignalView ?? dashboardDefaultSource;
 
   return (
@@ -1547,6 +1553,30 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                     </button>
                     <button
                       type="button"
+                      onClick={() => setDashboardSignalView('HIGH_VOL_OPTIONS')}
+                      className={`px-2.5 py-1 rounded-md font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        activeDashboardSignalMode === 'HIGH_VOL_OPTIONS'
+                          ? 'bg-emerald-500 text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Activity size={12} strokeWidth={PB_ICON_STROKE} />
+                      <span>High Vol Options</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDashboardSignalView('SENSEX')}
+                      className={`px-2.5 py-1 rounded-md font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        activeDashboardSignalMode === 'SENSEX'
+                          ? 'bg-orange-500 text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Zap size={12} strokeWidth={PB_ICON_STROKE} />
+                      <span>SENSEX Options</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setDashboardSignalView('STOCKS')}
                       className={`px-2.5 py-1 rounded-md font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                         activeDashboardSignalMode === 'STOCKS'
@@ -1562,18 +1592,39 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
 
                 <button
                   type="button"
-                  onClick={() => navigateTo('signals')}
+                  onClick={() => {
+                    if (activeDashboardSignalMode === 'SENSEX') {
+                      setSignalSource('SENSEX');
+                    } else if (activeDashboardSignalMode === 'HIGH_VOL_OPTIONS') {
+                      setSignalSource('HIGH_VOL_OPTIONS');
+                    }
+                    navigateTo('signals');
+                  }}
                   className="text-xs font-medium text-orange-400 hover:text-orange-300 cursor-pointer whitespace-nowrap"
                 >
                   View all
                 </button>
               </div>
 
-              {renderSignalsTable(
-                (foDashboard?.signals || []).filter((s) => s.isValidSignal),
-                qualifiedStocks,
-                activeDashboardSignalMode,
-                4
+              {activeDashboardSignalMode === 'SENSEX' ? (
+                <div className="p-4">
+                  <Suspense fallback={<PanelLoadingFallback />}>
+                    <SensexOptionsDashboard compact onTradeChanged={onRefreshPerformance} />
+                  </Suspense>
+                </div>
+              ) : activeDashboardSignalMode === 'HIGH_VOL_OPTIONS' ? (
+                <div className="p-4">
+                  <Suspense fallback={<PanelLoadingFallback />}>
+                    <HighVolumeOptionsPanel compact onTradeChanged={onRefreshPerformance} />
+                  </Suspense>
+                </div>
+              ) : (
+                renderSignalsTable(
+                  (foDashboard?.signals || []).filter((s) => s.isValidSignal),
+                  qualifiedStocks,
+                  activeDashboardSignalMode,
+                  4
+                )
               )}
             </section>
 
@@ -1689,7 +1740,10 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
               <div className="inline-flex items-center p-1 rounded-lg bg-[#0D1322] border border-slate-800/80 text-xs">
                 <button
                   type="button"
-                  onClick={() => setSignalSource('OPTIONS')}
+                  onClick={() => {
+                    setSignalSource('OPTIONS');
+                    if (categoryFilter === 'SENSEX') setCategoryFilter('ALL');
+                  }}
                   className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                     signalSource === 'OPTIONS'
                       ? 'bg-slate-800 text-white'
@@ -1698,6 +1752,30 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 >
                   <ChartCandlestick size={14} strokeWidth={PB_ICON_STROKE} />
                   <span>Options ({allQualifiedOptionsCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSignalSource('HIGH_VOL_OPTIONS')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    signalSource === 'HIGH_VOL_OPTIONS'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Activity size={14} strokeWidth={PB_ICON_STROKE} />
+                  <span>HIGH VOL OPTIONS</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSignalSource('SENSEX')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    signalSource === 'SENSEX'
+                      ? 'bg-orange-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Zap size={14} strokeWidth={PB_ICON_STROKE} />
+                  <span>SENSEX OPTIONS</span>
                 </button>
                 <button
                   type="button"
@@ -1721,6 +1799,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                         { id: 'ALL', label: 'All' },
                         { id: 'NIFTY', label: 'NIFTY' },
                         { id: 'BANKNIFTY', label: 'BANK NIFTY' },
+                        { id: 'SENSEX', label: 'SENSEX OPTIONS' },
                         { id: 'FO_STOCK', label: 'F&O' },
                         { id: 'COMMODITY', label: 'MCX' },
                       ] as const
@@ -1728,7 +1807,13 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => setCategoryFilter(cat.id)}
+                        onClick={() => {
+                          if (cat.id === 'SENSEX') {
+                            setSignalSource('SENSEX');
+                          } else {
+                            setCategoryFilter(cat.id);
+                          }
+                        }}
                         className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                           categoryFilter === cat.id
                             ? 'bg-slate-800 text-white'
@@ -1758,9 +1843,19 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
               )}
             </div>
 
-            <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 overflow-hidden">
-              {renderSignalsTable(qualifiedOptions, qualifiedStocks, signalSource)}
-            </section>
+            {signalSource === 'SENSEX' ? (
+              <Suspense fallback={<PanelLoadingFallback />}>
+                <SensexOptionsDashboard onTradeChanged={onRefreshPerformance} />
+              </Suspense>
+            ) : signalSource === 'HIGH_VOL_OPTIONS' ? (
+              <Suspense fallback={<PanelLoadingFallback />}>
+                <HighVolumeOptionsPanel onTradeChanged={onRefreshPerformance} />
+              </Suspense>
+            ) : (
+              <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 overflow-hidden">
+                {renderSignalsTable(qualifiedOptions, qualifiedStocks, signalSource)}
+              </section>
+            )}
           </div>
         )}
 

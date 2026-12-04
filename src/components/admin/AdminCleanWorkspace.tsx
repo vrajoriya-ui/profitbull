@@ -11,6 +11,7 @@ import {
   CircleUser,
   ClipboardCheck,
   CreditCard,
+  Globe,
   History,
   IndianRupee,
   LayoutDashboard,
@@ -77,6 +78,21 @@ const AdminAndroidAppPanel = lazy(() =>
     default: m.AdminAndroidAppPanel,
   }))
 );
+const AdminSensexControlsPanel = lazy(() =>
+  import('../AdminSensexControlsPanel').then((m) => ({
+    default: m.AdminSensexControlsPanel,
+  }))
+);
+const AdminStaticIpManagementPanel = lazy(() =>
+  import('./AdminStaticIpManagementPanel').then((m) => ({
+    default: m.AdminStaticIpManagementPanel,
+  }))
+);
+const HighVolumeOptionsPanel = lazy(() =>
+  import('../HighVolumeOptionsPanel').then((m) => ({
+    default: m.HighVolumeOptionsPanel,
+  }))
+);
 
 const AdminSectionFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
@@ -112,8 +128,11 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'plans', label: 'Subscription Plans', icon: CreditCard },
   { key: 'live-trading', label: 'Live Trading Monitor', icon: BriefcaseBusiness },
   { key: 'qualified', label: 'Qualified Stocks / Options', icon: Radar },
+  { key: 'high-volume-options', label: 'High Vol Options & Trail SL', icon: Activity },
+  { key: 'sensex-options', label: 'SENSEX Options (BSE)', icon: Zap },
   { key: 'trade-history', label: 'Trading History', icon: History },
   { key: 'api-status', label: 'API Connection Status', icon: Network },
+  { key: 'static-ip', label: 'Static Outbound IP', icon: Globe },
   { key: 'reports', label: 'Reports & Performance', icon: ChartNoAxesCombined },
   { key: 'notifications', label: 'Notifications', icon: Bell },
   { key: 'android-app', label: 'Android App', icon: Smartphone },
@@ -1762,6 +1781,21 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                 sessionMode={scannerState?.mode || 'LIVE'}
                 onSetSessionMode={onSetSessionMode}
               />
+            </Suspense>
+          )}
+          {activeSection === 'high-volume-options' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <HighVolumeOptionsPanel isAdmin onNotify={notify} />
+            </Suspense>
+          )}
+          {activeSection === 'sensex-options' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <AdminSensexControlsPanel onNotify={notify} />
+            </Suspense>
+          )}
+          {activeSection === 'static-ip' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <AdminStaticIpManagementPanel onNotify={notify} />
             </Suspense>
           )}
           {activeSection === 'android-app' && (

@@ -13,6 +13,10 @@ import {
   getOptionLotSize,
   isMcxCommoditySymbol,
 } from '../src/utils/optionUtils';
+import {
+  evaluateStrikeTrailingSl,
+  getStrikeTrailingSlPoints,
+} from '../src/utils/trailingSlRules';
 import type {
   AdminFOMonitorOverview,
   AdminSubscriberFOMonitorRow,
@@ -4458,19 +4462,33 @@ class FOTradingEngine {
       let stopLossPrice = Number(meta.stopLossPrice ?? entryPrice * 0.85);
       const prevSl = stopLossPrice;
 
-      // Standard pre-target trailing SL (unchanged before Daily Profit Protection Mode activates)
-      if (!preState.wasProtectionActive && config.trailingSlEnabled) {
-        const trailGap = entryPrice * (config.stopLossPct / 100);
+      // Strike Premium-Wise Automatic Trailing Stop-Loss (2 / 5 / 8 / 10 pts) for BUY options:
+      // Initial SL = Entry - Trailing SL Points; trail upward using highest premium achieved; never decrease SL.
+      if (!preState.wasProtectionActive) {
         if (side === 'BUY') {
-          const highWater = Math.max(Number(meta.trailingHighWaterMark ?? entryPrice), val.currentPrice);
-          meta.trailingHighWaterMark = highWater;
-          const candidateSl = Number(Math.max(0.5, highWater - trailGap).toFixed(2));
-          if (candidateSl > stopLossPrice) {
-            stopLossPrice = candidateSl;
+          const strikeTrailPts =
+            typeof meta.trailingSlPoints === 'number' && meta.trailingSlPoints > 0
+              ? meta.trailingSlPoints
+              : getStrikeTrailingSlPoints(entryPrice);
+          const trailEval = evaluateStrikeTrailingSl({
+            entryPremium: entryPrice,
+            currentPremium: val.currentPrice,
+            highestPremium: Number(meta.trailingHighWaterMark ?? entryPrice),
+            currentActiveSl: stopLossPrice,
+            trailingSlPoints: strikeTrailPts,
+          });
+          meta.trailingSlPoints = trailEval.trailingSlPoints;
+          meta.trailingHighWaterMark = trailEval.highestPremium;
+          if (trailEval.activeTrailingSl > stopLossPrice) {
+            stopLossPrice = trailEval.activeTrailingSl;
             meta.stopLossPrice = stopLossPrice;
             meta.trailingStopActivated = true;
+            if (r.execution_mode === 'BROKER_LIVE') {
+              this.syncPositionTrailingSlWithBroker(r, meta, stopLossPrice, ist.dateStr);
+            }
           }
-        } else {
+        } else if (config.trailingSlEnabled) {
+          const trailGap = getStrikeTrailingSlPoints(entryPrice);
           const lowWater = Math.min(Number(meta.trailingHighWaterMark ?? entryPrice), val.currentPrice);
           meta.trailingHighWaterMark = lowWater;
           const candidateSl = Number((lowWater + trailGap).toFixed(2));

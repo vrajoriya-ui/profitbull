@@ -55,6 +55,8 @@ import {
 } from 'lucide-react';
 import { AdminTradeHistoryTab } from './AdminTradeHistoryTab';
 import { AdminFOMonitorTab } from './AdminFOMonitorTab';
+import { AdminSensexControlsPanel } from './AdminSensexControlsPanel';
+import { AdminStaticIpManagementPanel } from './admin/AdminStaticIpManagementPanel';
 import { AndroidReleasePanel } from './AndroidReleasePanel';
 
 function displayEmailLabel(email: string): string {
@@ -139,6 +141,8 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
     | 'subscribers'
     | 'subscriptions'
     | 'fo-monitor'
+    | 'sensex-options'
+    | 'static-ip'
     | 'trades'
     | 'payments'
     | 'notifications'
@@ -1546,6 +1550,16 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
                   icon: Activity,
                 },
                 {
+                  id: 'sensex-options',
+                  label: 'SENSEX Options (BSE)',
+                  icon: CandlestickChart,
+                },
+                {
+                  id: 'static-ip',
+                  label: 'Static Outbound IP',
+                  icon: ShieldCheck,
+                },
+                {
                   id: 'trades',
                   label: 'Trading History',
                   icon: CandlestickChart,
@@ -1641,6 +1655,10 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
         )}
 
         {activeSubTab === 'fo-monitor' && <AdminFOMonitorTab />}
+
+        {activeSubTab === 'sensex-options' && <AdminSensexControlsPanel />}
+
+        {activeSubTab === 'static-ip' && <AdminStaticIpManagementPanel />}
 
         {activeSubTab === 'android-release' && <AndroidReleasePanel />}
 
