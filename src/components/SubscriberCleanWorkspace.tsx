@@ -87,7 +87,6 @@ interface SubscriberCleanWorkspaceProps {
   showRenewalBanner: boolean;
   isCriticalExpiry: boolean;
   expiryCountdownText: string;
-  isIOS: boolean;
 }
 
 function mapAppTabToSubscriberNav(tab: AppTab): SubscriberNavKey {

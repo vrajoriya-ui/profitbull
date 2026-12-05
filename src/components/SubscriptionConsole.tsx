@@ -57,7 +57,6 @@ import { AdminTradeHistoryTab } from './AdminTradeHistoryTab';
 import { AdminFOMonitorTab } from './AdminFOMonitorTab';
 import { AdminSensexControlsPanel } from './AdminSensexControlsPanel';
 import { AdminStaticIpManagementPanel } from './admin/AdminStaticIpManagementPanel';
-import { AndroidReleasePanel } from './AndroidReleasePanel';
 
 function displayEmailLabel(email: string): string {
   return email.endsWith('@mobile.profitbull.local') ? 'Mobile-only account' : email;
@@ -147,7 +146,6 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
     | 'payments'
     | 'notifications'
     | 'audit'
-    | 'android-release'
   >('approval-pending');
   const [reviewingRequest, setReviewingRequest] = useState<SubscriptionRequestRecord | null>(null);
   const [processingReview, setProcessingReview] = useState<boolean>(false);
@@ -1571,11 +1569,6 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
                   label: `Activity & Audit (${(data.subscriptionActivityLog || []).length})`,
                   icon: History,
                 },
-                {
-                  id: 'android-release',
-                  label: 'Android / Play Store',
-                  icon: Smartphone,
-                },
               ] as const
             ).map((t) => {
               const Icon = t.icon;
@@ -1659,8 +1652,6 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
         {activeSubTab === 'sensex-options' && <AdminSensexControlsPanel />}
 
         {activeSubTab === 'static-ip' && <AdminStaticIpManagementPanel />}
-
-        {activeSubTab === 'android-release' && <AndroidReleasePanel />}
 
         {/* Tab 1: Subscriber Mobile Number Management */}
         {activeSubTab === 'subscribers' && (

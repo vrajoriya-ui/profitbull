@@ -25,9 +25,7 @@ import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
-import { androidReleaseService } from './server/androidReleaseService.ts';
-import { androidApkService } from './server/androidApkService.ts';
-import { buildAndroidStudioProjectZip } from './server/androidProjectZip.ts';
+import { renderPrivacyPolicyHtml, renderAccountDeletionHtml } from './server/legalPages.ts';
 import {
   createRateLimiter,
   extractBearerToken,
@@ -56,10 +54,7 @@ async function startServer() {
   app.use((req, res, next) => {
     if (
       req.method === 'HEAD' ||
-      req.path.includes('/events') ||
-      req.path.includes('download-project') ||
-      req.path === '/api/app/android/download' ||
-      req.path.startsWith('/downloads/')
+      req.path.includes('/events')
     ) {
       return next();
     }
@@ -395,100 +390,32 @@ async function startServer() {
     }
   });
 
-  // Google Play / Android Trusted Web Activity (TWA) Public Endpoints
-  app.get('/.well-known/assetlinks.json', (req, res) => {
-    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-    const payload = androidReleaseService.buildAssetLinksPayload(requestHost);
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.json(payload);
-  });
-
-  app.get('/privacy-policy', (req, res) => {
-    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  app.get('/privacy-policy', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
-    res.send(androidReleaseService.renderPrivacyPolicyHtml(requestHost));
+    res.send(renderPrivacyPolicyHtml());
   });
 
-  app.get('/account-deletion', (req, res) => {
-    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  app.get('/account-deletion', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
-    res.send(androidReleaseService.renderAccountDeletionHtml(requestHost));
+    res.send(renderAccountDeletionHtml());
   });
 
-  // Public Official Profit Bull Android APK Metadata & Direct Download Endpoints (No Login Required)
-  app.get('/api/app/android/latest', statusPollRateLimiter, (req, res) => {
-    try {
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const latest = androidApkService.getPublicLatest(requestHost);
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-      res.json({
-        success: true,
-        ...latest,
-      });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        available: false,
-        error: err?.message || 'Unable to check latest Android app release.',
-      });
-    }
+  // Self-unregistering service worker stub to clear any previously cached PWA bundles on client browsers
+  app.get('/sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(
+      "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil(caches.keys().then((ks)=>Promise.all(ks.map((k)=>caches.delete(k)))).then(()=>self.registration.unregister()).then(()=>self.clients.matchAll({type:'window'})).then((cs)=>cs.forEach((c)=>c.navigate(c.url))))});"
+    );
   });
 
-  const handlePublicApkDownload = (req: Request, res: Response) => {
-    try {
-      const isHead = req.method === 'HEAD';
-      const apk = androidApkService.preparePublishedApkDownload({
-        incrementDownloadCount: !isHead,
-      });
-      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Content-Disposition', `attachment; filename="${apk.downloadFileName}"`);
-      res.setHeader('Content-Length', String(apk.fileSizeBytes));
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('X-APK-Version', apk.versionName);
-      res.setHeader('X-APK-SHA256', apk.sha256Checksum);
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      if (isHead) {
-        return res.status(200).end();
-      }
-      res.sendFile(apk.filePath, { acceptRanges: true }, (err) => {
-        if (err && !res.headersSent) {
-          res.status(500).json({
-            success: false,
-            error: 'APK download interrupted. Please try again.',
-          });
-        }
-      });
-    } catch (err: any) {
-      if (req.method === 'HEAD') {
-        return res.status(err?.statusCode || 404).end();
-      }
-      res.status(err?.statusCode || 404).json({
-        success: false,
-        error:
-          err?.message ||
-          'No published Profit Bull Android APK is currently available for download.',
-      });
-    }
-  };
-
-  app.head('/api/app/android/download', statusPollRateLimiter, handlePublicApkDownload);
-  app.get('/api/app/android/download', statusPollRateLimiter, handlePublicApkDownload);
-  app.head('/downloads/profit-bull-latest.apk', statusPollRateLimiter, handlePublicApkDownload);
-  app.get('/downloads/profit-bull-latest.apk', statusPollRateLimiter, handlePublicApkDownload);
-
-  if (!isProd) {
-    app.get('/manifest.webmanifest', (req, res) => {
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.json(androidReleaseService.buildPwaManifest(requestHost));
-    });
-  }
+  app.get('/registerSW.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send('');
+  });
 
   app.get('/api/subscriptions/plans', (req, res) => {
     return sendJsonWithEtag(
@@ -4703,302 +4630,6 @@ async function startServer() {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to export admin daily report.',
-      });
-    }
-  });
-
-  // Admin Android & Google Play Console Release Configuration Endpoints
-  app.get('/api/admin/android-release/config', (req, res) => {
-    try {
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const config = androidReleaseService.getConfig(requestHost);
-      const readiness = androidReleaseService.getReadiness(requestHost);
-      const assetLinks = androidReleaseService.buildAssetLinksPayload(requestHost);
-      res.json({
-        success: true,
-        config,
-        readiness,
-        assetLinks,
-      });
-    } catch (err: any) {
-      res.status(400).json({
-        success: false,
-        error: err?.message || 'Failed to load Android release configuration.',
-      });
-    }
-  });
-
-  app.put('/api/admin/android-release/config', (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const updated = androidReleaseService.updateConfig(
-        req.body || {},
-        session?.email || 'ADMIN'
-      );
-      const readiness = androidReleaseService.getReadiness(requestHost);
-      const assetLinks = androidReleaseService.buildAssetLinksPayload(requestHost);
-
-      subscriptionService.logAudit({
-        actorEmail: session?.email || 'ADMIN',
-        actorRole: 'ADMIN',
-        action: 'ANDROID_RELEASE_CONFIG_UPDATED',
-        targetEmail: updated.supportEmail,
-        entityType: 'Android_Release_Config',
-        entityId: updated.packageName,
-        details: {
-          packageName: updated.packageName,
-          hostDomain: updated.hostDomain,
-          versionName: updated.versionName,
-          versionCode: updated.versionCode,
-          fingerprintCount: updated.sha256CertFingerprints.length,
-        },
-        ipAddress: req.ip,
-      });
-
-      res.json({
-        success: true,
-        config: updated,
-        readiness,
-        assetLinks,
-      });
-    } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Failed to save Android release configuration.',
-      });
-    }
-  });
-
-  app.get('/api/admin/android-release/download-project', (req, res) => {
-    try {
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const config = androidReleaseService.getConfig(requestHost);
-      const zipBuffer = buildAndroidStudioProjectZip(config);
-      const safeSlug = config.packageName.replace(/[^a-z0-9._-]/gi, '_');
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${safeSlug}-v${config.versionName}-android-studio.zip"`
-      );
-      res.setHeader('Content-Length', String(zipBuffer.length));
-      res.send(zipBuffer);
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to package Android Studio project ZIP.',
-      });
-    }
-  });
-
-  // Admin Android APK Distribution & Release Management (Strictly Admin Role Only)
-  app.get('/api/admin/android-apk', (req, res) => {
-    try {
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const overview = androidApkService.getAdminOverview(requestHost);
-      res.json({
-        success: true,
-        ...overview,
-      });
-    } catch (err: any) {
-      res.status(400).json({
-        success: false,
-        error: err?.message || 'Failed to load Android APK management data.',
-      });
-    }
-  });
-
-  app.post(
-    '/api/admin/android-apk/upload',
-    express.raw({
-      type: '*/*',
-      limit: '150mb',
-    }),
-    (req, res) => {
-      try {
-        const session = (req as any).authSession;
-        const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-
-        const decodeHeader = (raw: unknown): string => {
-          const s = String(raw || '').trim();
-          if (!s) return '';
-          try {
-            return decodeURIComponent(s);
-          } catch {
-            return s;
-          }
-        };
-
-        const originalFileName = decodeHeader(req.headers['x-apk-filename']) || 'ProfitBull.apk';
-        const versionName = decodeHeader(req.headers['x-apk-version']);
-        const versionCodeRaw = decodeHeader(req.headers['x-apk-version-code']);
-        const releaseNotes = decodeHeader(req.headers['x-apk-release-notes']);
-        const publishNow = decodeHeader(req.headers['x-apk-publish-now']).toLowerCase() !== 'false';
-        const replaceOldVersions =
-          decodeHeader(req.headers['x-apk-replace-old']).toLowerCase() === 'true';
-
-        const uploaded = androidApkService.uploadNewApk({
-          buffer,
-          originalFileName,
-          versionName,
-          versionCode: versionCodeRaw ? Number(versionCodeRaw) : undefined,
-          releaseNotes,
-          publishNow,
-          replaceOldVersions,
-          actorEmail: session?.email || 'ADMIN',
-        });
-
-        subscriptionService.logAudit({
-          actorEmail: session?.email || 'ADMIN',
-          actorRole: 'ADMIN',
-          action: uploaded.isPublished ? 'ANDROID_APK_UPLOADED_AND_PUBLISHED' : 'ANDROID_APK_UPLOADED',
-          targetEmail: session?.email || 'ADMIN',
-          entityType: 'Android_Apk_Releases',
-          entityId: uploaded.id,
-          details: {
-            versionName: uploaded.versionName,
-            versionCode: uploaded.versionCode,
-            fileSizeBytes: uploaded.fileSizeBytes,
-            sha256Checksum: uploaded.sha256Checksum,
-            isPublished: uploaded.isPublished,
-            replaceOldVersions,
-          },
-          ipAddress: req.ip,
-        });
-
-        res.status(201).json({
-          success: true,
-          release: uploaded,
-          ...androidApkService.getAdminOverview(requestHost),
-        });
-      } catch (err: any) {
-        res.status(err?.statusCode || 400).json({
-          success: false,
-          error: err?.message || 'Failed to upload Android APK file.',
-        });
-      }
-    }
-  );
-
-  app.patch('/api/admin/android-apk/:id', (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const id = String(req.params.id || '').trim();
-      const { versionName, versionCode, releaseNotes, isPublished } = req.body || {};
-
-      const updated = androidApkService.updateRelease(
-        id,
-        {
-          versionName: versionName !== undefined ? String(versionName) : undefined,
-          versionCode: versionCode !== undefined ? Number(versionCode) : undefined,
-          releaseNotes: releaseNotes !== undefined ? String(releaseNotes) : undefined,
-          isPublished: isPublished !== undefined ? Boolean(isPublished) : undefined,
-        },
-        session?.email || 'ADMIN'
-      );
-
-      subscriptionService.logAudit({
-        actorEmail: session?.email || 'ADMIN',
-        actorRole: 'ADMIN',
-        action:
-          isPublished === true
-            ? 'ANDROID_APK_PUBLISHED'
-            : isPublished === false
-            ? 'ANDROID_APK_UNPUBLISHED'
-            : 'ANDROID_APK_UPDATED',
-        targetEmail: session?.email || 'ADMIN',
-        entityType: 'Android_Apk_Releases',
-        entityId: updated.id,
-        details: {
-          versionName: updated.versionName,
-          versionCode: updated.versionCode,
-          isPublished: updated.isPublished,
-        },
-        ipAddress: req.ip,
-      });
-
-      res.json({
-        success: true,
-        release: updated,
-        ...androidApkService.getAdminOverview(requestHost),
-      });
-    } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Failed to update Android APK release.',
-      });
-    }
-  });
-
-  app.delete('/api/admin/android-apk/:id', (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const id = String(req.params.id || '').trim();
-      const deleted = androidApkService.deleteRelease(id);
-
-      subscriptionService.logAudit({
-        actorEmail: session?.email || 'ADMIN',
-        actorRole: 'ADMIN',
-        action: 'ANDROID_APK_DELETED',
-        targetEmail: session?.email || 'ADMIN',
-        entityType: 'Android_Apk_Releases',
-        entityId: deleted.deletedId,
-        details: { versionName: deleted.versionName },
-        ipAddress: req.ip,
-      });
-
-      res.json({
-        success: true,
-        deleted,
-        ...androidApkService.getAdminOverview(requestHost),
-      });
-    } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Failed to delete Android APK release.',
-      });
-    }
-  });
-
-  app.put('/api/admin/android-apk/settings', (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-      const customDownloadUrl =
-        req.body && typeof req.body.customDownloadUrl === 'string'
-          ? req.body.customDownloadUrl
-          : '';
-      const settings = androidApkService.updateSettings(
-        { customDownloadUrl },
-        session?.email || 'ADMIN',
-        requestHost
-      );
-
-      subscriptionService.logAudit({
-        actorEmail: session?.email || 'ADMIN',
-        actorRole: 'ADMIN',
-        action: 'ANDROID_APK_SETTINGS_UPDATED',
-        targetEmail: session?.email || 'ADMIN',
-        entityType: 'Android_Apk_Settings',
-        entityId: '1',
-        details: {
-          customDownloadUrl: settings.customDownloadUrl,
-          effectiveDownloadUrl: settings.effectiveDownloadUrl,
-        },
-        ipAddress: req.ip,
-      });
-
-      res.json({
-        success: true,
-        ...androidApkService.getAdminOverview(requestHost),
-      });
-    } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Failed to save official APK download URL.',
       });
     }
   });

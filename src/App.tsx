@@ -8,7 +8,6 @@ import {
 import type { AppTab } from './components/Header';
 import { ProfitBullLogo } from './components/ProfitBullLogo';
 import { LanguageProvider, useSubscriberLanguage } from './i18n/LanguageContext';
-import { usePWAInstall } from './hooks/usePWAInstall';
 import { alertSoundManager } from './utils/audioAlert';
 import {
   authFetch,
@@ -129,7 +128,6 @@ function isAdminOnlyTab(tab: AppTab): boolean {
 
 function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
   const { t } = useSubscriberLanguage();
-  const { isIOS } = usePWAInstall();
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
     () => !isNativeMobileSubscriberApp() && isAnyAdminPath()
   );
@@ -1238,7 +1236,6 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
           showRenewalBanner={showRenewalBanner}
           isCriticalExpiry={isCriticalExpiry}
           expiryCountdownText={subCountdown.fullCountdown}
-          isIOS={isIOS}
         />
 
         {scannerState && isSettingsOpen && (
