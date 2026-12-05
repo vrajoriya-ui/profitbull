@@ -22,6 +22,7 @@ import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
+import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
@@ -1430,6 +1431,7 @@ async function startServer() {
       '/api/paper',
       '/api/sensex',
       '/api/high-volume-options',
+      '/api/directional-momentum',
     ],
     requireActiveSubscriptionOrAdmin
   );
@@ -3179,6 +3181,85 @@ async function startServer() {
       res.status(err?.statusCode || 400).json({
         success: false,
         error: err?.message || 'Failed to exit High Volume Options position.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // STRICT DIRECTIONAL MOMENTUM STRATEGY (/api/directional-momentum/*)
+  // 1m & 5m VWAP + EMA 9/21 + HH/HL & LH/LL + RSI + False-Breakout Guards + ATM/ITM-1
+  // Protected by requireActiveSubscriptionOrAdmin; only QUALIFIED setups execute
+  // ============================================================================
+  app.get('/api/directional-momentum/dashboard', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const forceRefresh = String(req.query.refresh || '').trim() === '1';
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor, { forceRefresh });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to load Directional Momentum dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/directional-momentum/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor, {
+        forceRefresh: true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to refresh Directional Momentum scanner.',
+      });
+    }
+  });
+
+  app.post('/api/directional-momentum/execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+      if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
+        return res.status(400).json({ success: false, error: 'Valid F&O symbol is required.' });
+      }
+      const lots = req.body?.lots !== undefined ? Number(req.body.lots) : undefined;
+      const position = await directionalMomentumEngine.executeQualifiedSignal(actor, { symbol, lots });
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Directional Momentum order rejected.',
+      });
+    }
+  });
+
+  app.post('/api/directional-momentum/close', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required.' });
+      }
+      const position = await directionalMomentumEngine.closePosition(actor, tradeId, 'Manual exit');
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to close Directional Momentum position.',
       });
     }
   });
@@ -5045,6 +5126,61 @@ async function startServer() {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update High Volume Options config.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console Strict Directional Momentum Strategy Controls
+  // (/api/admin/directional-momentum/*)
+  // ============================================================================
+  app.get('/api/admin/directional-momentum/config', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const actor = buildSensexActor(admin);
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: dashboard.config, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Directional Momentum config.',
+      });
+    }
+  });
+
+  app.post('/api/admin/directional-momentum/config', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const updatedConfig = directionalMomentumEngine.updateConfig(req.body || {}, admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'DIRECTIONAL_MOMENTUM_CONFIG_UPDATED',
+        entityType: 'Directional_Momentum_Config',
+        entityId: 'global',
+        details: {
+          enabled: updatedConfig.enabled,
+          autoExecuteEnabled: updatedConfig.autoExecuteEnabled,
+          executionMode: updatedConfig.executionMode,
+          paperVerified: updatedConfig.paperVerified,
+          minVolumeSurgeRatio: updatedConfig.minVolumeSurgeRatio,
+          preferItmOneStrike: updatedConfig.preferItmOneStrike,
+          defaultLots: updatedConfig.defaultLots,
+        },
+        ipAddress: req.ip,
+      });
+      const actor = buildSensexActor(admin);
+      const dashboard = await directionalMomentumEngine.getDashboardData(actor, { forceRefresh: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: updatedConfig, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update Directional Momentum config.',
       });
     }
   });

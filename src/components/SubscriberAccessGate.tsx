@@ -21,7 +21,6 @@ import {
 } from '../utils/authClient';
 import { useSubscriberLanguage } from '../i18n/LanguageContext';
 import { LanguageSelector } from './LanguageSelector';
-import { AndroidAppDownloadCard } from './AndroidAppDownloadCard';
 import { ProfitBullLogo } from './ProfitBullLogo';
 import {
   Smartphone,
@@ -1148,9 +1147,6 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
               )}
             </div>
           </div>
-
-          {/* Public Download Android App Section (Visible without Login) */}
-          <AndroidAppDownloadCard />
 
           <p className="mt-5 text-center text-xs text-slate-500">
             Secure single-device subscriber access &middot; Profit Bull

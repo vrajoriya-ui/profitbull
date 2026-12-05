@@ -9,6 +9,7 @@ export type AdminNavSection =
   | 'plans'
   | 'live-trading'
   | 'qualified'
+  | 'directional-momentum'
   | 'high-volume-options'
   | 'sensex-options'
   | 'trade-history'
@@ -16,7 +17,6 @@ export type AdminNavSection =
   | 'static-ip'
   | 'reports'
   | 'notifications'
-  | 'android-app'
   | 'settings';
 
 export interface ConfirmDialogState {

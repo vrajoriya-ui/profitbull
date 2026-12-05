@@ -2990,19 +2990,24 @@ export class AngelBrokerService {
       throw new Error(`Blocked disallowed SmartAPI outbound host: ${targetUrl.hostname}`);
     }
 
-    const timeoutMs = options.timeoutMs || 8000;
+    const isAngelHost = targetUrl.hostname.toLowerCase() === 'apiconnect.angelone.in';
+    const baseTimeoutMs = options.timeoutMs || 12000;
+    const timeoutMs = isAngelHost ? Math.max(12000, baseTimeoutMs) : baseTimeoutMs;
     const proxyUrl = overrideProxyUrl !== undefined ? overrideProxyUrl : this.getValidatedProxyUrl();
 
-    // Direct IPv4 HTTPS request using https.Agent with custom dns.lookup (family: 4)
-    // and explicit TLS SNI servername so cloud proxies never hit SSL/Socket error 20.
+    // Direct IPv4 HTTPS request using https.Agent with custom dns.lookup (family: 4),
+    // Connection: close, explicit TLS SNI servername, and automatic retry on transient ECONNRESET/ETIMEDOUT.
     if (!proxyUrl) {
-      const directIpv4Https = (): Promise<{ ok: boolean; status: number; rawText: string }> =>
+      const directIpv4Https = (
+        useFreshAgent: boolean
+      ): Promise<{ ok: boolean; status: number; rawText: string }> =>
         new Promise((resolve, reject) => {
           const bodyBuf =
             options.body !== undefined ? Buffer.from(options.body, 'utf8') : undefined;
           const reqHeaders: Record<string, string> = {
             Host: targetUrl.host,
             'User-Agent': 'Profitbull-Backend/1.0',
+            Connection: 'close',
             ...(options.headers || {}),
           };
           if (bodyBuf && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
@@ -3021,6 +3026,10 @@ export class AngelBrokerService {
             else resolve(result!);
           };
 
+          const activeAgent = useFreshAgent
+            ? new https.Agent({ keepAlive: false, lookup: ipv4DnsLookup })
+            : IPV4_HTTPS_AGENT;
+
           const req = https.request(
             {
               protocol: 'https:',
@@ -3029,7 +3038,7 @@ export class AngelBrokerService {
               path: `${targetUrl.pathname}${targetUrl.search}`,
               method: options.method || 'GET',
               headers: reqHeaders,
-              agent: IPV4_HTTPS_AGENT,
+              agent: activeAgent,
               servername: targetUrl.hostname,
               timeout: timeoutMs,
             },
@@ -3067,34 +3076,56 @@ export class AngelBrokerService {
           req.end();
         });
 
-      try {
-        return await directIpv4Https();
-      } catch (ipv4Err: any) {
-        const ipv4Reason = describeOutboundNetworkError(ipv4Err, timeoutMs);
-        // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        timer.unref?.();
+      const isTransientSocketErr = (err: any): boolean => {
+        const code = String(err?.cause?.code || err?.code || '');
+        const msg = String(err?.cause?.message || err?.message || '');
+        return (
+          /^(ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|EAI_AGAIN|ERR_SOCKET_CLOSED|UND_ERR_SOCKET)$/.test(
+            code
+          ) || /socket hang up|ECONNRESET|ETIMEDOUT|timed out/i.test(msg)
+        );
+      };
+
+      const maxAttempts = isAngelHost ? 3 : 2;
+      let lastIpv4Err: any = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          const res = await fetch(targetUrlStr, {
-            method: options.method || 'GET',
-            signal: controller.signal,
-            headers: {
-              'User-Agent': 'Profitbull-Backend/1.0',
-              ...(options.headers || {}),
-            },
-            body: options.body,
-          });
-          const rawText = await res.text();
-          return { ok: res.ok, status: res.status, rawText };
-        } catch (fetchErr: any) {
-          const fetchReason = describeOutboundNetworkError(fetchErr, timeoutMs);
-          throw new Error(
-            `HTTPS ${targetUrl.hostname} failed [IPv4 Agent: ${ipv4Reason}; Fetch Fallback: ${fetchReason}]`
-          );
-        } finally {
-          clearTimeout(timer);
+          return await directIpv4Https(attempt > 1);
+        } catch (err: any) {
+          lastIpv4Err = err;
+          if (attempt < maxAttempts && isTransientSocketErr(err)) {
+            await new Promise((r) => setTimeout(r, 300 * attempt));
+            continue;
+          }
+          break;
         }
+      }
+
+      const ipv4Reason = describeOutboundNetworkError(lastIpv4Err, timeoutMs);
+      // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
+      const fetchTimeoutMs = Math.max(timeoutMs, 12000);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
+      timer.unref?.();
+      try {
+        const res = await fetch(targetUrlStr, {
+          method: options.method || 'GET',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Profitbull-Backend/1.0',
+            ...(options.headers || {}),
+          },
+          body: options.body,
+        });
+        const rawText = await res.text();
+        return { ok: res.ok, status: res.status, rawText };
+      } catch (fetchErr: any) {
+        const fetchReason = describeOutboundNetworkError(fetchErr, fetchTimeoutMs);
+        throw new Error(
+          `HTTPS ${targetUrl.hostname} failed [IPv4 Agent: ${ipv4Reason}; Fetch Fallback: ${fetchReason}]`
+        );
+      } finally {
+        clearTimeout(timer);
       }
     }
 
@@ -3237,7 +3268,7 @@ export class AngelBrokerService {
     await this.ensureOutboundIpDetected();
     const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_LOGIN_URL, {
       method: 'POST',
-      timeoutMs: params.timeoutMs || 6500,
+      timeoutMs: params.timeoutMs || 12000,
       headers: this.buildSmartApiHeaders(false, { apiKey: params.apiKey.trim() }),
       body: JSON.stringify({
         clientcode: params.clientCode.trim().toUpperCase(),
@@ -3768,7 +3799,7 @@ export class AngelBrokerService {
         clientCode: this.clientCode,
         mpin: this.mpin,
         totp: currentTotp,
-        timeoutMs: 6500,
+        timeoutMs: 12000,
       });
 
       const json = loginRes.json;
@@ -4844,7 +4875,7 @@ export class AngelBrokerService {
           SMARTAPI_MARKET_QUOTE_URL,
           {
             method: 'POST',
-            timeoutMs: 6500,
+            timeoutMs: 12000,
             body: JSON.stringify({
               mode: 'FULL',
               exchangeTokens: {
@@ -4922,7 +4953,7 @@ export class AngelBrokerService {
         SMARTAPI_HISTORICAL_CANDLE_URL,
         {
           method: 'POST',
-          timeoutMs: 6500,
+          timeoutMs: 12000,
           body: JSON.stringify({
             exchange,
             symboltoken,
@@ -4970,7 +5001,7 @@ export class AngelBrokerService {
         await this.ensureOutboundIpDetected();
         const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_REFRESH_TOKEN_URL, {
           method: 'POST',
-          timeoutMs: 6500,
+          timeoutMs: 12000,
           headers: this.buildSmartApiHeaders(true, {
             apiKey: auth.apiKey,
             jwtToken: auth.jwtToken,

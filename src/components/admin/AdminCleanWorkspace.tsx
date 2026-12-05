@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   CircleUser,
   ClipboardCheck,
+  Compass,
   CreditCard,
   Globe,
   History,
@@ -25,7 +26,6 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
-  Smartphone,
   Square,
   Target,
   TrendingDown,
@@ -73,11 +73,6 @@ const AdminTradingAndSystemViews = lazy(() =>
     default: m.AdminTradingAndSystemViews,
   }))
 );
-const AdminAndroidAppPanel = lazy(() =>
-  import('./AdminAndroidAppPanel').then((m) => ({
-    default: m.AdminAndroidAppPanel,
-  }))
-);
 const AdminSensexControlsPanel = lazy(() =>
   import('../AdminSensexControlsPanel').then((m) => ({
     default: m.AdminSensexControlsPanel,
@@ -91,6 +86,11 @@ const AdminStaticIpManagementPanel = lazy(() =>
 const HighVolumeOptionsPanel = lazy(() =>
   import('../HighVolumeOptionsPanel').then((m) => ({
     default: m.HighVolumeOptionsPanel,
+  }))
+);
+const DirectionalMomentumPanel = lazy(() =>
+  import('../DirectionalMomentumPanel').then((m) => ({
+    default: m.DirectionalMomentumPanel,
   }))
 );
 const AdminAutonomousTradingPanel = lazy(() =>
@@ -134,6 +134,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'plans', label: 'Subscription Plans', icon: CreditCard },
   { key: 'live-trading', label: 'Live Trading Monitor', icon: BriefcaseBusiness },
   { key: 'qualified', label: 'Qualified Stocks / Options', icon: Radar },
+  { key: 'directional-momentum', label: 'Directional Momentum', icon: Compass },
   { key: 'high-volume-options', label: 'High Vol Options & Trail SL', icon: Activity },
   { key: 'sensex-options', label: 'SENSEX Options (BSE)', icon: Zap },
   { key: 'trade-history', label: 'Trading History', icon: History },
@@ -141,7 +142,6 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'static-ip', label: 'Static Outbound IP', icon: Globe },
   { key: 'reports', label: 'Reports & Performance', icon: ChartNoAxesCombined },
   { key: 'notifications', label: 'Notifications', icon: Bell },
-  { key: 'android-app', label: 'Android App', icon: Smartphone },
   { key: 'settings', label: 'System Settings', icon: Settings },
 ];
 
@@ -1794,6 +1794,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
               <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
             </Suspense>
           )}
+          {activeSection === 'directional-momentum' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <DirectionalMomentumPanel isAdmin onNotify={notify} />
+            </Suspense>
+          )}
           {activeSection === 'high-volume-options' && (
             <Suspense fallback={<AdminSectionFallback />}>
               <HighVolumeOptionsPanel isAdmin onNotify={notify} />
@@ -1807,11 +1812,6 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           {activeSection === 'static-ip' && (
             <Suspense fallback={<AdminSectionFallback />}>
               <AdminStaticIpManagementPanel onNotify={notify} />
-            </Suspense>
-          )}
-          {activeSection === 'android-app' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminAndroidAppPanel onNotify={notify} onConfirm={openConfirm} />
             </Suspense>
           )}
         </main>

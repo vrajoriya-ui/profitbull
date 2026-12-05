@@ -57,8 +57,8 @@ const SensexOptionsDashboard = lazy(() =>
 const HighVolumeOptionsPanel = lazy(() =>
   import('./HighVolumeOptionsPanel').then((m) => ({ default: m.HighVolumeOptionsPanel }))
 );
-const AndroidAppDownloadCard = lazy(() =>
-  import('./AndroidAppDownloadCard').then((m) => ({ default: m.AndroidAppDownloadCard }))
+const DirectionalMomentumPanel = lazy(() =>
+  import('./DirectionalMomentumPanel').then((m) => ({ default: m.DirectionalMomentumPanel }))
 );
 
 const PanelLoadingFallback: React.FC = () => (
@@ -160,7 +160,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   );
 
   // Interactive states for Signals & Positions
-  const [signalSource, setSignalSource] = useState<'OPTIONS' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'>('OPTIONS');
+  const [signalSource, setSignalSource] = useState<'OPTIONS' | 'DIRECTIONAL' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'>('OPTIONS');
   const [categoryFilter, setCategoryFilter] = useState<
     'ALL' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'FO_STOCK' | 'COMMODITY'
   >('ALL');
@@ -1733,11 +1733,6 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </div>
               )}
             </section>
-
-            {/* Download Profit Bull Android App (Available directly on Subscriber Dashboard) */}
-            <Suspense fallback={<PanelLoadingFallback />}>
-              <AndroidAppDownloadCard variant="subscriber" />
-            </Suspense>
           </div>
         )}
 
@@ -1745,7 +1740,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
         {navKey === 'signals' && (
           <div className="space-y-4 pb-fade-in">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center p-1 rounded-lg bg-[#0D1322] border border-slate-800/80 text-xs">
+              <div className="inline-flex items-center p-1 rounded-lg bg-[#0D1322] border border-slate-800/80 text-xs overflow-x-auto max-w-full">
                 <button
                   type="button"
                   onClick={() => {
@@ -1760,6 +1755,18 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 >
                   <ChartCandlestick size={14} strokeWidth={PB_ICON_STROKE} />
                   <span>Options ({allQualifiedOptionsCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSignalSource('DIRECTIONAL')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    signalSource === 'DIRECTIONAL'
+                      ? 'bg-sky-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Radar size={14} strokeWidth={PB_ICON_STROKE} />
+                  <span>Directional Momentum</span>
                 </button>
                 <button
                   type="button"
@@ -1854,6 +1861,10 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             {signalSource === 'SENSEX' ? (
               <Suspense fallback={<PanelLoadingFallback />}>
                 <SensexOptionsDashboard onTradeChanged={onRefreshPerformance} />
+              </Suspense>
+            ) : signalSource === 'DIRECTIONAL' ? (
+              <Suspense fallback={<PanelLoadingFallback />}>
+                <DirectionalMomentumPanel />
               </Suspense>
             ) : signalSource === 'HIGH_VOL_OPTIONS' ? (
               <Suspense fallback={<PanelLoadingFallback />}>
@@ -2022,10 +2033,6 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 onLogout={onLogout}
                 onOpenScanner={closeAccountDrawer}
               />
-            </Suspense>
-
-            <Suspense fallback={<PanelLoadingFallback />}>
-              <AndroidAppDownloadCard variant="subscriber" />
             </Suspense>
 
             <div className="flex items-center justify-end gap-4 pt-2 border-t border-slate-800/70 text-[11px] text-slate-500">

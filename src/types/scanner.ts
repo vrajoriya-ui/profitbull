@@ -2107,8 +2107,174 @@ export interface AutonomousTradingDaemonStatus {
   updatedAt: string;
 }
 
+// ============================================================================
+// STRICT DIRECTIONAL MOMENTUM STRATEGY (1m & 5m VWAP + EMA 9/21 + HH/HL + RSI)
+// ============================================================================
 
+export type DirectionalMomentumAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
 
+export type DirectionalMarketStructure = 'HH_HL' | 'LH_LL' | 'SIDEWAYS';
 
+export interface DirectionalCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
 
+export interface DirectionalMomentumIndicators {
+  spotPrice: number;
+  spotChangePercent: number;
+  vwap: number;
+  vwapTrend: 'RISING' | 'FALLING' | 'FLAT';
+  spotVsVwap: 'ABOVE' | 'BELOW' | 'AT_VWAP';
+  ema9_1m: number;
+  ema21_1m: number;
+  ema9_5m: number;
+  ema21_5m: number;
+  emaAlignment: 'BULLISH' | 'BEARISH' | 'CONFLICTING';
+  marketStructure: DirectionalMarketStructure;
+  rsi14: number;
+  volumeSurgeRatio: number;
+  sustainedVolumeConfirmed: boolean;
+  resistanceLevel: number;
+  supportLevel: number;
+  breakoutConfirmedByClose: boolean;
+  retestOrFollowThroughConfirmed: boolean;
+  candleCount1m: number;
+  candleCount5m: number;
+}
 
+export interface DirectionalOptionStrikeSelection {
+  exchange: 'NFO' | 'BFO';
+  optionType: 'CE' | 'PE';
+  moneyness: 'ATM' | 'ITM_1';
+  strikePrice: number;
+  expiryDate: string;
+  tradingsymbol: string;
+  symboltoken: string | null;
+  lotSize: number;
+  ltp: number;
+  premiumChangePercent: number;
+  volume: number;
+  openInterest: number;
+  oiChange: number;
+  oiChangePercent: number;
+  bidPrice: number;
+  askPrice: number;
+  spreadPercent: number;
+  trailingSlPoints: number;
+  trailingSlTierLabel: string;
+  initialStopLoss: number;
+  targetPrice: number;
+  dataSource: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'SENSEX_BFO_LIVE' | 'UNAVAILABLE';
+}
+
+export interface DirectionalMomentumSignal {
+  signalId: string;
+  symbol: string;
+  instrumentGroup: 'INDEX' | 'FO_STOCK';
+  exchange: 'NSE' | 'BSE';
+  action: DirectionalMomentumAction;
+  qualified: boolean;
+  statusLabel: 'QUALIFIED' | 'NO TRADE';
+  indicators: DirectionalMomentumIndicators;
+  selectedStrike: DirectionalOptionStrikeSelection | null;
+  confirmationChecks: DirectionalCheckItem[];
+  falseBreakoutGuards: DirectionalCheckItem[];
+  rejectionReasons: string[];
+  confirmationNotes: string[];
+  confidenceScore: number;
+  dataSource: string;
+  scannedAt: string;
+}
+
+export interface DirectionalMomentumConfig {
+  enabled: boolean;
+  autoExecuteEnabled: boolean;
+  executionMode: 'PAPER_TRADING' | 'LIVE';
+  minVolumeSurgeRatio: number;
+  bullishRsiMin: number;
+  bearishRsiMax: number;
+  maxSpreadPercent: number;
+  minOptionVolume: number;
+  minOptionOiChangePercent: number;
+  preferItmOneStrike: boolean;
+  riskRewardRatio: number;
+  defaultLots: number;
+  maxOpenPositions: number;
+  maxDailyTrades: number;
+  paperVerified: boolean;
+  paperVerifiedAt: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface DirectionalMomentumTrade {
+  id: string;
+  subscriberId: string;
+  subscriberEmail: string;
+  tradeDate: string;
+  executionMode: 'PAPER_TRADING' | 'LIVE';
+  symbol: string;
+  exchange: 'NFO' | 'BFO';
+  tradingsymbol: string;
+  symboltoken: string | null;
+  optionType: 'CE' | 'PE';
+  moneyness: 'ATM' | 'ITM_1';
+  strikePrice: number;
+  expiryDate: string;
+  lots: number;
+  lotSize: number;
+  quantity: number;
+  entryPrice: number;
+  currentPremium: number;
+  highestPremium: number;
+  trailingSlPoints: number;
+  initialStopLoss: number;
+  activeTrailingSl: number;
+  targetPrice: number;
+  grossPnl: number;
+  netPnl: number;
+  pnlPercent: number;
+  status: 'OPEN' | 'TARGET_HIT' | 'TRAILING_SL_EXIT' | 'MANUAL_EXIT' | 'SQUARED_OFF' | 'REJECTED';
+  orderStatus: 'PAPER_FILLED' | 'CONFIRMED' | 'EXIT_CONFIRMED' | 'REJECTED';
+  brokerOrderId: string | null;
+  exitBrokerOrderId: string | null;
+  entryTime: string;
+  exitTime: string | null;
+  exitPrice: number | null;
+  exitReason: string | null;
+}
+
+export interface DirectionalMomentumPaperMetrics {
+  totalPaperTrades: number;
+  closedPaperTrades: number;
+  winningPaperTrades: number;
+  losingPaperTrades: number;
+  winRatePct: number;
+  netPaperPnl: number;
+  paperVerified: boolean;
+  paperVerifiedAt: string | null;
+}
+
+export interface DirectionalMomentumDashboardData {
+  istTime: string;
+  lastRefreshedAt: string | null;
+  config: DirectionalMomentumConfig;
+  paperMetrics: DirectionalMomentumPaperMetrics;
+  qualifiedSignals: DirectionalMomentumSignal[];
+  noTradeSignals: DirectionalMomentumSignal[];
+  openPositions: DirectionalMomentumTrade[];
+  closedToday: DirectionalMomentumTrade[];
+  summary: {
+    totalScanned: number;
+    qualifiedCount: number;
+    buyCeCount: number;
+    buyPeCount: number;
+    noTradeCount: number;
+    openPositionsCount: number;
+    todayTradesCount: number;
+    liveNetPnl: number;
+  };
+}

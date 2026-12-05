@@ -743,7 +743,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1 p-1 bg-[#070D19] border border-slate-800 rounded-lg">
+            <div className="flex items-center gap-1 p-1 bg-[#070D19] border border-slate-800 rounded-lg overflow-x-auto max-w-full">
               {(
                 [
                   ['positions', `Active Trades (${activePositions.length})`],

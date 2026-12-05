@@ -5,6 +5,7 @@ import { marketEngine } from './marketEngine';
 import { foTradingEngine } from './foTradingEngine';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
+import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { angelBrokerService } from './angelBrokerService';
 import type {
   AutonomousDaemonExecutionMode,
@@ -661,6 +662,14 @@ class AutonomousTradingDaemon {
           symbols: [] as string[],
         }));
         hvOrdersPlaced = hvExec.placed;
+
+        // 3b. Refresh Strict Directional Momentum Strategy (1m/5m VWAP + EMA 9/21 + HH/HL + RSI)
+        await directionalMomentumEngine.refreshAll(false).catch(() => {});
+        const dmExec = await directionalMomentumEngine.runAutonomousExecutionIfEligible().catch(() => ({
+          placed: 0,
+          symbols: [] as string[],
+        }));
+        hvOrdersPlaced += dmExec.placed;
       }
 
       // 4. Periodic broker order reconciliation
@@ -1001,6 +1010,19 @@ class AutonomousTradingDaemon {
           `Emergency STOP ALL TRADING by ${adminEmail}: ${reason}`
         );
         hvClosed = hvRes.closedCount;
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 5. Halt Strict Directional Momentum auto-trading (+ square off open positions if requested)
+    try {
+      directionalMomentumEngine.updateConfig({ autoExecuteEnabled: false }, adminEmail);
+      if (squareOffOpenPositions) {
+        await directionalMomentumEngine.squareOffAllOpenPositions(
+          adminEmail,
+          `Emergency STOP ALL TRADING by ${adminEmail}: ${reason}`
+        );
       }
     } catch {
       // Non-fatal
