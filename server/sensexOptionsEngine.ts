@@ -1279,8 +1279,21 @@ class SensexOptionsEngine {
         // 6. Update MTM P&L, Trailing Stop-Loss, Target/SL exits, and Mandatory Same-Day Square-Off
         await this.evaluateOpenPositionsAndSquareOff();
 
-        // 7. Run auto-trading cycle if enabled and within trading window
-        if (this.config.enabled && this.config.autoTradingEnabled) {
+        // 7. Run auto-trading cycle if enabled, within trading window, and 24/7 daemon is not paused/emergency-stopped
+        let daemonAllowsNewEntries = true;
+        try {
+          const dRow = getDb()
+            .prepare(
+              `SELECT enabled, paused, emergency_stop_active FROM Autonomous_Trading_Daemon_State WHERE id = 1`
+            )
+            .get() as { enabled?: number; paused?: number; emergency_stop_active?: number } | undefined;
+          if (dRow && (dRow.emergency_stop_active || !dRow.enabled || dRow.paused)) {
+            daemonAllowsNewEntries = false;
+          }
+        } catch {
+          daemonAllowsNewEntries = true;
+        }
+        if (this.config.enabled && this.config.autoTradingEnabled && daemonAllowsNewEntries) {
           await this.runAutoTradingCycle();
         }
       } finally {

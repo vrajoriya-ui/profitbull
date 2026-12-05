@@ -19,6 +19,9 @@ spec:
       annotations:
         autoscaling.knative.dev/minScale: "1"
         autoscaling.knative.dev/maxScale: "5"
+        # CRITICAL FOR 24/7 LOGIN-INDEPENDENT AUTO TRADING:
+        # Keeps CPU always allocated even when zero HTTP requests or logged-in users are active.
+        run.googleapis.com/cpu-throttling: "false"
         run.googleapis.com/execution-environment: gen2
         # Direct VPC Egress routing 100% of outbound traffic through Cloud NAT
         run.googleapis.com/network-interfaces: '[{"network":"profit-bull-vpc","subnetwork":"profit-bull-subnet"}]'
@@ -39,6 +42,8 @@ spec:
               value: production
             - name: GCP_REGION
               value: asia-south2
+            - name: EXPECTED_STATIC_IP
+              value: <RESERVED_STATIC_IP>
             - name: ANGEL_RESERVED_STATIC_IP
               value: <RESERVED_STATIC_IP>
             - name: ANGEL_REGISTERED_STATIC_IP
@@ -100,6 +105,11 @@ spec:
                 secretKeyRef:
                   key: latest
                   name: profit-bull-deploy-verify-token
+            - name: AUTONOMOUS_SCHEDULER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: profit-bull-autonomous-scheduler-secret
           livenessProbe:
             httpGet:
               path: /api/health

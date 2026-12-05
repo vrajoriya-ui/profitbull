@@ -1378,16 +1378,130 @@ class HighVolumeOptionsEngine {
     };
   }
 
+  /**
+   * Autonomous execution for confirmed High-Volume Option signals (independent of user logins).
+   * Enforces:
+   * - Daemon is enabled, not paused, and Emergency Stop is not active.
+   * - High Volume Options `enabled` and `autoExecuteEnabled` are true.
+   * - Live option chain data is available (fail-closed).
+   * - Only confirmed `BUY_CE` / `BUY_PE` setups execute; duplicate prevention & strike trailing SL apply.
+   */
+  public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
+    this.ensureSchema();
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.autoExecuteEnabled || !this.isLiveDataAvailable()) {
+      return { placed: 0, symbols: [] };
+    }
+
+    const db = getDb();
+    try {
+      const daemonRow = db
+        .prepare(
+          `SELECT enabled, paused, emergency_stop_active FROM Autonomous_Trading_Daemon_State WHERE id = 1`
+        )
+        .get() as { enabled?: number; paused?: number; emergency_stop_active?: number } | undefined;
+      if (daemonRow && (daemonRow.emergency_stop_active || !daemonRow.enabled || daemonRow.paused)) {
+        return { placed: 0, symbols: [] };
+      }
+    } catch {
+      // Daemon table may not be initialized yet
+    }
+
+    const ist = getIstMeta();
+    const isWeekday = ist.dayOfWeek >= 1 && ist.dayOfWeek <= 5;
+    const withinNseEntryWindow =
+      isWeekday && ist.minutesOfDay >= 9 * 60 + 20 && ist.minutesOfDay < 15 * 60 + 10;
+    if (!withinNseEntryWindow) {
+      return { placed: 0, symbols: [] };
+    }
+
+    const qualified = Array.from(this.latestSignals.values())
+      .filter((s) => s.confirmed && (s.action === 'BUY_CE' || s.action === 'BUY_PE'))
+      .sort((a, b) => b.strengthScore - a.strengthScore);
+
+    if (qualified.length === 0) {
+      return { placed: 0, symbols: [] };
+    }
+
+    const adminRow = db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name
+         FROM Users u
+         INNER JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(u.email) AND adm.is_active = 1
+         LIMIT 1`
+      )
+      .get() as { id?: string; email?: string; full_name?: string } | undefined;
+
+    const adminActor: HighVolumeActorContext = {
+      subscriberId: adminRow?.id || 'admin',
+      email: adminRow?.email || 'admin@profitbull.local',
+      fullName: adminRow?.full_name || 'Administrator',
+      role: 'ADMIN',
+    };
+
+    const placedSymbols: string[] = [];
+    for (const sig of qualified) {
+      try {
+        await this.executeConfirmedSignal(adminActor, { symbol: sig.symbol });
+        placedSymbols.push(sig.tradingsymbol || sig.symbol);
+      } catch {
+        // Expected when duplicate guard, max open positions, or safety gate blocks entry
+      }
+    }
+
+    return { placed: placedSymbols.length, symbols: placedSymbols };
+  }
+
+  /**
+   * Emergency STOP ALL TRADING square-off across all open High Volume Options positions.
+   */
+  public async squareOffAllOpenPositions(
+    actorEmail: string,
+    reason = 'Emergency STOP ALL TRADING'
+  ): Promise<{ closedCount: number; failedCount: number }> {
+    this.ensureSchema();
+    const db = getDb();
+    const openRows = db
+      .prepare(`SELECT * FROM High_Volume_Options_Trades WHERE status = 'OPEN'`)
+      .all() as any[];
+
+    let closedCount = 0;
+    let failedCount = 0;
+    for (const row of openRows) {
+      const pos = this.rowToPosition(row);
+      try {
+        await this.exitPositionInternal(
+          pos,
+          pos.currentPremium > 0 ? pos.currentPremium : pos.entryPrice,
+          pos.activeTrailingSl,
+          pos.highestPremium,
+          pos.slRaisedCount,
+          'SQUARED_OFF',
+          `${reason} (${actorEmail})`
+        );
+        closedCount += 1;
+      } catch {
+        failedCount += 1;
+      }
+    }
+    return { closedCount, failedCount };
+  }
+
   public startBackgroundScheduler(): void {
     this.ensureSchema();
     if (this.backgroundTimer) return;
     this.backgroundTimer = setInterval(() => {
       const cfg = this.getConfig();
       if (!cfg.enabled) return;
-      void this.refreshAll().catch(() => {
-        // Non-fatal background refresh error; engine remains fail-closed
-      });
+      void this.refreshAll()
+        .then(() => this.runAutonomousExecutionIfEligible())
+        .catch(() => {
+          // Non-fatal background refresh error; engine remains fail-closed
+        });
     }, BACKGROUND_POLL_MS);
+    if (typeof this.backgroundTimer.unref === 'function') {
+      this.backgroundTimer.unref();
+    }
   }
 }
 

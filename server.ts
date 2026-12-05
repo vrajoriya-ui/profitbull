@@ -22,6 +22,7 @@ import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
+import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import { androidApkService } from './server/androidApkService.ts';
@@ -282,13 +283,58 @@ async function startServer() {
     next();
   };
 
-  // Public Health & Plans Endpoints
+  // Public Health & Plans Endpoints (Cloud Run liveness/readiness + non-sensitive 24/7 daemon heartbeat)
   app.get('/api/health', (req, res) => {
     res.json({
       status: 'OK',
       istTime: marketEngine.formatISTTime(marketEngine.getISTDate()),
       engine: 'NSE Smart Intraday Scanner v2.4',
+      autonomousTrading: autonomousTradingDaemon.getPublicHealthSummary(),
     });
+  });
+
+  // Google Cloud Scheduler 24/7 Heartbeat & Automatic Recovery Endpoint (No user login session required)
+  // Secured strictly via constant-time shared secret header X-Autonomous-Secret (fail-closed).
+  app.post('/api/internal/autonomous-tick', adminRateLimiter, async (req, res) => {
+    try {
+      const configuredSecret = String(process.env.AUTONOMOUS_SCHEDULER_SECRET || '').trim();
+      if (!configuredSecret) {
+        return res.status(503).json({
+          success: false,
+          errorCode: 'SCHEDULER_SECRET_UNCONFIGURED',
+          error:
+            'AUTONOMOUS_SCHEDULER_SECRET is not configured in backend environment / Secret Manager.',
+        });
+      }
+
+      const providedSecret = String(req.headers['x-autonomous-secret'] || '').trim();
+      const expectedBuf = Buffer.from(configuredSecret, 'utf8');
+      const providedBuf = Buffer.from(providedSecret, 'utf8');
+      if (
+        !providedSecret ||
+        expectedBuf.length !== providedBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, providedBuf)
+      ) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHORIZED_SCHEDULER_TICK',
+          error: 'Invalid or missing X-Autonomous-Secret header.',
+        });
+      }
+
+      const cycle = await autonomousTradingDaemon.runCycle('CLOUD_SCHEDULER');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        cycle,
+        daemon: autonomousTradingDaemon.getPublicHealthSummary(),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Autonomous scheduler tick failed.',
+      });
+    }
   });
 
   // Authenticated Post-Deploy Static Outbound IP Verification Endpoint (for Cloud Run CI/CD & Admin scripts)
@@ -865,12 +911,19 @@ async function startServer() {
 
   app.post('/api/auth/logout', requireAuthenticatedUser, (req, res) => {
     const auth = (req as any).authSession;
+    // IMPORTANT: Logging out only terminates the user's dashboard access session.
+    // It NEVER stops, pauses, or disconnects the 24/7 backend autonomous trading engine or Angel One SmartAPI sessions.
     subscriptionService.logoutSession({
       email: auth.email,
       role: auth.role,
       ipAddress: req.ip,
     });
-    res.json({ success: true, message: 'Logged out successfully.' });
+    res.json({
+      success: true,
+      message:
+        'Logged out successfully. Backend 24/7 Auto Trading continues independently without active dashboard logins.',
+      autonomousTradingUnaffected: true,
+    });
   });
 
   // Share Market Trading Disclaimer Gate Endpoints (Requires authenticated session)
@@ -4996,6 +5049,141 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // Admin Console 24/7 Login-Independent Autonomous Trading Controls
+  // (/api/admin/autonomous-trading/*)
+  // ============================================================================
+  app.get('/api/admin/autonomous-trading/status', requireAdmin, (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        status: autonomousTradingDaemon.getStatus(),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to fetch 24/7 autonomous trading status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/autonomous-trading/control', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+
+      const action = String(req.body?.action || '').trim().toUpperCase();
+      let resultMeta: Record<string, any> = {};
+      let updatedStatus = autonomousTradingDaemon.getStatus();
+
+      switch (action) {
+        case 'ENABLE':
+          updatedStatus = autonomousTradingDaemon.enable(admin.email);
+          break;
+        case 'DISABLE':
+          updatedStatus = autonomousTradingDaemon.disable(admin.email);
+          break;
+        case 'PAUSE':
+          updatedStatus = autonomousTradingDaemon.pause(admin.email);
+          break;
+        case 'RESUME':
+          updatedStatus = autonomousTradingDaemon.resume(admin.email);
+          break;
+        case 'SET_MODE': {
+          const targetMode = String(req.body?.mode || '').trim().toUpperCase();
+          if (targetMode !== 'PAPER_TRADING' && targetMode !== 'LIVE') {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid execution mode. Must be PAPER_TRADING or LIVE.',
+            });
+          }
+          updatedStatus = autonomousTradingDaemon.setExecutionMode(targetMode, admin.email);
+          resultMeta = { targetMode };
+          break;
+        }
+        case 'RUN_PAPER_TEST': {
+          const cycle = await autonomousTradingDaemon.runCycle('ADMIN_MANUAL', {
+            forcePaperTest: true,
+            actorEmail: admin.email,
+          });
+          updatedStatus = autonomousTradingDaemon.getStatus();
+          resultMeta = { cycle };
+          break;
+        }
+        case 'RECONCILE_NOW': {
+          const recovery = await autonomousTradingDaemon.performStartupRecovery(
+            'ADMIN_MANUAL',
+            admin.email
+          );
+          updatedStatus = autonomousTradingDaemon.getStatus();
+          resultMeta = { recovery };
+          break;
+        }
+        case 'EMERGENCY_STOP_ALL': {
+          const reason =
+            typeof req.body?.reason === 'string' && req.body.reason.trim()
+              ? req.body.reason.trim().slice(0, 240)
+              : 'Admin triggered Emergency STOP ALL TRADING';
+          const squareOffOpenPositions = req.body?.squareOffOpenPositions !== false;
+          const stopRes = await autonomousTradingDaemon.emergencyStopAll(
+            admin.email,
+            reason,
+            squareOffOpenPositions
+          );
+          updatedStatus = stopRes.status;
+          resultMeta = {
+            closedPositions: stopRes.closedPositions,
+            cancelledPendingOrders: stopRes.cancelledPendingOrders,
+            squareOffOpenPositions,
+          };
+          break;
+        }
+        case 'CLEAR_EMERGENCY_STOP':
+          updatedStatus = autonomousTradingDaemon.clearEmergencyStop(admin.email);
+          break;
+        default:
+          return res.status(400).json({
+            success: false,
+            error:
+              'Unsupported action. Allowed actions: ENABLE, DISABLE, PAUSE, RESUME, SET_MODE, RUN_PAPER_TEST, RECONCILE_NOW, EMERGENCY_STOP_ALL, CLEAR_EMERGENCY_STOP.',
+          });
+      }
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: `AUTONOMOUS_TRADING_${action}`,
+        entityType: 'Autonomous_Trading_Daemon_State',
+        entityId: 'global',
+        details: {
+          state: updatedStatus.state,
+          executionMode: updatedStatus.executionMode,
+          enabled: updatedStatus.enabled,
+          paused: updatedStatus.paused,
+          emergencyStopActive: updatedStatus.emergencyStopActive,
+          ...resultMeta,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        action,
+        status: updatedStatus,
+        ...resultMeta,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to apply autonomous trading control.',
+      });
+    }
+  });
+
   app.get('/api/admin/sensex/audit-logs', (req, res) => {
     const admin = (req as any).authSession;
     if (!admin || admin.role !== 'ADMIN') {
@@ -5259,6 +5447,7 @@ async function startServer() {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
+    autonomousTradingDaemon.start();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;

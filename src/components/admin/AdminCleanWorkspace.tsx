@@ -93,6 +93,11 @@ const HighVolumeOptionsPanel = lazy(() =>
     default: m.HighVolumeOptionsPanel,
   }))
 );
+const AdminAutonomousTradingPanel = lazy(() =>
+  import('./AdminAutonomousTradingPanel').then((m) => ({
+    default: m.AdminAutonomousTradingPanel,
+  }))
+);
 
 const AdminSectionFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
@@ -123,6 +128,7 @@ const SIDEBAR_ITEMS: Array<{
   icon: LucideIcon;
 }> = [
   { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { key: 'autonomous-trading', label: '24/7 Auto Trading', icon: Bot },
   { key: 'subscribers', label: 'Subscriber Management', icon: Users },
   { key: 'approvals', label: 'Subscription Approval', icon: ClipboardCheck },
   { key: 'plans', label: 'Subscription Plans', icon: CreditCard },
@@ -1781,6 +1787,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                 sessionMode={scannerState?.mode || 'LIVE'}
                 onSetSessionMode={onSetSessionMode}
               />
+            </Suspense>
+          )}
+          {activeSection === 'autonomous-trading' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
             </Suspense>
           )}
           {activeSection === 'high-volume-options' && (

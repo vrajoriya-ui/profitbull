@@ -4685,10 +4685,24 @@ class FOTradingEngine {
       return;
     }
 
-    // Strict Static Outbound IP Gate: Halt only if Angel One actually rejected the active outgoing IP
-    if (!angelBrokerService.isStaticIpVerified()) {
+    // Respect 24/7 Autonomous Daemon state (Emergency Stop / Disabled / Paused) without circular import
+    const db = getDb();
+    try {
+      const daemonRow = db
+        .prepare(
+          `SELECT enabled, paused, emergency_stop_active FROM Autonomous_Trading_Daemon_State WHERE id = 1`
+        )
+        .get() as { enabled?: number; paused?: number; emergency_stop_active?: number } | undefined;
+      if (daemonRow && (daemonRow.emergency_stop_active || !daemonRow.enabled || daemonRow.paused)) {
+        return;
+      }
+    } catch {
+      // Daemon table may not be initialized yet during early boot
+    }
+
+    const staticIpVerified = angelBrokerService.isStaticIpVerified();
+    if (!staticIpVerified) {
       this.syncStaticIpMismatchAlert();
-      return;
     }
 
     const ist = getCurrentISTParts();
@@ -4721,7 +4735,6 @@ class FOTradingEngine {
     const top2 = this.markTop2HighVolumeSignals(allWindowSignals);
     if (top2.length === 0) return;
 
-    const db = getDb();
     const eligibleTargets: Array<{
       subscriberId: string;
       subscriberEmail: string | null;
@@ -4729,12 +4742,18 @@ class FOTradingEngine {
       subscriberMobile: string | null;
     }> = [];
 
-    // 1. Admin account (only if Admin strategy is in BROKER_LIVE + auto-enabled and Angel One session is verified)
-    if (
+    // 1. Admin account:
+    // - In BROKER_LIVE mode: strictly requires verified Static Outbound IP + verified SmartAPI session (fail-closed)
+    // - In PAPER_TRADING mode: executes autonomously without requiring live broker session so paper testing can be verified before LIVE
+    const adminLiveEligible =
       globalConfig.isAutoEnabled &&
       globalConfig.executionMode === 'BROKER_LIVE' &&
-      angelBrokerService.hasVerifiedLiveSession()
-    ) {
+      staticIpVerified &&
+      angelBrokerService.hasVerifiedLiveSession();
+    const adminPaperEligible =
+      globalConfig.isAutoEnabled && globalConfig.executionMode === 'PAPER_TRADING';
+
+    if (adminLiveEligible || adminPaperEligible) {
       const adminRow = db
         .prepare(
           `SELECT u.id, u.email, u.full_name, u.phone
@@ -4751,16 +4770,18 @@ class FOTradingEngine {
       });
     }
 
-    // 2. Active Subscribers with their own verified Angel One SmartAPI sessions (strict per-account isolation)
-    const activeSubs = db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.phone
-         FROM Users u
-         INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(u.email)
-         LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(u.email) AND adm.is_active = 1
-         WHERE adm.id IS NULL AND b.connection_status = 'CONNECTED'`
-      )
-      .all() as Array<{ id: string; email: string; full_name?: string; phone?: string }>;
+    // 2. Active Subscribers with their own verified Angel One SmartAPI sessions (strict per-account isolation + fail-closed Static IP check)
+    const activeSubs = staticIpVerified
+      ? (db
+          .prepare(
+            `SELECT u.id, u.email, u.full_name, u.phone
+             FROM Users u
+             INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(u.email)
+             LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(u.email) AND adm.is_active = 1
+             WHERE adm.id IS NULL AND b.connection_status = 'CONNECTED'`
+          )
+          .all() as Array<{ id: string; email: string; full_name?: string; phone?: string }>)
+      : [];
     for (const sub of activeSubs) {
       if (!sub.email) continue;
       if (!angelBrokerService.hasVerifiedSubscriberSession(sub.email)) {

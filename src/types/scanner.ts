@@ -2011,6 +2011,103 @@ export interface HighVolumeOptionsDashboardData {
   };
 }
 
+// ============================================================================
+// 24/7 LOGIN-INDEPENDENT AUTONOMOUS BACKEND AUTO TRADING DAEMON TYPES
+// ============================================================================
+
+export type AutonomousDaemonExecutionMode = 'PAPER_TRADING' | 'LIVE';
+
+export type AutonomousDaemonStateLabel =
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'DISABLED'
+  | 'EMERGENCY_STOPPED'
+  | 'SAFETY_HALTED';
+
+export interface AutonomousSafetyGateItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  blockingLive: boolean;
+  detail: string;
+}
+
+export interface AutonomousExecutionLogEntry {
+  id: string;
+  timestamp: string;
+  triggerSource: 'INTERNAL_TIMER' | 'CLOUD_SCHEDULER' | 'STARTUP_RECOVERY' | 'ADMIN_MANUAL';
+  eventType:
+    | 'HEARTBEAT'
+    | 'SCAN_CYCLE'
+    | 'ORDER_DISPATCH'
+    | 'RECOVERY'
+    | 'RECONCILIATION'
+    | 'SAFETY_BLOCK'
+    | 'ADMIN_CONTROL'
+    | 'EMERGENCY_STOP'
+    | 'ERROR';
+  mode: AutonomousDaemonExecutionMode;
+  message: string;
+  details: string | null;
+}
+
+export interface AutonomousTradingDaemonStatus {
+  state: AutonomousDaemonStateLabel;
+  enabled: boolean;
+  paused: boolean;
+  emergencyStopActive: boolean;
+  emergencyStoppedAt: string | null;
+  emergencyStoppedBy: string | null;
+  emergencyStopReason: string | null;
+  executionMode: AutonomousDaemonExecutionMode;
+  paperVerified: boolean;
+  paperVerifiedAt: string | null;
+  paperVerifiedCycles: number;
+  loginIndependent: true;
+  activeDashboardSessionsCount: number;
+  isMarketHours: boolean;
+  istTime: string;
+  scanIntervalSec: number;
+  uptimeSeconds: number;
+  startedAt: string;
+  lastHeartbeatAt: string | null;
+  lastScanAt: string | null;
+  lastReconciliationAt: string | null;
+  lastRecoveryAt: string | null;
+  totalCycles: number;
+  totalOrdersPlaced: number;
+  totalErrors: number;
+  consecutiveErrors: number;
+  lastCycleSummary: string | null;
+  lastError: string | null;
+  safetyBlockedReason: string | null;
+  safetyGates: AutonomousSafetyGateItem[];
+  engines: {
+    foAutoEnabled: boolean;
+    foExecutionMode: string;
+    foOpenPositions: number;
+    foDailyProfitTargetInr: number;
+    sensexAutoEnabled: boolean;
+    sensexExecutionMode: string;
+    sensexOpenPositions: number;
+    highVolumeAutoEnabled: boolean;
+    highVolumeExecutionMode: string;
+    highVolumeOpenPositions: number;
+  };
+  cloudReadiness: {
+    schedulerEndpointConfigured: boolean;
+    staticIpConfigured: boolean;
+    staticIpVerified: boolean;
+    secretManagerCredentialsPresent: boolean;
+    recommendedMinInstances: number;
+    cpuThrottlingDisabledRequired: true;
+  };
+  recentLogs: AutonomousExecutionLogEntry[];
+  updatedBy: string;
+  updatedAt: string;
+}
+
+
 
 
 
