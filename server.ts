@@ -25,7 +25,7 @@ import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
-import { renderPrivacyPolicyHtml, renderAccountDeletionHtml } from './server/legalPages.ts';
+import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
   createRateLimiter,
   extractBearerToken,
@@ -390,32 +390,37 @@ async function startServer() {
     }
   });
 
-  app.get('/privacy-policy', (_req, res) => {
+  // Google Play / Android Trusted Web Activity (TWA) Public Endpoints
+  app.get('/.well-known/assetlinks.json', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+    const payload = androidReleaseService.buildAssetLinksPayload(requestHost);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(payload);
+  });
+
+  app.get('/privacy-policy', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
-    res.send(renderPrivacyPolicyHtml());
+    res.send(androidReleaseService.renderPrivacyPolicyHtml(requestHost));
   });
 
-  app.get('/account-deletion', (_req, res) => {
+  app.get('/account-deletion', (req, res) => {
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
-    res.send(renderAccountDeletionHtml());
+    res.send(androidReleaseService.renderAccountDeletionHtml(requestHost));
   });
 
-  // Self-unregistering service worker stub to clear any previously cached PWA bundles on client browsers
-  app.get('/sw.js', (_req, res) => {
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.send(
-      "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil(caches.keys().then((ks)=>Promise.all(ks.map((k)=>caches.delete(k)))).then(()=>self.registration.unregister()).then(()=>self.clients.matchAll({type:'window'})).then((cs)=>cs.forEach((c)=>c.navigate(c.url))))});"
-    );
-  });
-
-  app.get('/registerSW.js', (_req, res) => {
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.send('');
-  });
+  if (!isProd) {
+    app.get('/manifest.webmanifest', (req, res) => {
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.json(androidReleaseService.buildPwaManifest(requestHost));
+    });
+  }
 
   app.get('/api/subscriptions/plans', (req, res) => {
     return sendJsonWithEtag(
