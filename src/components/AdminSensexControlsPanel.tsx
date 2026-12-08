@@ -20,6 +20,7 @@ import type {
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { SensexOptionsDashboard } from './SensexOptionsDashboard';
+import { TradingModeBadge } from './TradingModeBadge';
 
 interface AdminSensexControlsPanelProps {
   onNotify?: (type: 'success' | 'error', text: string) => void;
@@ -34,7 +35,6 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [squaringOffAll, setSquaringOffAll] = useState<boolean>(false);
-  const [explicitLiveAuth, setExplicitLiveAuth] = useState<boolean>(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadAdminSensex = useCallback(async () => {
@@ -48,7 +48,6 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
       setConfig(json.config);
       setDashboard(json.dashboard);
       setAuditLogs(Array.isArray(json.auditLogs) ? json.auditLogs : []);
-      setExplicitLiveAuth(Boolean(json.config?.liveModeAuthorized));
     } catch (err: any) {
       setBanner({
         type: 'error',
@@ -69,13 +68,11 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
     setSaving(true);
     setBanner(null);
     try {
+      const { executionMode: _ignoredMode, ...safeConfig } = config;
       const res = await authFetch('/api/admin/sensex/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...config,
-          explicitLiveAuthorization: explicitLiveAuth,
-        }),
+        body: JSON.stringify(safeConfig),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
@@ -84,7 +81,7 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
       setConfig(json.config);
       setDashboard(json.dashboard);
       setAuditLogs(Array.isArray(json.auditLogs) ? json.auditLogs : []);
-      const msg = `SENSEX Options settings saved (${json.config.executionMode === 'LIVE' ? 'LIVE BFO' : 'PAPER TRADING'} · ${json.config.directionMode} · ${json.config.strikePreference}).`;
+      const msg = `SENSEX Options settings saved (${json.config.directionMode} · ${json.config.strikePreference}).`;
       setBanner({ type: 'success', text: msg });
       onNotify?.('success', msg);
     } catch (err: any) {
@@ -542,7 +539,7 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
             </div>
           </div>
 
-          {/* Paper Trading First -> LIVE Authorization Gate */}
+          {/* Global Trading Mode Status (Read-Only — Controlled in Settings) */}
           <div className="space-y-3 border-t lg:border-t-0 lg:border-l border-slate-800/70 pt-4 lg:pt-0 lg:pl-5">
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-white inline-flex items-center gap-1.5">
@@ -551,33 +548,14 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
                 ) : (
                   <ShieldAlert size={15} className="text-amber-400" />
                 )}
-                <span>Execution Mode Gate</span>
+                <span>Global Trading Mode</span>
               </span>
-              <div className="inline-flex p-0.5 rounded-lg bg-[#070B14] border border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setConfig({ ...config, executionMode: 'PAPER_TRADING' })}
-                  className={`px-3 py-1 rounded-md font-medium cursor-pointer ${
-                    config.executionMode === 'PAPER_TRADING'
-                      ? 'bg-amber-400 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Paper Trading
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfig({ ...config, executionMode: 'LIVE' })}
-                  className={`px-3 py-1 rounded-md font-medium cursor-pointer ${
-                    config.executionMode === 'LIVE'
-                      ? 'bg-emerald-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Live BFO
-                </button>
-              </div>
+              <TradingModeBadge mode={config.executionMode} compact />
             </div>
+
+            <p className="text-[11px] text-slate-400">
+              Automatically synchronized with the single Trading Mode option in Settings.
+            </p>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
               <span className={liveSafety?.paperValidationPassed ? 'text-emerald-400' : 'text-amber-300'}>
@@ -591,16 +569,6 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
                 Broker API: {liveSafety?.brokerAuthenticated ? 'Connected' : 'Disconnected'}
               </span>
             </div>
-
-            <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={explicitLiveAuth}
-                onChange={(e) => setExplicitLiveAuth(e.target.checked)}
-                className="accent-emerald-500 w-3.5 h-3.5"
-              />
-              <span>Explicit Admin Authorization to permit LIVE Angel One BFO SENSEX orders</span>
-            </label>
           </div>
         </div>
 

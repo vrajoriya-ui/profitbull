@@ -38,6 +38,7 @@ import { FODailyTradingPanel } from './FODailyTradingPanel';
 import { AutoTradingDiagnosticPanel } from './AutoTradingDiagnosticPanel';
 import { AngelOrderBookPanel } from './AngelOrderBookPanel';
 import { AngelStaticIpHelper } from './AngelStaticIpHelper';
+import { TradingModeBadge } from './TradingModeBadge';
 import {
   SubscriberStockCardList,
   SubscriberCardItem,
@@ -267,28 +268,6 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
       console.error('Failed to toggle bot:', err);
     } finally {
       setIsToggling(false);
-    }
-  };
-
-  // Switch Execution Mode
-  const handleSwitchMode = async (mode: 'PAPER_TRADING' | 'BROKER_LIVE') => {
-    setModeNotice(null);
-    try {
-      const res = await authFetch('/api/algo/mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      });
-      const data = await safeJsonResponse(res);
-      if (data?.warning) {
-        setModeNotice(data.warning);
-      } else if (!res.ok) {
-        setModeNotice(data?.error || 'Unable to switch execution mode.');
-      }
-      onRefreshData();
-    } catch (err: any) {
-      console.error('Failed to switch mode:', err);
-      setModeNotice(err?.message || 'Network error switching execution mode.');
     }
   };
 
@@ -667,32 +646,8 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
 
           {/* Action CTAs */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* Mode Switcher */}
-            <div className="flex items-center bg-[#080f1f] p-1 rounded-xl border border-slate-800/80 text-xs font-medium">
-              <button
-                type="button"
-                onClick={() => handleSwitchMode('PAPER_TRADING')}
-                className={`min-h-[36px] px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                  algoState.executionMode === 'PAPER_TRADING'
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Paper Trading
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSwitchMode('BROKER_LIVE')}
-                className={`min-h-[36px] flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                  algoState.executionMode === 'BROKER_LIVE'
-                    ? 'bg-amber-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <ShieldCheck size={13} className={algoState.brokerStatus?.isConnected ? 'text-emerald-300' : 'text-amber-300'} />
-                Angel One Live
-              </button>
-            </div>
+            {/* Read-Only Global Trading Mode Status (controlled only in Settings) */}
+            <TradingModeBadge mode={algoState.executionMode} />
 
             {/* Trailing Stop-Loss Quick Toggle */}
             <button
@@ -1869,17 +1824,7 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
                   {isApiAuthMinimized && isContractMinimized ? 'Maximize Config' : 'Minimize Config'}
                 </span>
               </button>
-              <button
-                onClick={() => handleSwitchMode(algoState.executionMode === 'BROKER_LIVE' ? 'PAPER_TRADING' : 'BROKER_LIVE')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-1.5 ${
-                  algoState.executionMode === 'BROKER_LIVE'
-                    ? 'bg-amber-600 hover:bg-amber-500 text-white shadow-amber-950/40'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
-                }`}
-              >
-                <Zap size={14} />
-                {algoState.executionMode === 'BROKER_LIVE' ? 'Live Routing: ENABLED' : 'Enable Live Routing'}
-              </button>
+              <TradingModeBadge mode={algoState.executionMode} />
             </div>
           </div>
 
@@ -2109,21 +2054,7 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchMode('BROKER_LIVE')}
-                      className={`px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md font-sans ${
-                        algoState.executionMode === 'BROKER_LIVE' && isRealBrokerAuthenticated
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-amber-600 hover:bg-amber-500 text-white'
-                      }`}
-                    >
-                      {algoState.executionMode === 'BROKER_LIVE' && isRealBrokerAuthenticated
-                        ? 'Live Mode Selected (Auth Verified)'
-                        : algoState.executionMode === 'BROKER_LIVE'
-                        ? 'Live Mode Selected (Auth Required)'
-                        : 'Select Live Execution Mode'}
-                    </button>
+                    <TradingModeBadge mode={algoState.executionMode} />
                   </div>
                 </div>
               ) : (

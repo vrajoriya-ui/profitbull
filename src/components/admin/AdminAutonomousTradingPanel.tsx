@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AutonomousTradingDaemonStatus } from '../../types/scanner';
+import { TradingModeBadge } from '../TradingModeBadge';
 import { authFetch, safeJsonResponse } from '../../utils/authClient';
 import { ConfirmDialogState, formatDateTimeShort, formatInrCompact } from './AdminConsoleShared';
 
@@ -118,31 +119,6 @@ export const AdminAutonomousTradingPanel: React.FC<AdminAutonomousTradingPanelPr
         setEmergencyReason('');
       },
     });
-  };
-
-  const handleSwitchMode = (targetMode: 'PAPER_TRADING' | 'LIVE') => {
-    if (targetMode === 'LIVE') {
-      onConfirm({
-        title: 'Switch 24/7 Backend Engine to LIVE Auto Trading?',
-        message:
-          'When enabled in LIVE mode, the backend server will automatically place real Angel One SmartAPI orders during market hours even when Admin and all Subscribers are logged out. Static Outbound IP, SmartAPI Auth, and Paper Verification must all pass.',
-        confirmLabel: 'Enable LIVE Auto Trading',
-        tone: 'warning',
-        onConfirm: async () => {
-          await sendControl(
-            'SET_MODE',
-            { mode: 'LIVE' },
-            '24/7 Autonomous Backend switched to LIVE Auto Trading mode.'
-          );
-        },
-      });
-      return;
-    }
-    void sendControl(
-      'SET_MODE',
-      { mode: 'PAPER_TRADING' },
-      '24/7 Autonomous Backend switched to safe PAPER TRADING mode.'
-    );
   };
 
   if (loading && !status) {
@@ -469,40 +445,15 @@ export const AdminAutonomousTradingPanel: React.FC<AdminAutonomousTradingPanelPr
             </button>
           </div>
 
-          {/* Paper Trading vs LIVE Auto Trading Selector */}
+          {/* Read-only Trading Mode Display (controlled only in Settings) */}
           <div className="pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
-              <p className="text-xs font-semibold text-white">Autonomous Execution Mode</p>
+              <p className="text-xs font-semibold text-white">Global Trading Mode</p>
               <p className="text-[11px] text-slate-400">
-                Always verify with PAPER TRADING before activating LIVE Auto Trading.
+                Automatically synchronized with the single Trading Mode setting in Settings.
               </p>
             </div>
-            <div className="inline-flex rounded-lg border border-slate-800 bg-[#080E1C] p-1 gap-1 shrink-0">
-              <button
-                type="button"
-                disabled={busyAction !== null}
-                onClick={() => handleSwitchMode('PAPER_TRADING')}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
-                  status.executionMode === 'PAPER_TRADING'
-                    ? 'bg-sky-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Paper Trading
-              </button>
-              <button
-                type="button"
-                disabled={busyAction !== null}
-                onClick={() => handleSwitchMode('LIVE')}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
-                  status.executionMode === 'LIVE'
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Live Auto Trading
-              </button>
-            </div>
+            <TradingModeBadge mode={status.executionMode} />
           </div>
 
           {status.lastCycleSummary && (

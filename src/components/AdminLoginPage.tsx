@@ -5,6 +5,7 @@ import {
   getOrCreateDeviceId,
   publicFetch,
   safeJsonResponse,
+  setStoredAdminSession,
   setStoredAuthToken,
 } from '../utils/authClient';
 import {
@@ -26,6 +27,8 @@ interface AdminLoginPageProps {
 }
 
 const REMEMBERED_ADMIN_EMAIL_KEY = 'pb_remembered_admin_email';
+const CLOUD_RUN_ADMIN_LOGIN_URL =
+  'https://nse-smart-intraday-scanner-575708052750.asia-east1.run.app/api/admin/login';
 
 function readLocalItem(key: string): string {
   try {
@@ -47,6 +50,42 @@ function writeLocalItem(key: string, value: string): void {
   } catch {
     // Ignore storage restriction
   }
+}
+
+function buildNormalizedAdminSession(
+  rawSession: Partial<SubscriptionSessionResponse> | undefined,
+  email: string,
+  fallbackName?: string
+): SubscriptionSessionResponse {
+  const resolvedEmail = (rawSession?.email || email).trim().toLowerCase();
+  const resolvedName =
+    rawSession?.fullName?.trim() || fallbackName?.trim() || 'Administrator';
+  return {
+    authenticated: true,
+    subscriberId: rawSession?.subscriberId ?? null,
+    role: 'ADMIN',
+    accessLevel: 'ADMIN_FULL',
+    email: resolvedEmail,
+    mobileNumber: rawSession?.mobileNumber ?? null,
+    fullName: resolvedName,
+    approvedStatus: 'APPROVED',
+    isMobileActive: true,
+    preferredLanguage: rawSession?.preferredLanguage || 'en',
+    sessionId: rawSession?.sessionId ?? null,
+    deviceId: rawSession?.deviceId ?? null,
+    deviceLabel: rawSession?.deviceLabel ?? null,
+    sessionStartedAt: rawSession?.sessionStartedAt ?? new Date().toISOString(),
+    sessionExpiresAt: rawSession?.sessionExpiresAt ?? null,
+    activeSubscription: rawSession?.activeSubscription ?? null,
+    latestSubscription: rawSession?.latestSubscription ?? null,
+    plans: Array.isArray(rawSession?.plans) ? rawSession.plans : [],
+    payments: Array.isArray(rawSession?.payments) ? rawSession.payments : [],
+    razorpayBaseLink: rawSession?.razorpayBaseLink || 'https://razorpay.me/@profitbull',
+    brokerApiConfig: rawSession?.brokerApiConfig ?? null,
+    disclaimerAccepted: true,
+    pendingApprovalPopup: null,
+    pendingRenewalRequest: null,
+  };
 }
 
 export const AdminLoginPage: React.FC<AdminLoginPageProps> = ({
@@ -71,7 +110,7 @@ export const AdminLoginPage: React.FC<AdminLoginPageProps> = ({
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedEmail = adminEmail.trim();
+    const cleanedEmail = adminEmail.trim().toLowerCase();
     if (!cleanedEmail) {
       setErrorMsg('Please enter your registered Admin ID or Email address.');
       return;
@@ -86,38 +125,104 @@ export const AdminLoginPage: React.FC<AdminLoginPageProps> = ({
     try {
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
-      const res = await publicFetch('/api/auth/admin-login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': deviceId,
-        },
-        body: JSON.stringify({
-          email: cleanedEmail,
-          passcode: adminPasscode,
-          deviceId,
-          deviceLabel,
-        }),
-      });
-      const data = await safeJsonResponse(res);
-      if (
-        !res.ok ||
-        !data.success ||
-        !data.token ||
-        data.session?.role !== 'ADMIN' ||
-        data.session?.accessLevel !== 'ADMIN_FULL'
-      ) {
+      const payload = {
+        email: cleanedEmail,
+        username: cleanedEmail,
+        password: adminPasscode,
+        passcode: adminPasscode,
+        deviceId,
+        deviceLabel,
+      };
+
+      let res: Response;
+      let data: any = null;
+
+      try {
+        res = await publicFetch('/api/admin/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': deviceId,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 404) {
+          throw new Error('LOCAL_ADMIN_LOGIN_NOT_FOUND');
+        }
+        data = await safeJsonResponse(res);
+      } catch {
+        // Fallback directly to the Cloud Run /api/admin/login endpoint if same-origin backend is unavailable
+        res = await publicFetch(CLOUD_RUN_ADMIN_LOGIN_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            email: cleanedEmail,
+            username: cleanedEmail,
+            password: adminPasscode,
+            passcode: adminPasscode,
+          }),
+        });
+        data = await safeJsonResponse(res);
+      }
+
+      const isAuthorizedAdmin =
+        res.ok &&
+        Boolean(
+          data?.ok === true ||
+            data?.isAdmin === true ||
+            data?.success === true ||
+            data?.session?.role === 'ADMIN' ||
+            data?.session?.accessLevel === 'ADMIN_FULL'
+        );
+
+      if (!isAuthorizedAdmin) {
         throw new Error(
-          data.error || 'Only authorized administrator accounts can access the Admin Console.'
+          data?.error || data?.message || 'Invalid Administrator email or password.'
         );
       }
+
       if (rememberAdmin) {
         writeLocalItem(REMEMBERED_ADMIN_EMAIL_KEY, cleanedEmail);
       } else {
         writeLocalItem(REMEMBERED_ADMIN_EMAIL_KEY, '');
       }
-      setStoredAuthToken(data.token, rememberAdmin);
-      onAuthenticated(data.session);
+
+      const resolvedEmail =
+        typeof data?.session?.email === 'string' && data.session.email.trim()
+          ? data.session.email.trim().toLowerCase()
+          : typeof data?.email === 'string' && data.email.trim()
+          ? data.email.trim().toLowerCase()
+          : cleanedEmail;
+
+      const normalizedSession = buildNormalizedAdminSession(
+        data?.session,
+        resolvedEmail,
+        typeof data?.fullName === 'string'
+          ? data.fullName
+          : typeof data?.name === 'string'
+          ? data.name
+          : undefined
+      );
+
+      if (typeof data?.token === 'string' && data.token.trim()) {
+        setStoredAuthToken(data.token.trim(), true);
+      } else {
+        setStoredAuthToken(null);
+      }
+
+      setStoredAdminSession({
+        authenticated: true,
+        isAdmin: true,
+        role: 'ADMIN',
+        accessLevel: 'ADMIN_FULL',
+        email: normalizedSession.email,
+        fullName: normalizedSession.fullName,
+        loggedInAt: new Date().toISOString(),
+      });
+
+      onAuthenticated(normalizedSession);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Administrator sign-in failed. Please verify your credentials.');
     } finally {

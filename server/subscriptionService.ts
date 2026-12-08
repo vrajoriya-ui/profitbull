@@ -1660,6 +1660,151 @@ class SubscriptionService {
     };
   }
 
+  // Issue a signed local Admin session after server-side credential verification succeeds
+  // against an authorized upstream admin login endpoint (returns ok: true or isAdmin: true).
+  public issueVerifiedAdminSession(
+    emailRaw: string,
+    ipAddress?: string,
+    deviceMeta?: {
+      deviceId?: string;
+      deviceLabel?: string;
+      fullName?: string;
+      authSource?: string;
+    }
+  ): {
+    token: string;
+    session: SubscriptionSessionResponse;
+  } {
+    const cleanEmail = normalizeEmail(emailRaw);
+    if (!cleanEmail) {
+      const err: any = new Error('Administrator email is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const db = getDb();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const resolvedFullName = String(deviceMeta?.fullName || '').trim() || 'Administrator';
+
+    let adminRow = db
+      .prepare('SELECT * FROM Admin_Users WHERE email = ?')
+      .get(cleanEmail) as any;
+
+    if (!adminRow) {
+      const adminId = `admin_${crypto.randomBytes(4).toString('hex')}`;
+      const placeholderHash = crypto
+        .createHash('sha256')
+        .update(`remote-admin:${crypto.randomBytes(24).toString('hex')}`)
+        .digest('hex');
+      db.prepare(
+        `INSERT INTO Admin_Users (id, email, full_name, role, passcode_hash, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, 'SUPER_ADMIN', ?, 1, ?, ?)`
+      ).run(adminId, cleanEmail, resolvedFullName, placeholderHash, nowIso, nowIso);
+      adminRow = db.prepare('SELECT * FROM Admin_Users WHERE id = ?').get(adminId) as any;
+    } else if (adminRow.is_active !== 1) {
+      db.prepare('UPDATE Admin_Users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+        nowIso,
+        adminRow.id
+      );
+    }
+
+    const existingApproved = db
+      .prepare('SELECT id FROM Approved_Emails WHERE email = ?')
+      .get(cleanEmail) as { id: string } | undefined;
+    if (!existingApproved) {
+      db.prepare(
+        `INSERT INTO Approved_Emails (id, email, full_name, status, added_by, notes, created_at, updated_at)
+         VALUES (?, ?, ?, 'APPROVED', 'SYSTEM', 'Verified Administrator Account', ?, ?)`
+      ).run(
+        `appr_${crypto.randomBytes(4).toString('hex')}`,
+        cleanEmail,
+        resolvedFullName,
+        nowIso,
+        nowIso
+      );
+    }
+
+    const user = this.ensureUserRecord(cleanEmail, adminRow?.full_name || resolvedFullName);
+    const sessionId = `adm_${crypto.randomBytes(16).toString('hex')}`;
+    const rawDev = String(deviceMeta?.deviceId || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9._:-]/g, '')
+      .slice(0, 64);
+    const deviceId = rawDev.length >= 6 ? rawDev : `dev_${crypto.randomBytes(8).toString('hex')}`;
+    const deviceLabel =
+      String(deviceMeta?.deviceLabel || '').trim().slice(0, 80) || 'Admin Console Browser';
+    const sessionExpiresIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    const token = signAuthToken({
+      uid: user.id,
+      email: cleanEmail,
+      role: 'ADMIN',
+      sessionId,
+      deviceId,
+    });
+    const tokenHash = hashAuthToken(token);
+
+    db.prepare(
+      `UPDATE Users
+       SET email_verified = 1,
+           active_session_id = ?,
+           active_device_id = ?,
+           active_device_label = ?,
+           active_token_hash = ?,
+           session_started_at = ?,
+           session_expires_at = ?,
+           session_terminated_reason = NULL,
+           session_terminated_at = NULL,
+           last_login_at = ?,
+           last_seen_at = ?,
+           last_login_ip = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(
+      sessionId,
+      deviceId,
+      deviceLabel,
+      tokenHash,
+      nowIso,
+      sessionExpiresIso,
+      nowIso,
+      nowIso,
+      ipAddress || null,
+      nowIso,
+      user.id
+    );
+
+    if (adminRow?.id) {
+      db.prepare('UPDATE Admin_Users SET last_login_at = ?, updated_at = ? WHERE id = ?').run(
+        nowIso,
+        nowIso,
+        adminRow.id
+      );
+    }
+
+    this.logAudit({
+      actorEmail: cleanEmail,
+      actorRole: 'ADMIN',
+      action: 'ADMIN_REMOTE_VERIFIED_LOGIN',
+      targetEmail: cleanEmail,
+      entityType: 'Admin_Users',
+      entityId: adminRow?.id || undefined,
+      details: {
+        sessionId,
+        deviceId,
+        deviceLabel,
+        authSource: deviceMeta?.authSource || 'UPSTREAM_ADMIN_LOGIN',
+      },
+      ipAddress,
+    });
+
+    return {
+      token,
+      session: this.buildSessionResponse(cleanEmail, 'ADMIN'),
+    };
+  }
+
   public logoutSession(params: {
     email: string;
     role: 'ADMIN' | 'SUBSCRIBER';

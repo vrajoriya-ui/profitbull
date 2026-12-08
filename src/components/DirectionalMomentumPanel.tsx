@@ -17,6 +17,7 @@ import type {
   DirectionalMomentumSignal,
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { TradingModeBadge } from './TradingModeBadge';
 
 interface DirectionalMomentumPanelProps {
   isAdmin?: boolean;
@@ -201,15 +202,12 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
             <h2 className="text-base font-bold text-white tracking-tight">
               Strict Directional Momentum Strategy
             </h2>
+            <TradingModeBadge mode={config.executionMode} compact />
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span>NIFTY · BANKNIFTY · SENSEX · F&amp;O Stocks</span>
             <span aria-hidden="true">·</span>
             <span>1m &amp; 5m VWAP + EMA 9/21 + HH/HL &amp; LH/LL + RSI(14)</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono text-slate-300">
-              Mode: {config.executionMode === 'LIVE' ? 'LIVE' : 'PAPER TRADING'}
-            </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono">{dashboard.istTime}</span>
           </div>
@@ -356,41 +354,8 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
             )}
           </div>
 
-          <div className="inline-flex items-center p-1 rounded-lg bg-[#080E1C] border border-slate-800 gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={savingConfig}
-              onClick={() =>
-                void handleUpdateConfig(
-                  { executionMode: 'PAPER_TRADING' },
-                  'Directional Momentum switched to PAPER TRADING mode.'
-                )
-              }
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
-                config.executionMode === 'PAPER_TRADING'
-                  ? 'bg-sky-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Paper Trading
-            </button>
-            <button
-              type="button"
-              disabled={savingConfig}
-              onClick={() =>
-                void handleUpdateConfig(
-                  { executionMode: 'LIVE' },
-                  'Directional Momentum switched to LIVE execution mode.'
-                )
-              }
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
-                config.executionMode === 'LIVE'
-                  ? 'bg-emerald-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Live Orders
-            </button>
+          <div className="text-[11px] text-slate-400 shrink-0">
+            Trading Mode is controlled in Settings
           </div>
         </div>
       )}

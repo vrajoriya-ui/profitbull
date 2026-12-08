@@ -133,52 +133,63 @@ function seedDefaults(db: DatabaseSync): void {
     );
   }
 
-  // Seed Super Admin in Admin_Users
-  const existingAdmin = db
-    .prepare('SELECT id, passcode_hash FROM Admin_Users WHERE email = ?')
-    .get(DEFAULT_ADMIN_EMAIL) as { id: string; passcode_hash: string } | undefined;
-  if (!existingAdmin) {
-    db.prepare(
-      `INSERT INTO Admin_Users (id, email, full_name, role, passcode_hash, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, 'SUPER_ADMIN', ?, 1, ?, ?)`
-    ).run(
-      `admin_${crypto.randomBytes(4).toString('hex')}`,
-      DEFAULT_ADMIN_EMAIL,
-      'Administrator',
-      hashPasscode(DEFAULT_ADMIN_PASSCODE),
-      now,
-      now
-    );
-  } else {
-    const newHash = hashPasscode(DEFAULT_ADMIN_PASSCODE);
-    const hasLegacyDefaultHash = existingAdmin.passcode_hash === hashPasscode('PROFITBULL@ADMIN');
-    if (
-      (hasLegacyDefaultHash || Boolean(process.env.ADMIN_PASSCODE)) &&
-      existingAdmin.passcode_hash !== newHash
-    ) {
-      db.prepare('UPDATE Admin_Users SET passcode_hash = ?, updated_at = ? WHERE id = ?').run(
-        newHash,
+  // Seed Super Admin(s) in Admin_Users (DEFAULT_ADMIN_EMAIL and primary administrator vrajoriya@gmail.com)
+  const adminEmailsToEnsure = Array.from(
+    new Set([DEFAULT_ADMIN_EMAIL, 'vrajoriya@gmail.com'].map((e) => e.trim().toLowerCase()).filter(Boolean))
+  );
+
+  for (const adminEmail of adminEmailsToEnsure) {
+    const existingAdmin = db
+      .prepare('SELECT id, passcode_hash, is_active FROM Admin_Users WHERE email = ?')
+      .get(adminEmail) as { id: string; passcode_hash: string; is_active: number } | undefined;
+    if (!existingAdmin) {
+      db.prepare(
+        `INSERT INTO Admin_Users (id, email, full_name, role, passcode_hash, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, 'SUPER_ADMIN', ?, 1, ?, ?)`
+      ).run(
+        `admin_${crypto.randomBytes(4).toString('hex')}`,
+        adminEmail,
+        'Administrator',
+        hashPasscode(DEFAULT_ADMIN_PASSCODE),
         now,
-        existingAdmin.id
+        now
+      );
+    } else {
+      const newHash = hashPasscode(DEFAULT_ADMIN_PASSCODE);
+      const hasLegacyDefaultHash = existingAdmin.passcode_hash === hashPasscode('PROFITBULL@ADMIN');
+      if (
+        (hasLegacyDefaultHash || Boolean(process.env.ADMIN_PASSCODE)) &&
+        existingAdmin.passcode_hash !== newHash
+      ) {
+        db.prepare('UPDATE Admin_Users SET passcode_hash = ?, is_active = 1, updated_at = ? WHERE id = ?').run(
+          newHash,
+          now,
+          existingAdmin.id
+        );
+      } else if (existingAdmin.is_active !== 1) {
+        db.prepare('UPDATE Admin_Users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+          now,
+          existingAdmin.id
+        );
+      }
+    }
+
+    // Ensure Admin email is also present in Approved_Emails
+    const existingApprovedAdmin = db
+      .prepare('SELECT id FROM Approved_Emails WHERE email = ?')
+      .get(adminEmail) as { id: string } | undefined;
+    if (!existingApprovedAdmin) {
+      db.prepare(
+        `INSERT INTO Approved_Emails (id, email, full_name, status, added_by, notes, created_at, updated_at)
+         VALUES (?, ?, ?, 'APPROVED', 'SYSTEM', 'Bootstrapped Administrator Account', ?, ?)`
+      ).run(
+        `appr_${crypto.randomBytes(4).toString('hex')}`,
+        adminEmail,
+        'Administrator',
+        now,
+        now
       );
     }
-  }
-
-  // Ensure Admin email is also present in Approved_Emails
-  const existingApprovedAdmin = db
-    .prepare('SELECT id FROM Approved_Emails WHERE email = ?')
-    .get(DEFAULT_ADMIN_EMAIL) as { id: string } | undefined;
-  if (!existingApprovedAdmin) {
-    db.prepare(
-      `INSERT INTO Approved_Emails (id, email, full_name, status, added_by, notes, created_at, updated_at)
-       VALUES (?, ?, ?, 'APPROVED', 'SYSTEM', 'Bootstrapped Administrator Account', ?, ?)`
-    ).run(
-      `appr_${crypto.randomBytes(4).toString('hex')}`,
-      DEFAULT_ADMIN_EMAIL,
-      'Administrator',
-      now,
-      now
-    );
   }
 }
 

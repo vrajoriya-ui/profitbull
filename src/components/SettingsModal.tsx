@@ -4,6 +4,7 @@ import { IconBadge, PB_ICON_STROKE } from './ui/PremiumIcon';
 import { alertSoundManager } from '../utils/audioAlert';
 import { useSubscriberLanguage } from '../i18n/LanguageContext';
 import { LanguageSelector } from './LanguageSelector';
+import { TradingModeBadge } from './TradingModeBadge';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -27,6 +28,7 @@ interface SettingsModalProps {
   };
   userEmail?: string;
   userRole?: 'ADMIN' | 'SUBSCRIBER';
+  globalTradingMode?: string;
   onLogout?: () => void;
 }
 
@@ -46,6 +48,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   dataSource,
   userEmail,
   userRole,
+  globalTradingMode,
   onLogout,
 }) => {
   const { t } = useSubscriberLanguage();
@@ -97,6 +100,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Content */}
         <div className="p-5 space-y-5 max-h-[78vh] overflow-y-auto">
+          {/* Global Trading Mode (Read-Only Status) */}
+          <div className="p-3.5 rounded-xl bg-[#080f1f] border border-slate-800 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold text-white">Trading Mode</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Controlled globally in Administrator Settings
+              </div>
+            </div>
+            <TradingModeBadge mode={globalTradingMode} compact />
+          </div>
+
           {/* Subscriber Display Language */}
           <LanguageSelector variant="card" />
 

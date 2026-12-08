@@ -478,6 +478,7 @@ export interface ScannerState {
   screeningActive: boolean; // >= 9:20 AM IST
   niftyConfirmed: boolean; // >= 9:25 AM IST
   mode: 'LIVE' | 'REPLAY';
+  globalTradingMode?: GlobalTradingMode;
   activeSimulationTime?: string;
   
   nifty50: Nifty50Data;
@@ -2278,3 +2279,26 @@ export interface DirectionalMomentumDashboardData {
     liveNetPnl: number;
   };
 }
+
+export type GlobalTradingMode = 'PAPER' | 'LIVE';
+
+export interface GlobalTradingModeStatus {
+  tradingMode: GlobalTradingMode;
+  foExecutionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  simpleExecutionMode: 'PAPER_TRADING' | 'LIVE';
+  updatedBy: string;
+  updatedAt: string;
+  switchCount: number;
+  switchingInProgress: boolean;
+  liveReadiness: {
+    canEnableLive: boolean;
+    angelConnected: boolean;
+    angelAuthenticated: boolean;
+    staticIpVerified: boolean;
+    liveOrdersBlocked: boolean;
+    actualOutgoingIp: string | null;
+    configuredStaticIp: string | null;
+    blockingReasons: string[];
+  };
+}
+

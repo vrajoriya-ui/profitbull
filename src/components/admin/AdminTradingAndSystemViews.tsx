@@ -36,11 +36,14 @@ import {
   AlgoTradeOrder,
   AngelBookSnapshot,
   FOSignal,
+  GlobalTradingMode,
+  GlobalTradingModeStatus,
   PerformanceDashboardResponse,
   ScannerState,
   TradeDirectionType,
   TradePnlFilterType,
 } from '../../types/scanner';
+import { TradingModeBadge, resolveGlobalTradingMode } from '../TradingModeBadge';
 import { authFetch, safeJsonResponse } from '../../utils/authClient';
 import {
   ConfirmDialogState,
@@ -136,7 +139,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     checkedAt: string;
   } | null>(null);
   const [verifyingIp, setVerifyingIp] = useState(false);
-  const [syncingIp, setSyncingIp] = useState(false);
   const [clientCodeInput, setClientCodeInput] = useState('');
   const [mpinInput, setMpinInput] = useState('');
   const [totpInput, setTotpInput] = useState('');
@@ -154,9 +156,14 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   const [loadingReport, setLoadingReport] = useState(false);
   const [exportingReport, setExportingReport] = useState(false);
 
+  // Single Centralized Trading Mode state (Settings-only control)
+  const [globalModeStatus, setGlobalModeStatus] = useState<GlobalTradingModeStatus | null>(null);
+  const [loadingGlobalMode, setLoadingGlobalMode] = useState(false);
+  const [switchingGlobalMode, setSwitchingGlobalMode] = useState(false);
+  const [globalModeError, setGlobalModeError] = useState<string | null>(null);
+
   // System Settings state (synced from foOverview.config)
   const cfg = foOverview?.config;
-  const [cfgExecutionMode, setCfgExecutionMode] = useState<'PAPER_TRADING' | 'BROKER_LIVE'>('PAPER_TRADING');
   const [cfgAutoEnabled, setCfgAutoEnabled] = useState(false);
   const [cfgScannerEnabled, setCfgScannerEnabled] = useState(true);
   const [cfgSquareOffTime, setCfgSquareOffTime] = useState('15:15');
@@ -176,9 +183,30 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   const [savingSettings, setSavingSettings] = useState(false);
   const [runningChecks, setRunningChecks] = useState(false);
 
+  const loadGlobalTradingMode = useCallback(async (forceRefresh = false) => {
+    setLoadingGlobalMode(true);
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      const res = await authFetch(`/api/admin/trading-mode${qs}`, { cache: 'no-store' });
+      const json = await safeJsonResponse(res);
+      if (res.ok && json?.status) {
+        setGlobalModeStatus(json.status as GlobalTradingModeStatus);
+      }
+    } catch {
+      // non-fatal; falls back to scannerState/foOverview mode
+    } finally {
+      setLoadingGlobalMode(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section === 'settings') {
+      loadGlobalTradingMode(false);
+    }
+  }, [section, loadGlobalTradingMode]);
+
   useEffect(() => {
     if (cfg && !cfgInitialized) {
-      setCfgExecutionMode(cfg.executionMode);
       setCfgAutoEnabled(cfg.isAutoEnabled);
       setCfgScannerEnabled(cfg.scannerEnabled !== false);
       setCfgSquareOffTime(cfg.squareOffTime || '15:15');
@@ -524,34 +552,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     }
   };
 
-  const handleSyncCurrentOutgoingIp = async () => {
-    const outgoing = foOverview?.angelConnectivityStatus?.actualOutgoingIp;
-    onConfirm({
-      title: `Sync Outgoing IP (${outgoing || 'Current'})?`,
-      message: `Update the configured Registered Static IP to ${outgoing || 'the active server IP'} and re-verify? Make sure this IP is also saved in your Angel One SmartAPI Portal.`,
-      confirmLabel: 'Sync & Verify',
-      tone: 'warning',
-      onConfirm: async () => {
-        setSyncingIp(true);
-        try {
-          const res = await authFetch('/api/admin/angel/static-ip-config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ useCurrentOutgoingIp: true }),
-          });
-          const json = await safeJsonResponse(res);
-          if (!res.ok || !json?.success) throw new Error(json?.error || 'IP sync failed.');
-          if (json.overview) onFoOverviewUpdated(json.overview);
-          onNotify('success', json.message || 'Static IP synced and verified.');
-        } catch (err: any) {
-          onNotify('error', err?.message || 'Unable to sync static IP.');
-        } finally {
-          setSyncingIp(false);
-        }
-      },
-    });
-  };
-
   const handleConnectAngelOne = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clientCodeInput.trim() || !mpinInput.trim()) {
@@ -627,14 +627,86 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     }
   };
 
+  const activeGlobalMode: GlobalTradingMode =
+    globalModeStatus?.tradingMode ||
+    resolveGlobalTradingMode(scannerState?.globalTradingMode || cfg?.executionMode);
+
+  const handleRequestGlobalTradingModeChange = (targetMode: GlobalTradingMode) => {
+    if (switchingGlobalMode || targetMode === activeGlobalMode) return;
+    setGlobalModeError(null);
+
+    const isSwitchingToLive = targetMode === 'LIVE';
+    const readiness = globalModeStatus?.liveReadiness;
+    const readinessNote = isSwitchingToLive
+      ? readiness
+        ? ` Angel One API: ${readiness.angelConnected && readiness.angelAuthenticated ? 'Connected' : 'Not Connected'} · Approved Static IP: ${readiness.staticIpVerified ? 'Verified' : 'Not Verified'}.`
+        : ' Angel One API connection and approved Static Outbound IP will be verified before activation.'
+      : '';
+
+    onConfirm({
+      title: isSwitchingToLive
+        ? 'Switch Global Trading Mode to LIVE TRADING?'
+        : 'Switch Global Trading Mode to PAPER TRADING?',
+      message: isSwitchingToLive
+        ? `Real orders will be placed through the connected Angel One API across all trading modules (Dashboard, Sensex Movement, Nifty / Bank Nifty, Stock F&O Scanner, Options CE/PE, and Autonomous Trading) according to your configured trading rules.${readinessNote}`
+        : 'All trading modules will immediately switch to Paper Trading (simulated orders only). No real orders will be sent to Angel One.',
+      confirmLabel: isSwitchingToLive ? 'Confirm & Enable Live Trading' : 'Switch to Paper Trading',
+      tone: isSwitchingToLive ? 'danger' : 'primary',
+      onConfirm: async () => {
+        setSwitchingGlobalMode(true);
+        setGlobalModeError(null);
+        try {
+          const res = await authFetch('/api/admin/trading-mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tradingMode: targetMode,
+              explicitAdminConfirmation: true,
+              reason: isSwitchingToLive
+                ? 'Administrator switched global Trading Mode to LIVE in Settings'
+                : 'Administrator switched global Trading Mode to PAPER in Settings',
+            }),
+          });
+          const json = await safeJsonResponse(res);
+          if (json?.status) {
+            setGlobalModeStatus(json.status as GlobalTradingModeStatus);
+          }
+          if (!res.ok || !json?.success) {
+            const errMsg =
+              json?.error ||
+              (isSwitchingToLive
+                ? 'Live Trading blocked: Angel One API or approved Static Outbound IP verification failed.'
+                : 'Unable to update global Trading Mode.');
+            setGlobalModeError(errMsg);
+            onNotify('error', errMsg);
+            return;
+          }
+          onNotify(
+            'success',
+            isSwitchingToLive
+              ? 'Global Trading Mode switched to LIVE TRADING across all modules.'
+              : 'Global Trading Mode switched to PAPER TRADING across all modules.'
+          );
+          onRefreshAll(false);
+        } catch (err: any) {
+          const errMsg = err?.message || 'Failed to update global Trading Mode.';
+          setGlobalModeError(errMsg);
+          onNotify('error', errMsg);
+        } finally {
+          setSwitchingGlobalMode(false);
+        }
+      },
+    });
+  };
+
   const handleSaveSystemSettings = (e: React.FormEvent) => {
     e.preventDefault();
     const enforcedRR = Math.max(2, Number(cfgRiskReward) || 2);
     onConfirm({
       title: 'Save System Trading Settings?',
-      message: `Apply ${cfgExecutionMode === 'BROKER_LIVE' ? 'Live Trading' : 'Paper Trading'} mode, Auto Trading ${cfgAutoEnabled ? 'ON' : 'OFF'}, Scanner ${cfgScannerEnabled ? 'ON' : 'OFF'}, Max ${cfgMaxTrades} trades/day, Risk ${formatInrCompact(cfgRiskPerTrade)}/trade, and Daily Loss Limit ${formatInrCompact(cfgDailyLossLimit)}.`,
+      message: `Apply Auto Trading ${cfgAutoEnabled ? 'ON' : 'OFF'}, Scanner ${cfgScannerEnabled ? 'ON' : 'OFF'}, Max ${cfgMaxTrades} trades/day, Risk ${formatInrCompact(cfgRiskPerTrade)}/trade, and Daily Loss Limit ${formatInrCompact(cfgDailyLossLimit)}.`,
       confirmLabel: 'Confirm & Save Settings',
-      tone: cfgExecutionMode === 'BROKER_LIVE' ? 'warning' : 'primary',
+      tone: 'primary',
       onConfirm: async () => {
         setSavingSettings(true);
         try {
@@ -644,7 +716,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
             body: JSON.stringify({
               isAutoEnabled: cfgAutoEnabled,
               scannerEnabled: cfgScannerEnabled,
-              executionMode: cfgExecutionMode,
               instruments: {
                 NIFTY: cfgNifty,
                 BANKNIFTY: cfgBankNifty,
@@ -737,7 +808,13 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
             <div className="flex items-start gap-3">
               <IconBadge icon={BriefcaseBusiness} tone="green" size="md" className="mt-0.5" />
               <div>
-                <h2 className="font-display text-base font-bold text-white">Live Trading Monitor</h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="font-display text-base font-bold text-white">Live Trading Monitor</h2>
+                  <TradingModeBadge
+                    mode={scannerState?.globalTradingMode || foOverview?.config?.executionMode}
+                    compact
+                  />
+                </div>
                 <p className="text-xs text-slate-400 mt-0.5">
                   Real-time active positions, account sessions, and Angel One order book status.
                 </p>
@@ -1753,16 +1830,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
                 <RefreshCw size={13} className={verifyingIp ? 'animate-spin text-orange-400' : ''} />
                 <span>{verifyingIp ? 'Verifying...' : 'Verify Static IP'}</span>
               </button>
-              {ipStatus === 'MISMATCH' && conn?.actualOutgoingIp && (
-                <button
-                  type="button"
-                  disabled={syncingIp}
-                  onClick={handleSyncCurrentOutgoingIp}
-                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
-                >
-                  {syncingIp ? 'Syncing...' : `Sync ${conn.actualOutgoingIp} & Verify`}
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setShowConnectForm((v) => !v)}
@@ -2310,36 +2377,195 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   // 11. SYSTEM SETTINGS
   // =========================================================================
   const activeDailyTargetInr = cfg?.dailyProfitTargetInr ?? 2000;
+  const liveReadiness = globalModeStatus?.liveReadiness;
+  const angelReady = Boolean(liveReadiness?.angelConnected && liveReadiness?.angelAuthenticated);
+  const ipReady = Boolean(liveReadiness?.staticIpVerified);
 
   return (
-    <form onSubmit={handleSaveSystemSettings} className="space-y-5 pb-fade-in">
+    <div className="space-y-5 pb-fade-in">
+      {/* Single Centralized Trading Mode Control */}
+      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <IconBadge
+              icon={activeGlobalMode === 'LIVE' ? ShieldCheck : Settings}
+              tone={activeGlobalMode === 'LIVE' ? 'green' : 'orange'}
+              size="md"
+              className="mt-0.5"
+            />
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="font-display text-base font-bold text-white">
+                  Auto Trading Settings — Master Trading Mode
+                </h2>
+                <TradingModeBadge mode={activeGlobalMode} compact />
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Single master trading mode switch for the entire Profit Bull platform. Automatically synchronizes NIFTY CE/PE, BANK NIFTY CE/PE, SENSEX CE/PE, Stock F&amp;O Options, Directional Momentum, High Volume + OI, Single Best Qualified Trade, all subscribers, and 24/7 autonomous trading services.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => loadGlobalTradingMode(true)}
+            disabled={loadingGlobalMode || switchingGlobalMode}
+            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 self-start whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw size={12} className={loadingGlobalMode ? 'animate-spin text-orange-400' : 'text-slate-300'} />
+            <span>Verify API &amp; IP</span>
+          </button>
+        </div>
+
+        {/* Two Mutually Exclusive Master Options */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5" role="radiogroup" aria-label="Master Auto Trading Mode">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={activeGlobalMode === 'PAPER'}
+            disabled={switchingGlobalMode}
+            onClick={() => handleRequestGlobalTradingModeChange('PAPER')}
+            className={`text-left rounded-xl p-4 border transition-all cursor-pointer disabled:opacity-60 ${
+              activeGlobalMode === 'PAPER'
+                ? 'border-amber-400/70 bg-amber-500/10 ring-1 ring-amber-400/30'
+                : 'border-slate-800 bg-[#070D19] hover:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                    activeGlobalMode === 'PAPER' ? 'border-amber-400' : 'border-slate-600'
+                  }`}
+                >
+                  {activeGlobalMode === 'PAPER' && (
+                    <span className="w-2 h-2 rounded-full bg-amber-400" />
+                  )}
+                </span>
+                <span className="text-sm font-bold text-white">
+                  {activeGlobalMode === 'PAPER' ? 'PAPER TRADING – ON' : 'PAPER TRADING'}
+                </span>
+              </div>
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wider ${
+                  activeGlobalMode === 'PAPER' ? 'text-amber-300' : 'text-slate-500'
+                }`}
+              >
+                {activeGlobalMode === 'PAPER' ? 'ON' : 'OFF'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-2 pl-6 leading-relaxed">
+              Executes simulated orders only using live market data for entry, exit, SL, target, trailing SL, and P&amp;L. Real orders are never sent to Angel One.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            role="radio"
+            aria-checked={activeGlobalMode === 'LIVE'}
+            disabled={switchingGlobalMode}
+            onClick={() => handleRequestGlobalTradingModeChange('LIVE')}
+            className={`text-left rounded-xl p-4 border transition-all cursor-pointer disabled:opacity-60 ${
+              activeGlobalMode === 'LIVE'
+                ? 'border-emerald-400/70 bg-emerald-500/10 ring-1 ring-emerald-400/30'
+                : 'border-slate-800 bg-[#070D19] hover:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                    activeGlobalMode === 'LIVE' ? 'border-emerald-400' : 'border-slate-600'
+                  }`}
+                >
+                  {activeGlobalMode === 'LIVE' && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                  )}
+                </span>
+                <span className="text-sm font-bold text-white">
+                  {activeGlobalMode === 'LIVE' ? 'LIVE TRADING – ON' : 'LIVE TRADING'}
+                </span>
+              </div>
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wider ${
+                  activeGlobalMode === 'LIVE' ? 'text-emerald-300' : 'text-slate-500'
+                }`}
+              >
+                {activeGlobalMode === 'LIVE' ? 'ON' : 'OFF'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-2 pl-6 leading-relaxed">
+              Executes real orders through Angel One SmartAPI following all configured rules. Requires Admin confirmation, authenticated Angel One API, and verified permanent Static Outbound IP.
+            </p>
+          </button>
+        </div>
+
+        {/* Live Trading Verification Checklist */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="rounded-lg border border-slate-800/90 bg-[#070D19] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-slate-300">
+              <Link2 size={14} className={angelReady ? 'text-emerald-400' : 'text-rose-400'} />
+              <span>Angel One SmartAPI</span>
+            </div>
+            <span className={`font-semibold ${angelReady ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {liveReadiness ? (angelReady ? 'Connected' : 'Not Connected') : 'Checking...'}
+            </span>
+          </div>
+
+          <div className="rounded-lg border border-slate-800/90 bg-[#070D19] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-slate-300">
+              <Network size={14} className={ipReady ? 'text-emerald-400' : 'text-rose-400'} />
+              <span>Approved Static Outbound IP</span>
+            </div>
+            <span className={`font-semibold ${ipReady ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {liveReadiness
+                ? ipReady
+                  ? `Verified (${liveReadiness.actualOutgoingIp || 'OK'})`
+                  : 'Verification Required'
+                : 'Checking...'}
+            </span>
+          </div>
+        </div>
+
+        {/* Blocking Verification Error */}
+        {globalModeError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200 flex items-start gap-2.5"
+          >
+            <ShieldAlert size={16} className="text-rose-400 shrink-0 mt-0.5" />
+            <div className="leading-relaxed">
+              <div className="font-semibold text-rose-100">Live Trading Blocked</div>
+              <div className="mt-0.5">{globalModeError}</div>
+            </div>
+          </div>
+        )}
+
+        {globalModeStatus?.updatedAt && (
+          <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
+            <span>
+              Last updated by <strong className="text-slate-300">{globalModeStatus.updatedBy}</strong> ·{' '}
+              {formatDateTimeShort(globalModeStatus.updatedAt)}
+            </span>
+            <span>Synced across all modules</span>
+          </div>
+        )}
+      </div>
+
+      <form onSubmit={handleSaveSystemSettings} className="space-y-5">
       {/* Section A: Trading Execution & Schedule */}
       <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4">
         <div className="flex items-start gap-3">
           <IconBadge icon={Settings} tone="navy" size="md" className="mt-0.5" />
           <div>
-            <h2 className="font-display text-base font-bold text-white">Trading Execution &amp; Schedule</h2>
+            <h2 className="font-display text-base font-bold text-white">Trading Schedule &amp; Automation</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Choose execution mode, scanner state, and automatic intraday square-off time.
+              Configure automatic intraday square-off time, market data feed, and scanner automation.
             </p>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">Execution Mode</label>
-            <select
-              value={cfgExecutionMode}
-              onChange={(e) =>
-                setCfgExecutionMode(e.target.value as 'PAPER_TRADING' | 'BROKER_LIVE')
-              }
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white focus:outline-none focus:border-orange-500"
-            >
-              <option value="PAPER_TRADING">Paper Trading (Safe Practice)</option>
-              <option value="BROKER_LIVE">Live Trading (Angel One SmartAPI)</option>
-            </select>
-          </div>
-
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1">
               Auto Square-Off Time (IST)
@@ -2629,6 +2855,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
           {savingSettings ? 'Saving...' : 'Save System Settings'}
         </button>
       </div>
-    </form>
+      </form>
+    </div>
   );
 };

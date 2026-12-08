@@ -2,7 +2,6 @@ import React from 'react';
 import {
   Activity,
   Bot,
-  ChartCandlestick,
   ChartNoAxesCombined,
   CreditCard,
   LayoutDashboard,
@@ -56,7 +55,6 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'dashboard', label: t.nav.overview, icon: LayoutDashboard },
     { id: 'alerts', label: t.nav.signals, icon: Radar, count: alertCount > 0 ? alertCount : undefined },
     { id: 'algo', label: t.nav.autoBot, icon: Bot, count: algoPositionsCount > 0 ? algoPositionsCount : undefined },
-    { id: 'paper-trading', label: t.nav.paperTrading, icon: ChartCandlestick },
     { id: 'performance', label: t.nav.performance, icon: ChartNoAxesCombined },
     ...(isAdminSession ? [{ id: 'pipeline' as AppTab, label: t.nav.pipeline, icon: Activity }] : []),
   ];
@@ -71,9 +69,9 @@ export const Header: React.FC<HeaderProps> = ({
           className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer hover:text-orange-400 transition-colors duration-150 inline-flex items-center gap-2"
         >
           <img
-            src="/pwa-192x192.png"
+            src="/assets/aistudio/IMG_4194_5edf6b2f.jpeg"
             alt="Profit Bull"
-            className="w-6 h-6 rounded-md border border-orange-500/35 object-cover"
+            className="w-6 h-6 rounded-md border border-amber-500/40 object-cover"
           />
           <span>
             Profit <span className="text-orange-400">Bull</span>

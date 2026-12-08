@@ -234,6 +234,21 @@ class HighVolumeOptionsEngine {
     };
   }
 
+  public applyGlobalExecutionMode(
+    mode: 'PAPER_TRADING' | 'LIVE',
+    updatedBy: string
+  ): HighVolumeOptionsConfig {
+    this.ensureSchema();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE High_Volume_Options_Config
+       SET execution_mode = ?, updated_by = ?, updated_at = ?
+       WHERE id = 1`
+    ).run(mode, updatedBy, nowIso);
+    return this.getConfig();
+  }
+
   public updateConfig(
     patch: Partial<HighVolumeOptionsConfig>,
     updatedBy: string

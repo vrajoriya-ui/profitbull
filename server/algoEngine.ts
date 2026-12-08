@@ -115,9 +115,10 @@ export class AlgoTradingEngine {
     this.usedMargin = 0;
 
     const brokerVerified = angelBrokerService.hasVerifiedLiveSession();
-    this.executionMode = brokerVerified ? 'BROKER_LIVE' : 'PAPER_TRADING';
+    // Never auto-enable BROKER_LIVE here; Master Trading Mode is synced exclusively by tradingModeService
+    this.executionMode = 'PAPER_TRADING';
     this.isEnabled = false;
-    this.useRealAccountMoney = brokerVerified;
+    this.useRealAccountMoney = false;
     this.realMoneyAllocatedPct = 25;
     this.initialCapital = brokerVerified ? Math.max(0, angelBrokerService.getAvailableMargin()) : 500000;
     this.availableCapital = this.initialCapital;

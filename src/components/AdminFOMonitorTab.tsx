@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { AdminFOMonitorOverview } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { TradingModeBadge } from './TradingModeBadge';
 
 export const AdminFOMonitorTab: React.FC = () => {
   const [overview, setOverview] = useState<AdminFOMonitorOverview | null>(null);
@@ -32,7 +33,6 @@ export const AdminFOMonitorTab: React.FC = () => {
   // Global Strategy Config state (Section 7 Admin Controls)
   const [isAutoEnabled, setIsAutoEnabled] = useState<boolean>(true);
   const [scannerEnabled, setScannerEnabled] = useState<boolean>(true);
-  const [executionMode, setExecutionMode] = useState<'PAPER_TRADING' | 'BROKER_LIVE'>('PAPER_TRADING');
   const [niftyEnabled, setNiftyEnabled] = useState<boolean>(true);
   const [bankNiftyEnabled, setBankNiftyEnabled] = useState<boolean>(true);
   const [foStocksEnabled, setFoStocksEnabled] = useState<boolean>(true);
@@ -55,12 +55,8 @@ export const AdminFOMonitorTab: React.FC = () => {
   const [runningVerification, setRunningVerification] = useState<boolean>(false);
   const [verifyingStaticIp, setVerifyingStaticIp] = useState<boolean>(false);
   const [runningAutoRecovery, setRunningAutoRecovery] = useState<boolean>(false);
-  const [approvingDynamicIp, setApprovingDynamicIp] = useState<boolean>(false);
   const [refreshingReport, setRefreshingReport] = useState<boolean>(false);
   const [copiedReportJson, setCopiedReportJson] = useState<boolean>(false);
-  const [reservedIpInput, setReservedIpInput] = useState<string>('');
-  const [confirmReservedIpLock, setConfirmReservedIpLock] = useState<boolean>(false);
-  const [savingReservedIp, setSavingReservedIp] = useState<boolean>(false);
   const [connectivityLogTab, setConnectivityLogTab] = useState<'IP_HISTORY' | 'API_ERRORS' | 'AUDIT'>('AUDIT');
   const [staticProxyUrlInput, setStaticProxyUrlInput] = useState<string>('');
   const [savingStaticProxy, setSavingStaticProxy] = useState<boolean>(false);
@@ -72,7 +68,6 @@ export const AdminFOMonitorTab: React.FC = () => {
   const syncFormFromConfig = useCallback((c: AdminFOMonitorOverview['config']) => {
     setIsAutoEnabled(c.isAutoEnabled);
     setScannerEnabled(c.scannerEnabled !== false);
-    setExecutionMode(c.executionMode);
     setNiftyEnabled(c.instruments.NIFTY);
     setBankNiftyEnabled(c.instruments.BANKNIFTY);
     setFoStocksEnabled(c.instruments.FO_STOCKS);
@@ -161,7 +156,6 @@ export const AdminFOMonitorTab: React.FC = () => {
         body: JSON.stringify({
           isAutoEnabled,
           scannerEnabled,
-          executionMode,
           instruments: {
             NIFTY: niftyEnabled,
             BANKNIFTY: bankNiftyEnabled,
@@ -192,7 +186,7 @@ export const AdminFOMonitorTab: React.FC = () => {
       }
       setBanner({
         type: 'success',
-        text: `Strategy saved: ${executionMode} · Auto ${isAutoEnabled ? 'ON' : 'OFF'} · Scanner ${scannerEnabled ? 'ON' : 'OFF'} · Risk ₹${riskAmountPerTradeInr.toLocaleString('en-IN')}/trade · Max ${maxNormalTrades} trades/day · Max ${maxOpenPositions} open · 1:${enforcedRR} R:R.`,
+        text: `Strategy saved: Auto ${isAutoEnabled ? 'ON' : 'OFF'} · Scanner ${scannerEnabled ? 'ON' : 'OFF'} · Risk ₹${riskAmountPerTradeInr.toLocaleString('en-IN')}/trade · Max ${maxNormalTrades} trades/day · Max ${maxOpenPositions} open · 1:${enforcedRR} R:R.`,
       });
     } catch (err: any) {
       setBanner({ type: 'error', text: err?.message || 'Error saving settings.' });
@@ -330,55 +324,6 @@ export const AdminFOMonitorTab: React.FC = () => {
     }
   };
 
-  const handleSaveReservedStaticIp = async (clear = false) => {
-    if (!clear) {
-      const trimmed = reservedIpInput.trim();
-      if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(trimmed)) {
-        setBanner({ type: 'error', text: 'Enter a valid single Google Cloud reserved IPv4 address (e.g., 34.131.xx.xx).' });
-        return;
-      }
-      if (!confirmReservedIpLock) {
-        setBanner({ type: 'error', text: 'Check the explicit administrator confirmation box before locking the reserved Static IP.' });
-        return;
-      }
-    }
-    setSavingReservedIp(true);
-    setBanner(null);
-    try {
-      const res = await authFetch('/api/admin/angel/static-ip-config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          clear
-            ? { clearFixedIps: true, explicitAdminAuthorization: true }
-            : { reservedStaticIp: reservedIpInput.trim(), explicitAdminAuthorization: true }
-        ),
-      });
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Unable to update permanently reserved Static IP.');
-      }
-      if (json.overview) {
-        setOverview(json.overview);
-      }
-      setReservedIpInput('');
-      setConfirmReservedIpLock(false);
-      const conn = json.connectivity;
-      setBanner({
-        type: conn?.liveOrdersBlocked ? 'error' : 'success',
-        text: clear
-          ? 'Reserved Static IP cleared by Admin. Live order placement is now BLOCKED fail-closed until a reserved static IP is configured and verified.'
-          : conn?.liveOrdersBlocked
-          ? `Reserved Static IP locked to ${conn?.reservedStaticIp}. Live backend egress (${conn?.actualOutgoingIp || 'unknown'}) does not match yet — live orders remain BLOCKED.`
-          : `Reserved Static IP locked and verified on ${conn?.reservedStaticIp}.`,
-      });
-    } catch (err: any) {
-      setBanner({ type: 'error', text: err?.message || 'Unable to update reserved Static IP.' });
-    } finally {
-      setSavingReservedIp(false);
-    }
-  };
-
   const handleDownloadDeploymentReport = async () => {
     setRefreshingReport(true);
     setBanner(null);
@@ -443,38 +388,6 @@ export const AdminFOMonitorTab: React.FC = () => {
       setBanner({ type: 'error', text: err?.message || 'Unable to verify SmartAPI connectivity.' });
     } finally {
       setRunningAutoRecovery(false);
-    }
-  };
-
-  const handleApproveDynamicIp = async () => {
-    setApprovingDynamicIp(true);
-    setBanner(null);
-    try {
-      const res = await authFetch('/api/admin/angel/approve-dynamic-ip', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-      });
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Unable to re-verify static IP & SmartAPI.');
-      }
-      if (json.overview) {
-        setOverview(json.overview);
-      }
-      const conn = json.connectivity;
-      const ok = !conn?.liveOrdersBlocked && conn?.autoReconnectStatus !== 'AWAITING_IP_WHITELIST';
-      setBanner({
-        type: ok ? 'success' : 'error',
-        text: ok
-          ? `Verified reserved Static IP ${conn?.reservedStaticIp || conn?.actualOutgoingIp || ''} and SmartAPI connectivity.`
-          : conn?.lastAutoReconnectDetail ||
-            conn?.ipMismatchErrorDetails ||
-            'Static IP verification failed — live orders remain strictly blocked.',
-      });
-    } catch (err: any) {
-      setBanner({ type: 'error', text: err?.message || 'Failed to re-verify static IP.' });
-    } finally {
-      setApprovingDynamicIp(false);
     }
   };
 
@@ -754,17 +667,6 @@ export const AdminFOMonitorTab: React.FC = () => {
                     >
                       <span>SmartAPI Portal</span>
                     </a>
-                    {conn.reservedStaticIp && conn.actualOutgoingIp === conn.reservedStaticIp && (
-                      <button
-                        type="button"
-                        onClick={handleApproveDynamicIp}
-                        disabled={approvingDynamicIp}
-                        className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        <CheckCircle2 size={13} />
-                        <span>{approvingDynamicIp ? 'Re-verifying...' : 'Re-verify & Reconnect'}</span>
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
@@ -937,14 +839,15 @@ export const AdminFOMonitorTab: React.FC = () => {
               </div>
             </div>
 
-            {/* Explicit Admin Reserved Static IP Lock + Cloud NAT Provisioning Guide */}
+            {/* Read-only Static IP Management Notice + Cloud NAT Provisioning Guide */}
             <div className="mx-4 mb-4 p-3.5 rounded-lg bg-[#060b16] border border-slate-800/90 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Lock size={14} className={conn?.reservedStaticIp ? 'text-emerald-400' : 'text-amber-400'} />
                   <span className="font-bold text-white">
-                    Lock Single Reserved Google Cloud Static IPv4 (Explicit Admin Action Only)
+                    Permanent Google Cloud Static IPv4 Policy (Read-Only Summary)
                   </span>
+                  <TradingModeBadge mode={overview.config.executionMode} compact />
                 </div>
                 <button
                   type="button"
@@ -956,63 +859,11 @@ export const AdminFOMonitorTab: React.FC = () => {
               </div>
 
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                In production Cloud Run deployments, <span className="font-mono text-slate-200">ANGEL_RESERVED_STATIC_IP</span> is injected automatically by Terraform or <span className="font-mono text-slate-200">infra/setup-cloud-nat.sh</span> so it persists across every redeploy, restart, and scaling event. You may also lock one reserved IPv4 explicitly below (never auto-switched).
+                Permanent Static Outbound IP updates and Cloud NAT verification are managed exclusively in{' '}
+                <strong className="text-slate-200">Admin Console → Static Outbound IP Management</strong>.
+                In production Cloud Run deployments, <span className="font-mono text-slate-200">ANGEL_RESERVED_STATIC_IP</span>{' '}
+                persists across every redeploy, restart, and scaling event without dynamic IP fallback.
               </p>
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  autoComplete="off"
-                  value={reservedIpInput}
-                  onChange={(e) => setReservedIpInput(e.target.value)}
-                  disabled={conn?.reservedStaticIpSource === 'ENV'}
-                  placeholder={
-                    conn?.reservedStaticIpSource === 'ENV'
-                      ? `Locked via ENV: ${conn.reservedStaticIp}`
-                      : 'Enter reserved GCP Static External IPv4 (e.g. 34.131.xx.xx)'
-                  }
-                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0b1326] border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-60"
-                />
-                <button
-                  type="button"
-                  disabled={
-                    savingReservedIp ||
-                    conn?.reservedStaticIpSource === 'ENV' ||
-                    !reservedIpInput.trim() ||
-                    !confirmReservedIpLock
-                  }
-                  onClick={() => handleSaveReservedStaticIp(false)}
-                  className="px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                >
-                  <Lock size={13} />
-                  <span>{savingReservedIp ? 'Locking...' : 'Lock Reserved IP'}</span>
-                </button>
-                {conn?.reservedStaticIp && conn?.reservedStaticIpSource === 'ADMIN_DB' && (
-                  <button
-                    type="button"
-                    disabled={savingReservedIp}
-                    onClick={() => handleSaveReservedStaticIp(true)}
-                    className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 font-semibold text-xs inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
-                  >
-                    <Trash2 size={12} />
-                    <span>Clear Lock</span>
-                  </button>
-                )}
-              </div>
-
-              {conn?.reservedStaticIpSource !== 'ENV' && (
-                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={confirmReservedIpLock}
-                    onChange={(e) => setConfirmReservedIpLock(e.target.checked)}
-                    className="rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
-                  />
-                  <span>
-                    I explicitly authorize locking this single permanent Google Cloud reserved IPv4 (live orders stay blocked until backend outbound IP matches).
-                  </span>
-                </label>
-              )}
 
               {/* Optional Static Egress Proxy */}
               <div className="pt-2 border-t border-slate-800/80 space-y-2">
@@ -1541,18 +1392,7 @@ export const AdminFOMonitorTab: React.FC = () => {
           </label>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
-          <div>
-            <label className="block text-[11px] text-slate-400 mb-1">Trading Mode</label>
-            <select
-              value={executionMode}
-              onChange={(e) => setExecutionMode(e.target.value as 'PAPER_TRADING' | 'BROKER_LIVE')}
-              className="w-full h-9 px-2 rounded-lg bg-[#060b16] border border-slate-700 font-mono text-white"
-            >
-              <option value="PAPER_TRADING">PAPER_TRADING</option>
-              <option value="BROKER_LIVE">BROKER_LIVE</option>
-            </select>
-          </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 text-xs">
           <div>
             <label className="block text-[11px] text-slate-400 mb-1">Risk / Trade (₹)</label>
             <input

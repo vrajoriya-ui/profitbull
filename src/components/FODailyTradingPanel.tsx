@@ -32,6 +32,7 @@ import {
   SubscriberStockCardList,
   SubscriberCardItem,
 } from './SubscriberStockCardList';
+import { TradingModeBadge } from './TradingModeBadge';
 
 interface FODailyTradingPanelProps {
   foDashboard: FOTradingDashboardData;
@@ -171,7 +172,6 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
   const [cfgMaxTrades, setCfgMaxTrades] = useState<number>(config.maxNormalTrades || 2);
   const [cfgMaxOpen, setCfgMaxOpen] = useState<number>(config.maxOpenPositions || 2);
   const [cfgSquareOffTime, setCfgSquareOffTime] = useState<string>(config.squareOffTime);
-  const [cfgExecMode, setCfgExecMode] = useState<'PAPER_TRADING' | 'BROKER_LIVE'>(config.executionMode);
   const [cfgAutoEnabled, setCfgAutoEnabled] = useState<boolean>(config.isAutoEnabled);
   const [cfgScannerEnabled, setCfgScannerEnabled] = useState<boolean>(config.scannerEnabled !== false);
   const [cfgNoRecovery, setCfgNoRecovery] = useState<boolean>(config.noRecoveryAveraging !== false);
@@ -193,7 +193,6 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
     setCfgMaxTrades(config.maxNormalTrades || 2);
     setCfgMaxOpen(config.maxOpenPositions || 2);
     setCfgSquareOffTime(config.squareOffTime);
-    setCfgExecMode(config.executionMode);
     setCfgAutoEnabled(config.isAutoEnabled);
     setCfgScannerEnabled(config.scannerEnabled !== false);
     setCfgNoRecovery(config.noRecoveryAveraging !== false);
@@ -470,7 +469,6 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
         body: JSON.stringify({
           isAutoEnabled: cfgAutoEnabled,
           scannerEnabled: cfgScannerEnabled,
-          executionMode: cfgExecMode,
           instruments: {
             NIFTY: cfgNifty,
             BANKNIFTY: cfgBankNifty,
@@ -497,7 +495,7 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
       }
       setActionBanner({
         type: 'success',
-        text: `Strategy updated: ${cfgExecMode} · Auto ${cfgAutoEnabled ? 'ON' : 'OFF'} · Scanner ${cfgScannerEnabled ? 'ON' : 'OFF'} · Risk ₹${cfgRiskPerTrade.toLocaleString('en-IN')}/trade · Max ${cfgMaxTrades} trades/day · 1:${enforcedRR} R:R.`,
+        text: `Strategy updated: Auto ${cfgAutoEnabled ? 'ON' : 'OFF'} · Scanner ${cfgScannerEnabled ? 'ON' : 'OFF'} · Risk ₹${cfgRiskPerTrade.toLocaleString('en-IN')}/trade · Max ${cfgMaxTrades} trades/day · 1:${enforcedRR} R:R.`,
       });
       setShowAdminConfig(false);
       onRefreshData();
@@ -577,6 +575,7 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
               <StatusIcon size={13} />
               <span>{statusMeta.label}</span>
             </span>
+            <TradingModeBadge mode={config.executionMode} compact />
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-mono font-bold ${
                 foDashboard.autoTradingDiagnostic?.isConfirmedAutoTradingActive
@@ -1015,18 +1014,7 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Mode</label>
-              <select
-                value={cfgExecMode}
-                onChange={(e) => setCfgExecMode(e.target.value as 'PAPER_TRADING' | 'BROKER_LIVE')}
-                className="w-full h-9 px-2 rounded-lg bg-[#060b16] border border-slate-700 font-mono text-white"
-              >
-                <option value="PAPER_TRADING">PAPER_TRADING</option>
-                <option value="BROKER_LIVE">BROKER_LIVE</option>
-              </select>
-            </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Risk / Trade (₹)</label>
               <input

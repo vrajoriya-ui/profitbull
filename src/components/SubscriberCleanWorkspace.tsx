@@ -38,6 +38,7 @@ import type { AppTab } from './Header';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
+import { TradingModeBadge } from './TradingModeBadge';
 
 const SubscriptionPage = lazy(() =>
   import('./SubscriptionPage').then((m) => ({ default: m.SubscriptionPage }))
@@ -47,9 +48,6 @@ const SubscriberPerformanceView = lazy(() =>
 );
 const AngelOrderBookPanel = lazy(() =>
   import('./AngelOrderBookPanel').then((m) => ({ default: m.AngelOrderBookPanel }))
-);
-const PaperTradingDashboard = lazy(() =>
-  import('./PaperTradingDashboard').then((m) => ({ default: m.PaperTradingDashboard }))
 );
 const SensexOptionsDashboard = lazy(() =>
   import('./SensexOptionsDashboard').then((m) => ({ default: m.SensexOptionsDashboard }))
@@ -163,9 +161,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   const [categoryFilter, setCategoryFilter] = useState<
     'ALL' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'FO_STOCK' | 'COMMODITY'
   >('ALL');
-  const [positionsSubTab, setPositionsSubTab] = useState<'OPEN' | 'ORDER_BOOK' | 'PAPER'>(
-    activeTab === 'paper-trading' ? 'PAPER' : 'OPEN'
-  );
+  const [positionsSubTab, setPositionsSubTab] = useState<'OPEN' | 'ORDER_BOOK'>('OPEN');
 
   const [executingSignalId, setExecutingSignalId] = useState<string | null>(null);
   const [autoExecutingTop2, setAutoExecutingTop2] = useState<boolean>(false);
@@ -420,9 +416,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     : isProfitTargetAchieved
     ? 'Target Hit'
     : isAutoLiveActive
-    ? 'Auto Live'
-    : foConfig?.executionMode === 'PAPER_TRADING'
-    ? 'Paper Mode'
+    ? 'Auto Active'
     : 'Manual';
 
   const planLabel = activeSubscriber
@@ -1158,6 +1152,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
               />
               <span>{autoStatusLabel}</span>
             </span>
+            <span aria-hidden="true" className="text-slate-700">·</span>
+            <TradingModeBadge
+              mode={scannerState?.globalTradingMode || foConfig?.executionMode}
+              compact
+            />
           </div>
 
           <div className="flex items-center gap-3 font-mono tabular-nums">
@@ -1880,43 +1879,37 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
         {/* ==================== 3. POSITIONS ==================== */}
         {navKey === 'positions' && (
           <div className="space-y-4 pb-fade-in">
-            <div className="inline-flex items-center p-1 rounded-lg bg-[#0D1322] border border-slate-800/80 text-xs">
-              <button
-                type="button"
-                onClick={() => setPositionsSubTab('OPEN')}
-                className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
-                  positionsSubTab === 'OPEN'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <BriefcaseBusiness size={13} strokeWidth={PB_ICON_STROKE} />
-                <span>Active ({activePositions.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPositionsSubTab('ORDER_BOOK')}
-                className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
-                  positionsSubTab === 'ORDER_BOOK'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <History size={13} strokeWidth={PB_ICON_STROKE} />
-                <span>Order Book</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPositionsSubTab('PAPER')}
-                className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
-                  positionsSubTab === 'PAPER'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <ChartCandlestick size={13} strokeWidth={PB_ICON_STROKE} />
-                <span>Paper Mode</span>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex items-center p-1 rounded-lg bg-[#0D1322] border border-slate-800/80 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPositionsSubTab('OPEN')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    positionsSubTab === 'OPEN'
+                      ? 'bg-slate-800 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <BriefcaseBusiness size={13} strokeWidth={PB_ICON_STROKE} />
+                  <span>Active ({activePositions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPositionsSubTab('ORDER_BOOK')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    positionsSubTab === 'ORDER_BOOK'
+                      ? 'bg-slate-800 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <History size={13} strokeWidth={PB_ICON_STROKE} />
+                  <span>Order Book</span>
+                </button>
+              </div>
+              <TradingModeBadge
+                mode={scannerState?.globalTradingMode || foConfig?.executionMode}
+                compact
+              />
             </div>
 
             {positionsSubTab === 'OPEN' && renderPositionsSection(false)}
@@ -1928,17 +1921,6 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                     isConnectedHint={isBrokerConnected}
                     onOpenBrokerConfig={openAccountDrawer}
                     onReconciled={() => onRefreshMarket(true)}
-                  />
-                </Suspense>
-              </div>
-            )}
-
-            {positionsSubTab === 'PAPER' && (
-              <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-4 text-slate-100">
-                <Suspense fallback={<PanelLoadingFallback />}>
-                  <PaperTradingDashboard
-                    isAdminSession={false}
-                    onRefreshMarket={() => onRefreshMarket(true)}
                   />
                 </Suspense>
               </div>

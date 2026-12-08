@@ -15,8 +15,10 @@ import {
   publicFetch,
   safeJsonResponse,
   getStoredAuthToken,
+  getStoredAdminSession,
   isAuthTokenPersisted,
   setStoredAuthToken,
+  setStoredAdminSession,
   clearClientNetworkCaches,
   saveMarketSnapshot,
   loadMarketSnapshot,
@@ -229,6 +231,34 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
   const syncSessionFromServer = useCallback(async (): Promise<SubscriptionSessionResponse | null> => {
     const token = getStoredAuthToken();
     if (!token) {
+      const savedAdmin = !isNativeMobileSubscriberApp() && isAnyAdminPath()
+        ? getStoredAdminSession()
+        : null;
+      if (savedAdmin) {
+        const restoredAdminSession: SubscriptionSessionResponse = {
+          authenticated: true,
+          subscriberId: null,
+          role: 'ADMIN',
+          accessLevel: 'ADMIN_FULL',
+          email: savedAdmin.email,
+          mobileNumber: null,
+          fullName: savedAdmin.fullName,
+          approvedStatus: 'APPROVED',
+          isMobileActive: true,
+          preferredLanguage: 'en',
+          activeSubscription: null,
+          latestSubscription: null,
+          plans: [],
+          payments: [],
+          razorpayBaseLink: 'https://razorpay.me/@profitbull',
+          disclaimerAccepted: true,
+          pendingApprovalPopup: null,
+          pendingRenewalRequest: null,
+        };
+        setAuthSession(restoredAdminSession);
+        setAuthError(null);
+        return restoredAdminSession;
+      }
       setAuthSession(null);
       return null;
     }
@@ -243,6 +273,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
       const data = await safeJsonResponse(res);
       if (res.status === 401 || res.status === 403) {
         setStoredAuthToken(null);
+        setStoredAdminSession(null);
         setAuthSession(null);
         setAuthError(data.error || null);
         return null;
@@ -255,7 +286,17 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
         setSessionTokenVersion((v) => v + 1);
       }
       const session = data.session as SubscriptionSessionResponse;
-      if (session.role !== 'ADMIN' && session.mobileNumber) {
+      if (session.role === 'ADMIN' && session.accessLevel === 'ADMIN_FULL') {
+        setStoredAdminSession({
+          authenticated: true,
+          isAdmin: true,
+          role: 'ADMIN',
+          accessLevel: 'ADMIN_FULL',
+          email: session.email,
+          fullName: session.fullName || 'Administrator',
+          loggedInAt: session.sessionStartedAt || new Date().toISOString(),
+        });
+      } else if (session.mobileNumber) {
         setLastSubscriberMobile(session.mobileNumber);
       }
       if (session.accessLevel === 'APPROVED_EXPIRED' || session.accessLevel === 'APPROVED_NO_SUBSCRIPTION') {
@@ -933,6 +974,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
       clearClientNetworkCaches();
       clearMarketSnapshot();
       setStoredAuthToken(null);
+      setStoredAdminSession(null);
       setAuthSession(null);
       hasScannerStateRef.current = false;
       setScannerState(null);
@@ -965,6 +1007,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     }
     if (session.accessLevel !== 'ADMIN_FULL' && session.accessLevel !== 'ACTIVE_FULL') {
       setStoredAuthToken(null);
+      setStoredAdminSession(null);
       setAuthSession(null);
       setAuthError(
         session.accessLevel === 'UNAPPROVED_DENIED'
@@ -978,6 +1021,15 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     setAuthError(null);
     if (session.role === 'ADMIN' && session.accessLevel === 'ADMIN_FULL') {
       isAdminSessionRef.current = true;
+      setStoredAdminSession({
+        authenticated: true,
+        isAdmin: true,
+        role: 'ADMIN',
+        accessLevel: 'ADMIN_FULL',
+        email: session.email,
+        fullName: session.fullName || 'Administrator',
+        loggedInAt: session.sessionStartedAt || new Date().toISOString(),
+      });
       try {
         window.history.replaceState({}, '', '/admin');
       } catch {
@@ -1261,6 +1313,10 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
                   : authSession.email)
               }
               userRole={authSession.role}
+              globalTradingMode={
+                scannerState.globalTradingMode ||
+                scannerState.algoEngine?.executionMode
+              }
               onLogout={handleLogout}
             />
           </Suspense>

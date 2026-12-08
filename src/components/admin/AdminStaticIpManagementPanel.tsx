@@ -175,10 +175,11 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
 
   const handleOpenEdit = () => {
     if (!overview?.isSuperAdmin) {
-      emitFeedback('error', 'Only a Super Admin is authorized to edit the Static Outbound IP.');
+      emitFeedback('error', 'Only a Super Admin is authorized to update the Static Outbound IP.');
       return;
     }
-    setNewStaticIpInput(overview.currentStaticIp || overview.actualOutgoingIp || '');
+    // Never pre-fill with an unverified dynamic IP; only pre-fill existing reserved Static IP if set
+    setNewStaticIpInput(overview.currentStaticIp || '');
     setChangeReason('');
     setValidationError(null);
     setIsEditing(true);
@@ -385,13 +386,13 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
               disabled={busy || !isSuperAdmin}
               title={
                 isSuperAdmin
-                  ? 'Edit or replace the active Static External IPv4'
+                  ? 'Manually update and verify the permanently reserved Static External IPv4'
                   : 'Super Admin role required'
               }
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             >
               <Edit3 size={14} />
-              <span>Edit Static IP</span>
+              <span>Update Static IP</span>
             </button>
 
             <button
@@ -412,6 +413,22 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
             </button>
           </div>
         </div>
+
+        {/* Strict Static IP Protection Alert (No Automatic / Dynamic IP Fallback) */}
+        {overview?.actualOutgoingIp && overview.actualOutgoingIp !== overview.currentStaticIp && (
+          <div className="mt-4 rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-start gap-2.5 text-xs text-amber-200">
+            <ShieldAlert size={16} className="text-amber-400 shrink-0 mt-0.5" />
+            <div className="leading-relaxed">
+              <span className="font-semibold text-white">Static IP Verification Required:</span>{' '}
+              Current backend egress IP{' '}
+              <span className="font-mono text-amber-300 font-bold">{overview.actualOutgoingIp}</span>{' '}
+              does not match a verified reserved Static Outbound IP ({overview.currentStaticIp || 'not configured'}).
+              Dynamic IP fallback is permanently disabled — new Live orders are safely blocked while existing position
+              monitoring and risk management remain active. Click <strong className="text-white">Update Static IP</strong>{' '}
+              after confirming your reserved Google Cloud Cloud NAT Static IPv4.
+            </div>
+          </div>
+        )}
 
         {/* Super Admin Authorization Notice */}
         {!isSuperAdmin && (
@@ -563,12 +580,12 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
         </div>
       )}
 
-      {/* 7 Required Admin Dashboard Status Metrics */}
+      {/* Top Static IP Status Metrics */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-        {/* 1. Current Static IP */}
+        {/* 1. Current Static Outbound IP */}
         <div className="bg-[#0B1222] border border-slate-800/90 rounded-xl p-4 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Current Static IP</span>
+            <span>Current Static Outbound IP</span>
             <Globe size={14} className="text-slate-500" />
           </div>
           <div className="flex items-center justify-between gap-2">
@@ -580,8 +597,8 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
                 type="button"
                 onClick={() => handleCopyIp(overview.currentStaticIp)}
                 className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
-                title="Copy Current Static IP"
-                aria-label="Copy Current Static IP"
+                title="Copy Current Static Outbound IP"
+                aria-label="Copy Current Static Outbound IP"
               >
                 {copiedIp ? <CheckCircle2 size={14} className="text-emerald-400" /> : <Copy size={14} />}
               </button>
@@ -593,26 +610,10 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
           </div>
         </div>
 
-        {/* 2. Previous Static IP */}
+        {/* 2. IP Verification Status */}
         <div className="bg-[#0B1222] border border-slate-800/90 rounded-xl p-4 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Previous Static IP</span>
-            <RotateCcw size={14} className="text-slate-500" />
-          </div>
-          <div className="text-lg font-semibold font-mono tabular-nums text-slate-200 truncate">
-            {overview?.previousStaticIp || 'None recorded'}
-          </div>
-          <div className="text-[11px] text-slate-400">
-            {overview?.canRollback && overview?.rollbackTargetIp
-              ? `Rollback ready → ${overview.rollbackTargetIp}`
-              : 'Preserved automatically on next IP change'}
-          </div>
-        </div>
-
-        {/* 3. IP Configuration Status */}
-        <div className="bg-[#0B1222] border border-slate-800/90 rounded-xl p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>IP Configuration Status</span>
+            <span>IP Verification Status</span>
             <ShieldCheck size={14} className="text-slate-500" />
           </div>
           <div className="pt-0.5">
@@ -623,22 +624,44 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
           </div>
           <div className="text-[11px] text-slate-400">
             {overview?.liveOrdersBlocked
-              ? 'Live Angel One orders paused fail-closed until verified'
-              : 'Exact IPv4 match confirmed for live order execution'}
+              ? 'New Live orders blocked fail-closed; position monitoring active'
+              : 'Exact static IPv4 verified for live Angel One order routing'}
           </div>
         </div>
 
-        {/* 7. Last IP Update Date and Time */}
+        {/* 3. Cloud NAT Connection Status */}
         <div className="bg-[#0B1222] border border-slate-800/90 rounded-xl p-4 space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Last IP Update Date &amp; Time</span>
+            <span>Cloud NAT Connection Status</span>
+            <Cloud size={14} className="text-slate-500" />
+          </div>
+          <div className="pt-0.5">
+            <StatusSignalText
+              light={overview?.cloudNatStatus.cloudNatLight || 'YELLOW'}
+              label={overview?.cloudNatStatus.cloudNatStatusLabel || 'Pending check'}
+            />
+          </div>
+          <div className="text-[11px] text-slate-400 font-mono truncate">
+            {overview?.cloudNatStatus.routingMode || 'UNCONFIGURED'} ·{' '}
+            {overview?.cloudNatStatus.cloudNatAllocationMode || 'UNCONFIGURED'}
+          </div>
+        </div>
+
+        {/* 4. Last Verified Time */}
+        <div className="bg-[#0B1222] border border-slate-800/90 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Last Verified Time</span>
             <Clock size={14} className="text-slate-500" />
           </div>
           <div className="text-sm font-semibold font-mono tabular-nums text-white">
-            {formatDateTimeShort(overview?.lastIpUpdateAt)}
+            {formatDateTimeShort(overview?.lastVerificationAt)}
           </div>
           <div className="text-[11px] text-slate-400 truncate">
-            {overview?.lastIpUpdateBy ? `Updated by ${overview.lastIpUpdateBy}` : 'No manual updates yet'}
+            {overview?.lastIpUpdateBy
+              ? `Last IP update by ${overview.lastIpUpdateBy}`
+              : overview?.previousStaticIp
+              ? `Previous IP: ${overview.previousStaticIp}`
+              : 'Permanent reserved IP policy active'}
           </div>
         </div>
       </div>

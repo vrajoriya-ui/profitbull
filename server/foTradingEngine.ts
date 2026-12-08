@@ -903,6 +903,26 @@ class FOTradingEngine {
     return this.getStrategyConfig(subscriberId);
   }
 
+  /**
+   * Synchronizes the centralized Global Trading Mode across global and all subscriber
+   * strategy config rows so no page or account can override the single Settings mode.
+   */
+  public applyGlobalExecutionMode(
+    mode: 'PAPER_TRADING' | 'BROKER_LIVE',
+    actorEmail: string
+  ): void {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    this.getStrategyConfig();
+    db.prepare(
+      `UPDATE FO_Strategy_Config
+       SET execution_mode = ?, updated_by = ?, updated_at = ?`
+    ).run(mode, actorEmail, nowIso);
+    if (mode === 'BROKER_LIVE' && !angelBrokerService.isStaticIpVerified()) {
+      this.syncStaticIpMismatchAlert();
+    }
+  }
+
   public logOrderExecutionEvent(params: {
     tradeId?: string | null;
     subscriberId: string;

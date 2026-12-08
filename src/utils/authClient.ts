@@ -1,7 +1,67 @@
 const AUTH_TOKEN_STORAGE_KEY = 'nse_auth_token';
+const ADMIN_SESSION_STORAGE_KEY = 'pb_admin_session';
 const DEVICE_ID_STORAGE_KEY = 'nse_device_id';
 const VALID_JWT_RE = /^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+$/;
 const VALID_DEVICE_ID_RE = /^[A-Za-z0-9._\-]{8,64}$/;
+
+export interface StoredAdminSession {
+  authenticated: true;
+  isAdmin: true;
+  role: 'ADMIN';
+  accessLevel: 'ADMIN_FULL';
+  email: string;
+  fullName: string;
+  loggedInAt: string;
+}
+
+export function getStoredAdminSession(): StoredAdminSession | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      parsed.authenticated === true &&
+      (parsed.isAdmin === true || parsed.role === 'ADMIN') &&
+      typeof parsed.email === 'string' &&
+      parsed.email.trim().length > 0
+    ) {
+      return {
+        authenticated: true,
+        isAdmin: true,
+        role: 'ADMIN',
+        accessLevel: 'ADMIN_FULL',
+        email: parsed.email.trim().toLowerCase(),
+        fullName:
+          typeof parsed.fullName === 'string' && parsed.fullName.trim()
+            ? parsed.fullName.trim()
+            : 'Administrator',
+        loggedInAt:
+          typeof parsed.loggedInAt === 'string' && parsed.loggedInAt
+            ? parsed.loggedInAt
+            : new Date().toISOString(),
+      };
+    }
+    window.localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAdminSession(session: StoredAdminSession | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (session && session.email) {
+      window.localStorage.setItem(ADMIN_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } else {
+      window.localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function getOrCreateDeviceId(): string {
   try {
@@ -89,6 +149,7 @@ export function setStoredAuthToken(token: string | null, persist = true): void {
     } else {
       localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
       sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
     }
   } catch {
     // Ignore storage errors

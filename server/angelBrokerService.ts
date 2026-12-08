@@ -5084,6 +5084,70 @@ export class AngelBrokerService {
     const timestamp = new Date().toLocaleTimeString('en-IN', { hour12: false }) + ' IST';
     const isoNow = new Date().toISOString();
 
+    // HARD MASTER TRADING MODE GUARD:
+    // Whenever Master Trading Mode is PAPER, NEVER send any real order to Angel One SmartAPI.
+    try {
+      const db = getDb();
+      const modeRow = db
+        .prepare(`SELECT trading_mode FROM Global_Trading_Mode WHERE id = 'global' LIMIT 1`)
+        .get() as { trading_mode?: string } | undefined;
+      if (!modeRow || modeRow.trading_mode !== 'LIVE') {
+        const paperBlockMsg =
+          'PAPER_MODE_ACTIVE: Master Trading Mode is set to PAPER TRADING. Real orders to Angel One SmartAPI are strictly blocked.';
+        const activeTelPaper = this.getMutableTelemetry(ctx);
+        activeTelPaper.lastApiResponse = {
+          received: false,
+          httpStatus: null,
+          status: false,
+          message: paperBlockMsg,
+          errorCode: 'PAPER_MODE_ACTIVE',
+          orderId: null,
+          timestamp: isoNow,
+        };
+        return {
+          success: false,
+          isRealBrokerOrder: false,
+          orderId: '',
+          symbol: symbolClean,
+          tradingsymbol: symbolClean,
+          symboltoken: '',
+          side: order.side,
+          quantity,
+          variety,
+          exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+          producttype,
+          ordertype,
+          duration,
+          executionPrice: order.price || 0,
+          timestamp,
+          errorCode: 'PAPER_MODE_ACTIVE',
+          message: paperBlockMsg,
+        };
+      }
+    } catch {
+      const errMsg =
+        'PAPER_MODE_ACTIVE: Unable to verify LIVE Master Trading Mode. Real Angel One order blocked fail-closed.';
+      return {
+        success: false,
+        isRealBrokerOrder: false,
+        orderId: '',
+        symbol: symbolClean,
+        tradingsymbol: symbolClean,
+        symboltoken: '',
+        side: order.side,
+        quantity,
+        variety,
+        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        producttype,
+        ordertype,
+        duration,
+        executionPrice: order.price || 0,
+        timestamp,
+        errorCode: 'PAPER_MODE_ACTIVE',
+        message: errMsg,
+      };
+    }
+
     let auth = this.resolveActiveSessionAuth(ctx);
     const activeTel = this.getMutableTelemetry(ctx);
 

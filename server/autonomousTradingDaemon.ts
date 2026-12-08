@@ -873,6 +873,21 @@ class AutonomousTradingDaemon {
     return this.getStatus();
   }
 
+  public applyGlobalExecutionMode(
+    targetMode: AutonomousDaemonExecutionMode,
+    adminEmail: string
+  ): AutonomousTradingDaemonStatus {
+    this.ensureSchema();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE Autonomous_Trading_Daemon_State
+       SET execution_mode = ?, updated_by = ?, updated_at = ?
+       WHERE id = 1`
+    ).run(targetMode, adminEmail, nowIso);
+    return this.getStatus();
+  }
+
   public setExecutionMode(
     targetMode: AutonomousDaemonExecutionMode,
     adminEmail: string

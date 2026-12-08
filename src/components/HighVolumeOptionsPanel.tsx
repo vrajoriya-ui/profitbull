@@ -20,6 +20,7 @@ import type {
   HighVolumeOptionsDashboardData,
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { TradingModeBadge } from './TradingModeBadge';
 import { PB_ICON_STROKE } from './ui/PremiumIcon';
 
 interface HighVolumeOptionsPanelProps {
@@ -174,10 +175,11 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
     setSavingConfig(true);
     setErrorMsg(null);
     try {
+      const { executionMode: _ignoredMode, ...safeDraftConfig } = draftConfig;
       const res = await authFetch('/api/admin/high-volume-options/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(draftConfig),
+        body: JSON.stringify(safeDraftConfig),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
@@ -228,15 +230,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
               <h2 className="font-display text-base sm:text-lg font-semibold text-white">
                 High Volume Options &amp; Strike Trailing SL
               </h2>
-              <span
-                className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
-                  dashboard?.config.executionMode === 'LIVE'
-                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                    : 'bg-slate-800 text-slate-300 border-slate-700'
-                }`}
-              >
-                {dashboard?.config.executionMode === 'LIVE' ? 'ANGEL ONE LIVE' : 'PAPER MODE'}
-              </span>
+              <TradingModeBadge mode={dashboard?.config.executionMode} compact />
             </div>
             <p className="text-xs text-slate-400">
               Enters only on strong strike-wise high volume, rising OI, option premium momentum, and spot confirmation. No confirmed setup = No order.
@@ -781,23 +775,6 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Execution Mode</span>
-              <select
-                value={draftConfig.executionMode || 'PAPER_TRADING'}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    executionMode: e.target.value as 'PAPER_TRADING' | 'LIVE',
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 text-white"
-              >
-                <option value="PAPER_TRADING">PAPER_TRADING (Safe Verification)</option>
-                <option value="LIVE">LIVE (Angel One SmartAPI)</option>
-              </select>
-            </label>
-
             <label className="space-y-1.5">
               <span className="text-slate-300 font-medium block">Min Volume Surge Ratio (x)</span>
               <input

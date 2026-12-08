@@ -624,6 +624,26 @@ class SensexOptionsEngine {
     return this.getConfig();
   }
 
+  public applyGlobalExecutionMode(
+    mode: SensexExecutionMode,
+    actorEmail: string
+  ): SensexAdminConfig {
+    this.ensureTables();
+    const nowIso = new Date().toISOString();
+    this.config = {
+      ...this.config,
+      executionMode: mode,
+      liveModeAuthorized: mode === 'LIVE' ? true : this.config.liveModeAuthorized,
+      liveModeAuthorizedBy: mode === 'LIVE' ? actorEmail : this.config.liveModeAuthorizedBy,
+      liveModeAuthorizedAt: mode === 'LIVE' ? nowIso : this.config.liveModeAuthorizedAt,
+      updatedBy: actorEmail,
+      updatedAt: nowIso,
+    };
+    this.persistConfigToDb();
+    this.recomputeScannerSignals();
+    return this.getConfig();
+  }
+
   public startBackgroundScheduler(): void {
     if (this.backgroundTimer) return;
     // Initial lazy warm-up (non-blocking)

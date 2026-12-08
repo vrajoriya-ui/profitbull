@@ -366,6 +366,21 @@ class DirectionalMomentumEngine {
     };
   }
 
+  public applyGlobalExecutionMode(
+    mode: 'PAPER_TRADING' | 'LIVE',
+    updatedBy: string
+  ): DirectionalMomentumConfig {
+    this.ensureSchema();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE Directional_Momentum_Config
+       SET execution_mode = ?, updated_by = ?, updated_at = ?
+       WHERE id = 1`
+    ).run(mode, updatedBy, nowIso);
+    return this.getConfig();
+  }
+
   public updateConfig(
     patch: Partial<DirectionalMomentumConfig> & { markPaperVerified?: boolean },
     updatedBy: string

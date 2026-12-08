@@ -54,6 +54,7 @@ import {
 import { alertSoundManager } from '../../utils/audioAlert';
 import { OfflineIndicator } from '../OfflineIndicator';
 import { ProfitBullLogo } from '../ProfitBullLogo';
+import { TradingModeBadge } from '../TradingModeBadge';
 import {
   AdminConfirmDialog,
   AdminNavSection,
@@ -387,32 +388,6 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
       `Options & Stock Scanner ${next ? 'enabled (ON)' : 'disabled (OFF)'}.`,
       'scanner'
     );
-  };
-
-  const handleToggleAutoOrderExecution = (enableLive: boolean) => {
-    openConfirm({
-      title: enableLive ? 'Enable Live Auto Order Execution?' : 'Switch to Paper Trading (Disable Live Execution)?',
-      message: enableLive
-        ? 'Live orders will be dispatched via Angel One SmartAPI once Static IP verification is green.'
-        : 'Live Angel One order placement will be paused and orders will run safely in Paper Trading mode.',
-      confirmLabel: enableLive ? 'Enable Live Execution' : 'Switch to Paper Mode',
-      tone: enableLive ? 'warning' : 'primary',
-      onConfirm: async () => {
-        const mode = enableLive ? 'BROKER_LIVE' : 'PAPER_TRADING';
-        await authFetch('/api/algo/mode', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode }),
-        }).catch(() => {});
-        await patchFoConfig(
-          { executionMode: mode },
-          enableLive
-            ? 'Auto Order Execution set to Live Trading (Angel One).'
-            : 'Auto Order Execution disabled for live broker (Paper Trading mode active).',
-          'exec-mode'
-        );
-      },
-    });
   };
 
   const handleToggleAutoSquareOff = (next: boolean) => {
@@ -778,6 +753,12 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             <h1 className="font-display text-sm sm:text-base font-bold text-white tracking-tight truncate">
               {activeSectionTitle}
             </h1>
+            {activeSection === 'dashboard' && (
+              <TradingModeBadge
+                mode={scannerState?.globalTradingMode || cfg?.executionMode}
+                compact
+              />
+            )}
           </div>
 
           <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
@@ -972,7 +953,9 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                     {formatInr(todayNetPnl, true)}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    {cfg?.executionMode === 'BROKER_LIVE' ? 'Live Broker' : 'Paper Mode'}
+                    {scannerState?.globalTradingMode === 'LIVE' || cfg?.executionMode === 'BROKER_LIVE'
+                      ? 'LIVE TRADING'
+                      : 'PAPER TRADING'}
                   </div>
                 </button>
 
@@ -1035,7 +1018,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                         Centralized Trading Control Panel
                       </h2>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Start or pause automated trading, scanner, live order execution, and square-off from one place.
+                        Start or pause automated trading, scanner, and automatic square-off from one place.
                       </p>
                     </div>
                   </div>
@@ -1116,21 +1099,23 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                     <div className="flex items-center gap-2.5">
                       <IconBadge
                         icon={Link2}
-                        tone={cfg?.executionMode === 'BROKER_LIVE' ? 'green' : 'orange'}
+                        tone={
+                          scannerState?.globalTradingMode === 'LIVE' || cfg?.executionMode === 'BROKER_LIVE'
+                            ? 'green'
+                            : 'orange'
+                        }
                         size="sm"
                       />
                       <div>
-                        <div className="text-xs font-semibold text-slate-100">Auto Order Execution</div>
+                        <div className="text-xs font-semibold text-slate-100">Trading Mode</div>
                         <div className="text-[11px] text-slate-400">
-                          {cfg?.executionMode === 'BROKER_LIVE' ? 'Live Angel One' : 'Paper Trading'}
+                          Controlled in Settings
                         </div>
                       </div>
                     </div>
-                    <ToggleSwitch
-                      checked={cfg?.executionMode === 'BROKER_LIVE'}
-                      disabled={Boolean(controlBusy)}
-                      onChange={handleToggleAutoOrderExecution}
-                      label="Toggle Auto Order Execution"
+                    <TradingModeBadge
+                      mode={scannerState?.globalTradingMode || cfg?.executionMode}
+                      compact
                     />
                   </div>
 

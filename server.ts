@@ -24,6 +24,7 @@ import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
+import { tradingModeService } from './server/tradingModeService.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
@@ -689,41 +690,135 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/admin-login', authRateLimiter, (req, res) => {
+  const UPSTREAM_ADMIN_LOGIN_URL =
+    'https://nse-smart-intraday-scanner-575708052750.asia-east1.run.app/api/admin/login';
+
+  const handleAdminLogin = async (req: Request, res: Response) => {
     try {
-      const { email, passcode, deviceId, deviceLabel } = req.body || {};
+      const { email, passcode, password, deviceId, deviceLabel } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const credential = String(passcode ?? password ?? '');
+      if (!cleanEmail || !credential.trim()) {
+        return res.status(400).json({
+          ok: false,
+          success: false,
+          isAdmin: false,
+          error: 'Please enter your Administrator email and password.',
+        });
+      }
+
       const resolvedDeviceId =
         typeof deviceId === 'string' && deviceId.trim()
           ? deviceId.trim()
           : extractDeviceIdHeader(req) || undefined;
-      const result = subscriptionService.loginAdminWithPasscode(
-        String(email || ''),
-        String(passcode || ''),
-        req.ip,
-        {
+      const resolvedDeviceLabel =
+        typeof deviceLabel === 'string' ? deviceLabel : undefined;
+
+      let result: {
+        token: string;
+        session: ReturnType<typeof subscriptionService.buildSessionResponse>;
+      } | null = null;
+      let localErrMessage: string | null = null;
+
+      try {
+        result = subscriptionService.loginAdminWithPasscode(cleanEmail, credential, req.ip, {
           deviceId: resolvedDeviceId,
-          deviceLabel: typeof deviceLabel === 'string' ? deviceLabel : undefined,
-        }
-      );
-      if (result.session.role !== 'ADMIN' || result.session.accessLevel !== 'ADMIN_FULL') {
-        return res.status(403).json({
-          success: false,
-          errorCode: 'ADMIN_FORBIDDEN',
-          error: 'Only authorized administrator accounts can access the Admin Console.',
+          deviceLabel: resolvedDeviceLabel,
         });
+      } catch (localErr: any) {
+        localErrMessage = localErr?.message || null;
       }
+
+      // If local passcode didn't match, verify server-to-server against the allowlisted Cloud Run /api/admin/login endpoint
+      if (!result) {
+        let remoteErrorMessage: string | null = null;
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10_000);
+          try {
+            const upstreamRes = await fetch(UPSTREAM_ADMIN_LOGIN_URL, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({
+                email: cleanEmail,
+                username: cleanEmail,
+                password: credential,
+                passcode: credential,
+              }),
+              signal: controller.signal,
+            });
+            const upstreamText = await upstreamRes.text();
+            let upstreamData: any = {};
+            try {
+              upstreamData = upstreamText ? JSON.parse(upstreamText) : {};
+            } catch {
+              upstreamData = {};
+            }
+
+            if (
+              upstreamRes.ok &&
+              (upstreamData?.ok === true ||
+                upstreamData?.isAdmin === true ||
+                upstreamData?.success === true)
+            ) {
+              const verifiedEmail =
+                typeof upstreamData?.email === 'string' && upstreamData.email.trim()
+                  ? upstreamData.email.trim().toLowerCase()
+                  : cleanEmail;
+              result = subscriptionService.issueVerifiedAdminSession(verifiedEmail, req.ip, {
+                deviceId: resolvedDeviceId,
+                deviceLabel: resolvedDeviceLabel,
+                fullName:
+                  typeof upstreamData?.fullName === 'string'
+                    ? upstreamData.fullName
+                    : typeof upstreamData?.name === 'string'
+                    ? upstreamData.name
+                    : undefined,
+                authSource: 'CLOUD_RUN_ADMIN_LOGIN',
+              });
+            } else if (typeof upstreamData?.error === 'string' && upstreamData.error.trim()) {
+              remoteErrorMessage = upstreamData.error.trim();
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch {
+          // Upstream unreachable; fall through to standard auth failure
+        }
+
+        if (!result) {
+          return res.status(401).json({
+            ok: false,
+            success: false,
+            isAdmin: false,
+            error: remoteErrorMessage || localErrMessage || 'Invalid Administrator email or password.',
+          });
+        }
+      }
+
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.json({
+        ok: true,
         success: true,
+        isAdmin: true,
+        email: result.session.email,
         ...result,
       });
     } catch (err: any) {
       res.status(err?.statusCode || 401).json({
+        ok: false,
         success: false,
+        isAdmin: false,
         error: err?.message || 'Admin login failed.',
       });
     }
-  });
+  };
+
+  app.post('/api/admin/login', authRateLimiter, handleAdminLogin);
+  app.post('/api/auth/admin-login', authRateLimiter, handleAdminLogin);
 
   app.post('/api/auth/request-approval', authRateLimiter, (req, res) => {
     try {
@@ -1175,6 +1270,7 @@ async function startServer() {
       );
       return {
         ...baseAlgo,
+        executionMode: tradingModeService.getFoExecutionMode(),
         activePositions: mergedOpen,
         tradeHistory: mergedHistory,
         totalUnrealizedPnl,
@@ -1224,7 +1320,7 @@ async function startServer() {
     return {
       ...baseAlgo,
       isEnabled: subConfig.isAutoEnabled,
-      executionMode: subConfig.executionMode,
+      executionMode: tradingModeService.getFoExecutionMode(),
       availableCapital: availableCap,
       usedMargin: subProjection.usedMargin,
       totalRealizedPnl: subProjection.totalRealizedPnl,
@@ -1239,6 +1335,7 @@ async function startServer() {
   const scopeScannerStateForSession = (state: any, session: any) => {
     if (!state?.algoEngine) return state;
     const quoteLtpMap = buildQuoteLtpMap(state);
+    const globalTradingMode = tradingModeService.getMode();
     if (session?.role === 'ADMIN') {
       tradeHistoryService.syncAdminAlgoOrders(state.algoEngine.activePositions || [], true);
       tradeHistoryService.syncAdminAlgoOrders(state.algoEngine.tradeHistory || [], false);
@@ -1250,6 +1347,7 @@ async function startServer() {
       const mergedAdminAlgo = buildScopedAlgoState(state.algoEngine, adminSession, quoteLtpMap);
       return {
         ...state,
+        globalTradingMode,
         algoEngine: {
           ...mergedAdminAlgo,
           foDashboard: adminFoDashboard,
@@ -1257,7 +1355,7 @@ async function startServer() {
         },
       };
     }
-    if (!session) return state;
+    if (!session) return { ...state, globalTradingMode };
     const subFoDashboard = foTradingEngine.getDashboardForSession(session, state, quoteLtpMap);
     const scopedAlgo = buildScopedAlgoState(state.algoEngine, session, quoteLtpMap);
 
@@ -1306,6 +1404,7 @@ async function startServer() {
 
     return {
       ...state,
+      globalTradingMode,
       marketSentiment: undefined,
       nifty50: state.nifty50
         ? {
@@ -1364,9 +1463,30 @@ async function startServer() {
       '/api/sensex',
       '/api/high-volume-options',
       '/api/directional-momentum',
+      '/api/trading-mode',
     ],
     requireActiveSubscriptionOrAdmin
   );
+
+  // Read-only Global Trading Mode status for Dashboard & Live Trading read-only indicators
+  app.get('/api/trading-mode', async (_req, res) => {
+    try {
+      const status = await tradingModeService.getStatus({ forceIpProbe: false });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        tradingMode: status.tradingMode,
+        foExecutionMode: status.foExecutionMode,
+        simpleExecutionMode: status.simpleExecutionMode,
+        updatedAt: status.updatedAt,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to read global trading mode.',
+      });
+    }
+  });
 
   // Main Market Data endpoint with ETag 304 conditional responses (0 bytes when unchanged on 3G/4G/5G)
   app.get('/api/market-data', async (req, res) => {
@@ -1737,55 +1857,12 @@ async function startServer() {
     }
   });
 
-  app.post('/api/algo/mode', (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const { mode } = req.body || {};
-      if (mode !== 'PAPER_TRADING' && mode !== 'BROKER_LIVE') {
-        return res.status(400).json({ success: false, error: 'Invalid mode' });
-      }
-      const ipConn = angelBrokerService.getConnectivityStatus();
-
-      if (session?.role === 'ADMIN') {
-        const brokerConnected = angelBrokerService.hasVerifiedLiveSession();
-        algoEngine.setExecutionMode(mode);
-        foTradingEngine.updateStrategyConfig({ executionMode: mode }, session.email);
-        return res.json({
-          success: true,
-          mode,
-          brokerAuthenticated: brokerConnected,
-          warning:
-            mode === 'BROKER_LIVE' && !brokerConnected
-              ? 'Switched to Broker Live Mode. Authenticate Angel One SmartAPI credentials before live orders can be routed.'
-              : mode === 'BROKER_LIVE' && ipConn.liveOrdersBlocked
-              ? `Switched to Broker Live Mode. Live order placement is held until Static IP verification passes (Actual: ${ipConn.actualOutgoingIp || 'checking'} vs Registered: ${ipConn.registeredStaticIp}).`
-              : undefined,
-          state: algoEngine.getState(),
-        });
-      }
-
-      const subBrokerConnected = angelBrokerService.hasVerifiedSubscriberSession(session?.email);
-      foTradingEngine.updateStrategyConfig(
-        { executionMode: mode },
-        session?.email || 'subscriber',
-        session?.subscriberId
-      );
-      return res.json({
-        success: true,
-        mode,
-        brokerAuthenticated: subBrokerConnected,
-        warning:
-          mode === 'BROKER_LIVE' && !subBrokerConnected
-            ? 'Switched to Broker Live Mode. Connect your personal Angel One SmartAPI credentials to route live orders.'
-            : undefined,
-        state: buildScopedAlgoState(algoEngine.getState(), session),
-      });
-    } catch (err: any) {
-      return res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Failed to update execution mode.',
-      });
-    }
+  app.post('/api/algo/mode', (_req, res) => {
+    return res.status(403).json({
+      success: false,
+      errorCode: 'TRADING_MODE_CENTRALIZED_IN_SETTINGS',
+      error: 'Trading Mode is centralized and can only be changed by an Administrator from Settings.',
+    });
   });
 
   app.post('/api/algo/settings', (req, res) => {
@@ -2020,7 +2097,7 @@ async function startServer() {
         if (testRes.success) {
           const subId = resolveAccountSubscriberId(session);
           foTradingEngine.updateStrategyConfig(
-            { executionMode: 'BROKER_LIVE', isAutoEnabled: true },
+            { isAutoEnabled: true },
             session.email,
             subId
           );
@@ -2050,8 +2127,6 @@ async function startServer() {
       });
       if (result.success) {
         algoEngine.syncRealBrokerMargin();
-        algoEngine.setExecutionMode('BROKER_LIVE');
-        foTradingEngine.updateStrategyConfig({ executionMode: 'BROKER_LIVE' }, session.email);
         const adminSubId = resolveAccountSubscriberId(session);
         foTradingEngine.reconcileBrokerOrderBook(adminSubId, { role: 'ADMIN' }).catch(() => {});
       }
@@ -2073,11 +2148,6 @@ async function startServer() {
     const session = (req as any).authSession;
     if (session?.role !== 'ADMIN') {
       subscriptionService.deleteSubscriberBrokerApi(session.email, req.ip);
-      foTradingEngine.updateStrategyConfig(
-        { executionMode: 'PAPER_TRADING' },
-        session.email,
-        session.subscriberId
-      );
       const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
       return res.json({
         success: true,
@@ -2088,14 +2158,16 @@ async function startServer() {
     }
 
     angelBrokerService.clearCredentials();
-    algoEngine.setExecutionMode('PAPER_TRADING');
     algoEngine.setUseRealMoney(false);
-    foTradingEngine.updateStrategyConfig({ executionMode: 'PAPER_TRADING' }, session.email);
+    tradingModeService.forceSafePaperFallback(
+      session.email,
+      'Angel One SmartAPI credentials cleared by Administrator'
+    );
     algoEngine.addSessionLog(
       'SYSTEM',
       'EVALUATING',
       'ANGEL ONE CREDENTIALS CLEARED: Disconnected from broker.',
-      'API key and login credentials wiped. Trading engine switched to Paper Trading Mode.'
+      'API key and login credentials wiped. Global Trading Mode returned safely to PAPER TRADING.'
     );
     res.json({
       success: true,
@@ -2435,6 +2507,12 @@ async function startServer() {
 
   app.post('/api/fo/execute-signal', async (req, res) => {
     try {
+      if (tradingModeService.isModeTransitionGuardActive()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Trading Mode transition in progress. Order held briefly to prevent duplicate execution.',
+        });
+      }
       const session = (req as any).authSession;
       const body = req.body || {};
       const subId = resolveAccountSubscriberId(session);
@@ -2950,6 +3028,12 @@ async function startServer() {
 
   app.post('/api/sensex/execute', async (req, res) => {
     try {
+      if (tradingModeService.isModeTransitionGuardActive()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Trading Mode transition in progress. Order held briefly to prevent duplicate execution.',
+        });
+      }
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
       const body = req.body || {};
@@ -3074,6 +3158,12 @@ async function startServer() {
 
   app.post('/api/high-volume-options/execute', async (req, res) => {
     try {
+      if (tradingModeService.isModeTransitionGuardActive()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Trading Mode transition in progress. Order held briefly to prevent duplicate execution.',
+        });
+      }
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
       const symbol = String(req.body?.symbol || '').trim().toUpperCase();
@@ -3157,6 +3247,12 @@ async function startServer() {
 
   app.post('/api/directional-momentum/execute', async (req, res) => {
     try {
+      if (tradingModeService.isModeTransitionGuardActive()) {
+        return res.status(409).json({
+          success: false,
+          error: 'Trading Mode transition in progress. Order held briefly to prevent duplicate execution.',
+        });
+      }
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
       const symbol = String(req.body?.symbol || '').trim().toUpperCase();
@@ -3742,16 +3838,18 @@ async function startServer() {
           error: 'Only authorized Admin users can modify live trading or critical risk settings.',
         });
       }
-      const body = req.body || {};
+      const rawBody = req.body || {};
+      // Strip executionMode — Trading Mode is strictly centralized in Settings
+      const { executionMode: _ignoredExecMode, ...sanitizedBody } = rawBody;
       const config = foTradingEngine.updateStrategyConfig(
-        body,
+        {
+          ...sanitizedBody,
+          executionMode: tradingModeService.getFoExecutionMode(),
+        },
         admin.email,
-        typeof body.subscriberId === 'string' ? body.subscriberId : undefined
+        typeof sanitizedBody.subscriberId === 'string' ? sanitizedBody.subscriberId : undefined
       );
-      if (!body.subscriberId) {
-        if (config.executionMode === 'PAPER_TRADING' || config.executionMode === 'BROKER_LIVE') {
-          algoEngine.setExecutionMode(config.executionMode);
-        }
+      if (!sanitizedBody.subscriberId) {
         algoEngine.setAlgoEnabled(Boolean(config.isAutoEnabled && !config.emergencyStopActive));
       }
       subscriptionService.logAudit({
@@ -3759,7 +3857,7 @@ async function startServer() {
         actorRole: 'ADMIN',
         action: 'FO_STRATEGY_CONFIG_UPDATED',
         entityType: 'FO_Strategy_Config',
-        entityId: typeof body.subscriberId === 'string' ? body.subscriberId : 'GLOBAL',
+        entityId: typeof sanitizedBody.subscriberId === 'string' ? sanitizedBody.subscriberId : 'GLOBAL',
         details: {
           isAutoEnabled: config.isAutoEnabled,
           scannerEnabled: config.scannerEnabled,
@@ -3786,6 +3884,104 @@ async function startServer() {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update F&O strategy configuration.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // SINGLE CENTRALIZED TRADING MODE CONTROL (ADMIN SETTINGS ONLY)
+  // ============================================================================
+  app.get('/api/admin/trading-mode', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const forceIpProbe = String(req.query.refresh || '').trim() === '1';
+      const status = await tradingModeService.getStatus({ forceIpProbe });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        status,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to fetch Global Trading Mode.',
+      });
+    }
+  });
+
+  app.post('/api/admin/trading-mode', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Administrator authorization is required to change Trading Mode.',
+        });
+      }
+
+      const rawMode = String(req.body?.tradingMode || req.body?.mode || '')
+        .trim()
+        .toUpperCase();
+      const targetMode =
+        rawMode === 'LIVE' || rawMode === 'BROKER_LIVE' || rawMode === 'LIVE_TRADING'
+          ? 'LIVE'
+          : rawMode === 'PAPER' || rawMode === 'PAPER_TRADING'
+          ? 'PAPER'
+          : null;
+
+      if (!targetMode) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Trading Mode. Must be PAPER or LIVE.',
+        });
+      }
+
+      const explicitAdminConfirmation = Boolean(req.body?.explicitAdminConfirmation);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+
+      const result = await tradingModeService.switchTradingMode({
+        targetMode,
+        actorEmail: admin.email,
+        explicitAdminConfirmation,
+        reason,
+      });
+
+      foTradingEngine.syncStaticIpMismatchAlert();
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'GLOBAL_TRADING_MODE_CHANGED',
+        entityType: 'Global_Trading_Mode',
+        entityId: 'global',
+        details: {
+          tradingMode: result.status.tradingMode,
+          changed: result.changed,
+          angelAuthenticated: result.status.liveReadiness.angelAuthenticated,
+          staticIpVerified: result.status.liveReadiness.staticIpVerified,
+          actualOutgoingIp: result.status.liveReadiness.actualOutgoingIp,
+        },
+        ipAddress: req.ip,
+      });
+
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        status: result.status,
+        changed: result.changed,
+        message: result.message,
+        overview,
+      });
+    } catch (err: any) {
+      const fallbackStatus = await tradingModeService.getStatus({ forceIpProbe: false }).catch(() => null);
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to change Global Trading Mode.',
+        status: fallbackStatus,
       });
     }
   });
@@ -4044,12 +4240,19 @@ async function startServer() {
         clearFixedIps,
         explicitAdminAuthorization,
       } = req.body || {};
+      if (Boolean(useCurrentOutgoingIp)) {
+        return res.status(400).json({
+          success: false,
+          error:
+            'Automatic dynamic IP syncing is permanently disabled. Use Static Outbound IP Management in Admin Console to manually enter and verify your reserved Google Cloud Static IPv4.',
+        });
+      }
       const connectivity = await angelBrokerService.updateRegisteredStaticIps({
         reservedStaticIp: typeof reservedStaticIp === 'string' ? reservedStaticIp : undefined,
         approvedIps: Array.isArray(approvedIps) ? approvedIps : undefined,
         primaryIp: typeof primaryIp === 'string' ? primaryIp : undefined,
         secondaryIp: typeof secondaryIp === 'string' ? secondaryIp : undefined,
-        useCurrentOutgoingIp: Boolean(useCurrentOutgoingIp),
+        useCurrentOutgoingIp: false,
         clearFixedIps: Boolean(clearFixedIps),
         explicitAdminAuthorization: Boolean(explicitAdminAuthorization),
         actorEmail: admin.email,
@@ -4672,7 +4875,9 @@ async function startServer() {
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
-      const updatedConfig = sensexOptionsEngine.updateConfig(req.body || {}, admin.email);
+      const { executionMode: _ignoredSensexMode, explicitLiveAuthorization: _ignoredAuth, ...sensexPatch } =
+        req.body || {};
+      const updatedConfig = sensexOptionsEngine.updateConfig(sensexPatch, admin.email);
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
@@ -4736,7 +4941,8 @@ async function startServer() {
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
-      const updatedConfig = highVolumeOptionsEngine.updateConfig(req.body || {}, admin.email);
+      const { executionMode: _ignoredHvMode, ...hvPatch } = req.body || {};
+      const updatedConfig = highVolumeOptionsEngine.updateConfig(hvPatch, admin.email);
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
@@ -4791,7 +4997,8 @@ async function startServer() {
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
-      const updatedConfig = directionalMomentumEngine.updateConfig(req.body || {}, admin.email);
+      const { executionMode: _ignoredDmMode, ...dmPatch } = req.body || {};
+      const updatedConfig = directionalMomentumEngine.updateConfig(dmPatch, admin.email);
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
@@ -4865,16 +5072,11 @@ async function startServer() {
           updatedStatus = autonomousTradingDaemon.resume(admin.email);
           break;
         case 'SET_MODE': {
-          const targetMode = String(req.body?.mode || '').trim().toUpperCase();
-          if (targetMode !== 'PAPER_TRADING' && targetMode !== 'LIVE') {
-            return res.status(400).json({
-              success: false,
-              error: 'Invalid execution mode. Must be PAPER_TRADING or LIVE.',
-            });
-          }
-          updatedStatus = autonomousTradingDaemon.setExecutionMode(targetMode, admin.email);
-          resultMeta = { targetMode };
-          break;
+          return res.status(403).json({
+            success: false,
+            errorCode: 'TRADING_MODE_CENTRALIZED_IN_SETTINGS',
+            error: 'Trading Mode is centralized and can only be changed from Settings.',
+          });
         }
         case 'RUN_PAPER_TEST': {
           const cycle = await autonomousTradingDaemon.runCycle('ADMIN_MANUAL', {
@@ -5217,6 +5419,8 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
+    // Synchronize all trading modules to the single centralized Global Trading Mode on boot
+    tradingModeService.syncAllEngines('system-boot');
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();

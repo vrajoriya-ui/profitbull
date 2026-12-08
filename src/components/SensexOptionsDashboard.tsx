@@ -23,6 +23,7 @@ import type {
   SensexScannerSignal,
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { TradingModeBadge } from './TradingModeBadge';
 
 interface SensexOptionsDashboardProps {
   compact?: boolean;
@@ -403,9 +404,7 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
               <span aria-hidden="true">·</span>
               <span>BFO Segment</span>
               <span aria-hidden="true">·</span>
-              <span className={isLiveMode ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'}>
-                {isLiveMode ? 'Live Execution' : 'Paper Trading Mode'}
-              </span>
+              <TradingModeBadge mode={config.executionMode} compact />
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 Lot {contractMaster.activeLotSize} · Auto-refresh 60s
