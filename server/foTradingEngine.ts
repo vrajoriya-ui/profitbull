@@ -746,7 +746,7 @@ class FOTradingEngine {
         : current.dailyProfitTargetInr;
 
     const maxNormalTrades =
-      typeof updates.maxNormalTrades === 'number' && updates.maxNormalTrades >= 1 && updates.maxNormalTrades <= 10
+      typeof updates.maxNormalTrades === 'number' && updates.maxNormalTrades >= 1 && updates.maxNormalTrades <= 50
         ? Math.floor(updates.maxNormalTrades)
         : current.maxNormalTrades;
 
@@ -920,6 +920,49 @@ class FOTradingEngine {
     ).run(mode, actorEmail, nowIso);
     if (mode === 'BROKER_LIVE' && !angelBrokerService.isStaticIpVerified()) {
       this.syncStaticIpMismatchAlert();
+    }
+  }
+
+  /**
+   * Synchronizes the Admin's manual Daily Trade Limit and Trade Quantity (lots)
+   * across global and all subscriber F&O strategy configs + active today's sessions.
+   */
+  public applyManualTradeLimits(params: {
+    dailyTradeLimit: number;
+    tradeQuantityLots: number;
+    actorEmail: string;
+  }): void {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const todayIst = getCurrentISTParts().dateStr;
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(params.dailyTradeLimit)));
+    const safeLots = Math.max(1, Math.min(50, Math.floor(params.tradeQuantityLots)));
+
+    this.getStrategyConfig();
+    db.prepare(
+      `UPDATE FO_Strategy_Config
+       SET max_normal_trades = ?, fixed_lots = ?, updated_by = ?, updated_at = ?`
+    ).run(safeLimit, safeLots, params.actorEmail, nowIso);
+
+    // Update today's active trading sessions so remaining trades & locked lots reflect the new Admin limit immediately
+    const sessions = db
+      .prepare(
+        `SELECT subscriber_id FROM Daily_Trading_Sessions WHERE trading_date = ?`
+      )
+      .all(todayIst) as Array<{ subscriber_id: string }>;
+
+    db.prepare(
+      `UPDATE Daily_Trading_Sessions
+       SET locked_lots = ?, updated_at = ?
+       WHERE trading_date = ?`
+    ).run(safeLots, nowIso, todayIst);
+
+    for (const row of sessions) {
+      try {
+        this.recalculateSessionState(row.subscriber_id, todayIst);
+      } catch {
+        // Non-fatal recalculation guard
+      }
     }
   }
 

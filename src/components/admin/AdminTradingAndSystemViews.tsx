@@ -53,6 +53,8 @@ import {
   formatInr,
   formatInrCompact,
 } from './AdminConsoleShared';
+import { IntegratedTopOpportunitiesCard } from '../IntegratedTopOpportunitiesCard';
+import { AdminManualTradeLimitsCard } from './AdminManualTradeLimitsCard';
 
 interface AdminTradingAndSystemViewsProps {
   section:
@@ -1176,6 +1178,9 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
 
     return (
       <div className="space-y-5 pb-fade-in">
+        {/* Integrated Multi-Rule Top Qualified Stock & F&O Opportunities */}
+        <IntegratedTopOpportunitiesCard onRefreshMarket={() => onRefreshAll(true)} />
+
         {/* Fast-Moving ATM F&O Options Momentum Scanner Table */}
         <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
           <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
@@ -2551,6 +2556,15 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
           </div>
         )}
       </div>
+
+      {/* Manual Daily Trade Limit & Trade Quantity Control (Synced Across All Rules & Auto-Trading) */}
+      <AdminManualTradeLimitsCard
+        onNotify={onNotify}
+        onUpdated={(next) => {
+          setCfgMaxTrades(next.dailyTradeLimit);
+          onRefreshAll(false);
+        }}
+      />
 
       <form onSubmit={handleSaveSystemSettings} className="space-y-5">
       {/* Section A: Trading Execution & Schedule */}

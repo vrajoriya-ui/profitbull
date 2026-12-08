@@ -1840,7 +1840,7 @@ export interface StaticIpManagementOverview {
 
 export interface StaticIpUpdateResponse {
   success: boolean;
-  status: 'VERIFIED' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
+  status: 'VERIFIED' | 'SAVED_FIXED_PENDING_EGRESS' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
   message: string;
   rolledBack: boolean;
   previousStaticIp: string | null;
@@ -2302,3 +2302,82 @@ export interface GlobalTradingModeStatus {
   };
 }
 
+export type IntegratedRuleEngineId =
+  | 'STOCK_BREAKOUT_OI'
+  | 'FO_ATM_MOMENTUM'
+  | 'HIGH_VOLUME_OI'
+  | 'DIRECTIONAL_MOMENTUM'
+  | 'SENSEX_OPTIONS';
+
+export interface IntegratedRuleContribution {
+  engineId: IntegratedRuleEngineId;
+  engineLabel: string;
+  qualified: boolean;
+  engineScore: number; // 0-100 normalized
+  summary: string;
+}
+
+export interface IntegratedTradeOpportunity {
+  rank: number;
+  opportunityId: string;
+  symbol: string;
+  displayName: string;
+  instrumentCategory: 'STOCK_FO' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'COMMODITY';
+  optionType: 'CE' | 'PE' | 'FUT';
+  actionLabel: string;
+  contractSymbol: string;
+  strikePrice: number | null;
+  spotPrice: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  riskRewardRatio: number;
+  changePercent: number;
+  oiChangePercent: number | null;
+  volume: number;
+  qualificationScore: number; // 0-100 unified integrated score
+  qualificationTier: 'TOP_QUALIFIED' | 'QUALIFIED' | 'WATCHLIST';
+  confluenceCount: number;
+  totalApplicableEngines: number;
+  matchedEngines: IntegratedRuleContribution[];
+  matchedRules: string[];
+  dataSource: string;
+  updatedAt: string;
+}
+
+export interface IntegratedOpportunitiesResponse {
+  success: boolean;
+  topOpportunities: IntegratedTradeOpportunity[];
+  allAnalyzedCount: number;
+  qualifiedCount: number;
+  niftyDirection: string;
+  marketStatus: string;
+  istTime: string;
+  enginesIntegrated: Array<{
+    engineId: IntegratedRuleEngineId;
+    label: string;
+    totalSignals: number;
+    qualifiedSignals: number;
+  }>;
+  updatedAt: string;
+}
+
+export interface ManualTradeLimitsConfig {
+  dailyTradeLimit: number;
+  tradeQuantityLots: number;
+  applyToAllRules: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  syncedEngines: {
+    foStrategyMaxNormalTrades: number;
+    foStrategyFixedLots: number;
+    sensexMaxDailyTrades: number;
+    sensexLotQuantity: number;
+    highVolumeMaxDailyTrades: number;
+    highVolumeDefaultLots: number;
+    directionalMaxDailyTrades: number;
+    directionalDefaultLots: number;
+    algoDailyTradeLimit: number;
+    algoConfiguredLots: number;
+  };
+}

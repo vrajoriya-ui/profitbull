@@ -533,7 +533,7 @@ class SensexOptionsEngine {
       next.maxDailyLossInr = Math.max(500, Math.min(500000, Math.round(patch.maxDailyLossInr)));
     }
     if (typeof patch.maxDailyTrades === 'number' && Number.isFinite(patch.maxDailyTrades)) {
-      next.maxDailyTrades = Math.max(1, Math.min(20, Math.floor(patch.maxDailyTrades)));
+      next.maxDailyTrades = Math.max(1, Math.min(50, Math.floor(patch.maxDailyTrades)));
     }
     if (typeof patch.maxOpenPositions === 'number' && Number.isFinite(patch.maxOpenPositions)) {
       next.maxOpenPositions = Math.max(1, Math.min(10, Math.floor(patch.maxOpenPositions)));

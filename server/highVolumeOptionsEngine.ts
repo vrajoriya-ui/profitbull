@@ -311,7 +311,7 @@ class HighVolumeOptionsEngine {
         typeof patch.defaultLots === 'number' &&
         Number.isFinite(patch.defaultLots) &&
         patch.defaultLots >= 1 &&
-        patch.defaultLots <= 25
+        patch.defaultLots <= 50
           ? Math.round(patch.defaultLots)
           : cur.defaultLots,
       maxOpenPositions:
@@ -325,7 +325,7 @@ class HighVolumeOptionsEngine {
         typeof patch.maxDailyTrades === 'number' &&
         Number.isFinite(patch.maxDailyTrades) &&
         patch.maxDailyTrades >= 1 &&
-        patch.maxDailyTrades <= 30
+        patch.maxDailyTrades <= 50
           ? Math.round(patch.maxDailyTrades)
           : cur.maxDailyTrades,
       updatedBy: String(updatedBy || 'admin').trim().slice(0, 120),

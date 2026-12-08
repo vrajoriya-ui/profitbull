@@ -488,7 +488,7 @@ class DirectionalMomentumEngine {
         typeof patch.defaultLots === 'number' &&
         Number.isFinite(patch.defaultLots) &&
         patch.defaultLots >= 1 &&
-        patch.defaultLots <= 25
+        patch.defaultLots <= 50
           ? Math.round(patch.defaultLots)
           : cur.defaultLots,
       maxOpenPositions:
@@ -502,7 +502,7 @@ class DirectionalMomentumEngine {
         typeof patch.maxDailyTrades === 'number' &&
         Number.isFinite(patch.maxDailyTrades) &&
         patch.maxDailyTrades >= 1 &&
-        patch.maxDailyTrades <= 20
+        patch.maxDailyTrades <= 50
           ? Math.round(patch.maxDailyTrades)
           : cur.maxDailyTrades,
       paperVerified,

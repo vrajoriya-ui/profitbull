@@ -55,6 +55,7 @@ import { alertSoundManager } from '../../utils/audioAlert';
 import { OfflineIndicator } from '../OfflineIndicator';
 import { ProfitBullLogo } from '../ProfitBullLogo';
 import { TradingModeBadge } from '../TradingModeBadge';
+import { IntegratedTopOpportunitiesCard } from '../IntegratedTopOpportunitiesCard';
 import {
   AdminConfirmDialog,
   AdminNavSection,
@@ -1142,6 +1143,13 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Integrated Top Qualified Stock & F&O Trade Opportunities */}
+              <IntegratedTopOpportunitiesCard
+                compact
+                onViewAll={() => handleNavigate('qualified')}
+                onRefreshMarket={() => onRefreshMarket(true)}
+              />
 
               {/* Daily Profit Target Limit Management Card */}
               <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">

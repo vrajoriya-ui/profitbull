@@ -26,6 +26,8 @@ import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
+import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
+import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
   createRateLimiter,
@@ -3986,6 +3988,81 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // INTEGRATED QUALIFICATION RULES — TOP QUALIFIED STOCK & F&O OPPORTUNITIES
+  // ============================================================================
+  app.get('/api/integrated-opportunities', requireAuthenticatedUser, async (req, res) => {
+    try {
+      const limitRaw = Number(req.query.limit || 12);
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(30, Math.floor(limitRaw))) : 12;
+      const forceRefresh = String(req.query.refresh || '').trim() === '1';
+      const result = await integratedQualificationEngine.evaluateIntegratedOpportunities({
+        limit,
+        forceRefresh,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to evaluate integrated qualified opportunities.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // MANUAL DAILY TRADE LIMIT & TRADE QUANTITY CONTROL (ADMIN SETTINGS)
+  // ============================================================================
+  app.get('/api/admin/trade-limits', requireAdmin, (req, res) => {
+    try {
+      const limits = manualTradeLimitsService.getLimits();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        limits,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load manual trade limits.',
+      });
+    }
+  });
+
+  app.post('/api/admin/trade-limits', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Administrator authorization is required to update manual trade limits.',
+        });
+      }
+      const dailyTradeLimit = Number(req.body?.dailyTradeLimit);
+      const tradeQuantityLots = Number(req.body?.tradeQuantityLots);
+      const limits = manualTradeLimitsService.updateLimits({
+        dailyTradeLimit,
+        tradeQuantityLots,
+        actorEmail: admin.email,
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        limits,
+        overview,
+        message: `Manual trade limits saved and synchronized across all trading rules (${limits.dailyTradeLimit} trades/day · ${limits.tradeQuantityLots} lots/trade).`,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to update manual trade limits.',
+      });
+    }
+  });
+
   // Admin Daily Profit Target Limit Update (Global default applied to all subscribers OR specific subscriber account)
   app.post('/api/admin/fo/daily-profit-target', (req, res) => {
     try {
@@ -5419,8 +5496,9 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
-    // Synchronize all trading modules to the single centralized Global Trading Mode on boot
+    // Synchronize all trading modules to the single centralized Global Trading Mode and Manual Trade Limits on boot
     tradingModeService.syncAllEngines('system-boot');
+    manualTradeLimitsService.syncAllEngines('system-boot');
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
