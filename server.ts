@@ -25,7 +25,7 @@ import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
-import { tradeQuantityScheduleService } from './server/tradeQuantityScheduleService.ts';
+import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
@@ -3988,63 +3988,74 @@ async function startServer() {
   });
 
   // ============================================================================
-  // ADMIN-ONLY 15-DAY CONSECUTIVE TRADING DAY QUANTITY SCHEDULE
+  // ADMIN-ONLY DRAWDOWN TRADE SETTINGS
   // ============================================================================
-  app.get('/api/admin/trade-quantity-schedule', (req, res) => {
+  app.get('/api/admin/drawdown-trade-settings', requireAdmin, (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
-      const schedule = tradeQuantityScheduleService.getStatus();
+      const settings = drawdownTradeSettingsService.getSettings();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        schedule,
+        settings,
       });
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to load 15-Day Trade Quantity Schedule.',
+        error: err?.message || 'Failed to load Drawdown Trade Settings.',
       });
     }
   });
 
-  app.post('/api/admin/trade-quantity-schedule', (req, res) => {
+  app.post('/api/admin/drawdown-trade-settings', requireAdmin, (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({
           success: false,
-          error: 'Only authorized Admin users can update the 15-Day Trade Quantity Schedule.',
+          error: 'Only authorized Admin users can update Drawdown Trade Settings.',
         });
       }
       const body = req.body || {};
-      const schedule = tradeQuantityScheduleService.updateSchedule({
-        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-        dayQuantities: Array.isArray(body.dayQuantities) ? body.dayQuantities : undefined,
-        activeDay: typeof body.activeDay === 'number' ? body.activeDay : undefined,
-        startTradingDate: typeof body.startTradingDate === 'string' ? body.startTradingDate : undefined,
-        afterDay15Behavior:
-          body.afterDay15Behavior === 'LOOP_TO_DAY_1' || body.afterDay15Behavior === 'HOLD_DAY_15'
-            ? body.afterDay15Behavior
-            : undefined,
+      const isEnabledRaw =
+        typeof body.is_enabled === 'boolean'
+          ? body.is_enabled
+          : typeof body.isEnabled === 'boolean'
+          ? body.isEnabled
+          : undefined;
+      const tradeCountRaw =
+        body.drawdown_trade_count !== undefined
+          ? Number(body.drawdown_trade_count)
+          : body.drawdownTradeCount !== undefined
+          ? Number(body.drawdownTradeCount)
+          : undefined;
+      const lotSizeRaw =
+        body.drawdown_lot_size !== undefined
+          ? Number(body.drawdown_lot_size)
+          : body.drawdownLotSize !== undefined
+          ? Number(body.drawdownLotSize)
+          : undefined;
+
+      const settings = drawdownTradeSettingsService.updateSettings({
+        is_enabled: isEnabledRaw,
+        drawdown_trade_count: tradeCountRaw,
+        drawdown_lot_size: lotSizeRaw,
         actorEmail: admin.email,
       });
 
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
-        action: 'TRADE_QUANTITY_SCHEDULE_UPDATED',
-        entityType: 'Trade_Quantity_Schedule',
+        action: 'DRAWDOWN_TRADE_SETTINGS_UPDATED',
+        entityType: 'Drawdown_Trade_Settings',
         entityId: 'global',
         details: {
-          enabled: schedule.enabled,
-          activeDay: schedule.activeDay,
-          activeQuantity: schedule.activeQuantity,
-          startTradingDate: schedule.startTradingDate,
-          afterDay15Behavior: schedule.afterDay15Behavior,
-          dayQuantities: schedule.dayQuantities,
+          is_enabled: settings.is_enabled,
+          drawdown_trade_count: settings.drawdown_trade_count,
+          drawdown_lot_size: settings.drawdown_lot_size,
         },
         ipAddress: req.ip,
       });
@@ -4054,70 +4065,16 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        schedule,
+        settings,
         overview,
-        message: schedule.enabled
-          ? `15-Day Trade Quantity Schedule saved. Day ${schedule.activeDay} active (${schedule.activeQuantity} lot${schedule.activeQuantity === 1 ? '' : 's'}).`
-          : '15-Day Trade Quantity Schedule saved (currently paused; default lot settings apply).',
+        message: settings.is_enabled
+          ? `Drawdown Trade Settings active: max ${settings.drawdown_trade_count} trade${settings.drawdown_trade_count === 1 ? '' : 's'} at ${settings.drawdown_lot_size} lot${settings.drawdown_lot_size === 1 ? '' : 's'} during drawdown periods.`
+          : 'Drawdown Trade Settings saved (currently paused).',
       });
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Unable to save 15-Day Trade Quantity Schedule.',
-      });
-    }
-  });
-
-  app.post('/api/admin/trade-quantity-schedule/reset', (req, res) => {
-    try {
-      const admin = (req as any).authSession;
-      if (!admin || admin.role !== 'ADMIN') {
-        return res.status(403).json({
-          success: false,
-          error: 'Only authorized Admin users can reset the 15-Day Trade Quantity Schedule.',
-        });
-      }
-      const body = req.body || {};
-      const defaultQuantity =
-        typeof body.defaultQuantity === 'number' && Number.isFinite(body.defaultQuantity)
-          ? Math.floor(body.defaultQuantity)
-          : 1;
-      const keepEnabled = typeof body.keepEnabled === 'boolean' ? body.keepEnabled : undefined;
-
-      const schedule = tradeQuantityScheduleService.resetSchedule({
-        defaultQuantity,
-        keepEnabled,
-        actorEmail: admin.email,
-      });
-
-      subscriptionService.logAudit({
-        actorEmail: admin.email,
-        actorRole: 'ADMIN',
-        action: 'TRADE_QUANTITY_SCHEDULE_RESET',
-        entityType: 'Trade_Quantity_Schedule',
-        entityId: 'global',
-        details: {
-          defaultQuantity,
-          enabled: schedule.enabled,
-          activeDay: schedule.activeDay,
-          startTradingDate: schedule.startTradingDate,
-        },
-        ipAddress: req.ip,
-      });
-
-      const state = marketEngine.refreshMarketData(false);
-      const overview = foTradingEngine.getAdminMonitorOverview(state);
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        success: true,
-        schedule,
-        overview,
-        message: `15-Day Trade Quantity Schedule reset to Day 1 (${schedule.activeQuantity} lot${schedule.activeQuantity === 1 ? '' : 's'} across all 15 trading days).`,
-      });
-    } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
-        success: false,
-        error: err?.message || 'Unable to reset 15-Day Trade Quantity Schedule.',
+        error: err?.message || 'Unable to save Drawdown Trade Settings.',
       });
     }
   });
@@ -5557,7 +5514,7 @@ async function startServer() {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
     // Synchronize all trading modules to the single centralized Global Trading Mode on boot
     tradingModeService.syncAllEngines('system-boot');
-    tradeQuantityScheduleService.startDailyRolloverWatcher();
+    drawdownTradeSettingsService.ensureSchema();
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();

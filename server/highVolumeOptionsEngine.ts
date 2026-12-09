@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
-import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
   nseOptionChainService,
   HIGH_VOLUME_SCAN_UNIVERSE,
@@ -888,13 +888,30 @@ class HighVolumeOptionsEngine {
       throw new Error(`Max open positions limit (${cfg.maxOpenPositions}) reached.`);
     }
 
-    const todayCountRow = db
+    const todayStatsRow = db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM High_Volume_Options_Trades
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl), 0) AS total_pnl
+         FROM High_Volume_Options_Trades
          WHERE subscriber_id = ? AND trade_date = ? AND status != 'REJECTED'`
       )
-      .get(actor.subscriberId, ist.dateStr) as { cnt: number };
-    if ((todayCountRow?.cnt || 0) >= cfg.maxDailyTrades) {
+      .get(actor.subscriberId, ist.dateStr) as { cnt: number; total_pnl: number };
+    const todayCount = Number(todayStatsRow?.cnt || 0);
+    const todayNetPnl = Number(todayStatsRow?.total_pnl || 0);
+
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      subscriberId: actor.subscriberId,
+      tradeDate: ist.dateStr,
+      currentNetPnl: todayNetPnl,
+      tradesTakenToday: todayCount,
+    });
+    if (drawdownEval.blocked) {
+      throw new Error(
+        drawdownEval.blockReason ||
+          'Drawdown Trade Settings maximum trade limit reached for today.'
+      );
+    }
+
+    if (todayCount >= cfg.maxDailyTrades) {
       throw new Error(`Max daily trades limit (${cfg.maxDailyTrades}) reached.`);
     }
 
@@ -902,10 +919,10 @@ class HighVolumeOptionsEngine {
     this.recentOrderCooldowns.set(dedupeKey, Date.now());
 
     try {
-      const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+      const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
       const lots =
-        scheduledLots !== null
-          ? scheduledLots
+        drawdownLots !== null
+          ? drawdownLots
           : Math.max(1, Math.min(50, Math.round(params.lots || cfg.defaultLots || 1)));
       const lotSize = signal.lotSize || getOptionLotSize(signal.symbol);
       const quantity = lots * lotSize;

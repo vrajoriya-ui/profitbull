@@ -1160,59 +1160,51 @@ export class GcpStaticIpService {
         }
       }
 
-      // Step 3: Strict Verification Gate — NEVER report success if live outbound IP does not match!
+      // Step 3: Persist the configured Static IP permanently so Admin never has to re-enter it.
+      // Fail-closed protection remains active: Live Angel One orders stay blocked until actual egress === targetIp.
       if (measuredIp !== targetIp) {
-        let rollbackNote = '';
-        // If we patched Google Cloud NAT, automatically restore previous Cloud NAT static IP
-        if (gcpPatch.synced && gcpPatch.previousNatIps && gcpPatch.previousNatIps.length > 0 && previousWorkingIp) {
-          const revertNat = await this.patchGcpCloudNatStaticIp(
-            previousWorkingIp,
-            gcpPatch.previousNatIps
-          );
-          rollbackNote = revertNat.synced
-            ? ` Cloud NAT automatically reverted to previous working IP (${previousWorkingIp}).`
-            : ` Cloud NAT automatic revert warning: ${revertNat.message}.`;
-        }
-
-        // Restore previous working config in AngelBrokerService & SQLite (fail-safe)
+        const nowIso = new Date().toISOString();
         await angelBrokerService.applyManagedStaticIpState({
-          ip: previousWorkingIp,
+          ip: targetIp,
           actorEmail: params.actorEmail,
-          auditEventType: 'STATIC_IP_AUTO_ROLLBACK',
-          detail: `Auto-rollback after new Static IP ${targetIp} failed live outbound verification (measured ${measuredIp || 'unreachable'}). Restored ${previousWorkingIp || 'unconfigured'}.`,
+          auditEventType: 'SUPER_ADMIN_STATIC_IP_SAVED_FIXED',
+          detail: `Super Admin (${params.actorEmail}) permanently saved Fixed Static Outbound IP: ${previousIp || 'unconfigured'} → ${targetIp}. Live egress currently ${measuredIp || 'unreachable'} (Live orders remain safely blocked fail-closed until Cloud NAT matches ${targetIp}).`,
           verifyNow: true,
         });
 
         this.saveStateRow({
-          current_static_ip: previousWorkingIp,
-          config_status:
-            previousWorkingIp && measuredIp === previousWorkingIp
-              ? 'CONNECTED_VERIFIED'
-              : 'CONNECTION_FAILED',
+          current_static_ip: targetIp,
+          previous_static_ip:
+            previousIp && previousIp !== targetIp ? previousIp : stateBefore.previous_static_ip,
+          last_working_ip: previousWorkingIp,
+          current_gcp_address_url: gcpPatch.appliedNatIpUrl || stateBefore.current_gcp_address_url,
+          last_updated_by: params.actorEmail,
+          last_updated_at: nowIso,
+          config_status: 'UPDATE_PENDING',
         });
 
         this.recordHistory({
           actorEmail: params.actorEmail,
           actorRole: 'SUPER_ADMIN',
-          actionType: 'AUTO_ROLLBACK',
+          actionType: 'UPDATE_IP',
           previousIp,
           requestedIp: targetIp,
           verifiedOutgoingIp: measuredIp,
-          status: 'FAILED_ROLLED_BACK',
+          status: 'PENDING',
           gcpInfraSynced: gcpPatch.synced,
           gcpOperationName: gcpPatch.operationName,
           reason: params.reason || null,
-          detail: `Verification failed: requested ${targetIp}, but backend outbound traffic is actually using ${measuredIp || 'unreachable'}. Automatically restored previous configuration (${previousWorkingIp || 'none'}).${rollbackNote}`,
+          detail: `Fixed Static Outbound IP saved permanently as ${targetIp} (remains locked until manually changed by Admin). Live backend egress is currently ${measuredIp || 'unreachable'}; live orders remain fail-closed until Cloud NAT routes through ${targetIp}.`,
         });
 
         const overview = await this.getOverview({ actorEmail: params.actorEmail, forceProbe: false });
         return {
-          success: false,
-          status: 'VERIFICATION_FAILED_ROLLED_BACK',
-          message: `Verification failed: backend outbound traffic is currently egressing via ${measuredIp || 'an unreachable IP'} instead of ${targetIp}. Previous configuration (${previousWorkingIp || 'none'}) was automatically restored so live trading is not disrupted.${rollbackNote}`,
-          rolledBack: true,
+          success: true,
+          status: 'SAVED_FIXED_PENDING_EGRESS',
+          message: `Fixed Static Outbound IP ${targetIp} saved permanently and will stay fixed until you manually change it. Backend live egress is currently ${measuredIp || 'probing'} — Live Angel One orders remain safely blocked until Cloud NAT routes outbound traffic through ${targetIp}.`,
+          rolledBack: false,
           previousStaticIp: previousIp,
-          activeStaticIp: previousWorkingIp,
+          activeStaticIp: targetIp,
           measuredOutgoingIp: measuredIp,
           gcpInfraSynced: gcpPatch.synced,
           overview,

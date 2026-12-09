@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
-import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
@@ -1337,9 +1337,9 @@ class SensexOptionsEngine {
     const slPoints = Math.max(0.5, initialTrail.trailingSlPoints);
     const targetPrice = roundToTick(entryPrice + slPoints * rr, 0.05);
 
-    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
-    let suggestedLots = Math.max(1, scheduledLots ?? this.config.lotQuantity);
-    if (scheduledLots === null && this.config.useRiskBasedLots && this.config.riskPerTradeInr > 0) {
+    const drawdownLots = drawdownTradeSettingsService.getEnforcedLotsIfInDrawdown();
+    let suggestedLots = Math.max(1, drawdownLots ?? this.config.lotQuantity);
+    if (drawdownLots === null && this.config.useRiskBasedLots && this.config.riskPerTradeInr > 0) {
       const riskPerLot = slPoints * Math.max(1, lotSize);
       if (riskPerLot > 0) {
         const riskDerivedLots = Math.max(1, Math.floor(this.config.riskPerTradeInr / riskPerLot));
@@ -1769,6 +1769,19 @@ class SensexOptionsEngine {
       );
     }
 
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      subscriberId: actor.subscriberId,
+      tradeDate: ist.dateStr,
+      currentNetPnl: liveDailyPnl,
+      tradesTakenToday: nonRejectedCount,
+    });
+    if (drawdownEval.blocked) {
+      throw new Error(
+        drawdownEval.blockReason ||
+          'Drawdown Trade Settings maximum trade limit reached for today.'
+      );
+    }
+
     if (nonRejectedCount >= this.config.maxDailyTrades) {
       throw new Error(
         `Maximum daily trade limit (${this.config.maxDailyTrades}) reached for today.`
@@ -1812,10 +1825,10 @@ class SensexOptionsEngine {
         : this.config.orderType;
 
     const sizing = this.computeRiskPositionSizing(matchedSignal.currentPremium, matchedSignal.lotSize);
-    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+    const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
     const chosenLots =
-      scheduledLots !== null
-        ? scheduledLots
+      drawdownLots !== null
+        ? drawdownLots
         : typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
         ? Math.min(50, Math.floor(params.lots))
         : sizing.suggestedLots;

@@ -53,7 +53,7 @@ import {
   formatInr,
   formatInrCompact,
 } from './AdminConsoleShared';
-import { AdminTradeQuantityScheduleCard } from './AdminTradeQuantityScheduleCard';
+import { AdminDrawdownTradeSettingsCard } from './AdminDrawdownTradeSettingsCard';
 
 interface AdminTradingAndSystemViewsProps {
   section:
@@ -2553,10 +2553,9 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
         )}
       </div>
 
-      {/* 15-Day Consecutive Trading Day Trade Quantity Schedule */}
-      <AdminTradeQuantityScheduleCard
+      {/* Drawdown Trade Settings */}
+      <AdminDrawdownTradeSettingsCard
         onNotify={onNotify}
-        onConfirm={onConfirm}
         onFoOverviewUpdated={onFoOverviewUpdated}
       />
 

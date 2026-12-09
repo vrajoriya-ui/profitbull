@@ -2302,27 +2302,10 @@ export interface GlobalTradingModeStatus {
   };
 }
 
-export type TradeQuantityAfterDay15Mode = 'HOLD_DAY_15' | 'LOOP_TO_DAY_1';
-
-export interface TradeQuantityScheduleDayEntry {
-  day: number; // 1..15
-  quantity: number; // Lots (1..50)
-  scheduledDate: string; // YYYY-MM-DD (IST trading day Mon-Fri)
-  status: 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
-}
-
-export interface TradeQuantityScheduleStatus {
-  enabled: boolean;
-  startTradingDate: string; // YYYY-MM-DD (IST)
-  currentTradingDate: string; // YYYY-MM-DD (IST)
-  activeDay: number; // 1..15
-  activeQuantity: number; // Lots active for today's trading day
-  dayQuantities: number[]; // Length 15
-  schedule: TradeQuantityScheduleDayEntry[];
-  afterDay15Behavior: TradeQuantityAfterDay15Mode;
-  lastSyncedDate: string | null;
+export interface DrawdownTradeSettingsStatus {
+  is_enabled: boolean;
+  drawdown_trade_count: number;
+  drawdown_lot_size: number;
   updatedBy: string;
   updatedAt: string;
 }
-
-

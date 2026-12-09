@@ -6,7 +6,7 @@ import {
   Nifty50Data,
 } from '../src/types/scanner';
 import { angelBrokerService } from './angelBrokerService.ts';
-import { tradeQuantityScheduleService } from './tradeQuantityScheduleService.ts';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService.ts';
 import {
   calculateATMStrike,
   getOptionLotSize,
@@ -721,8 +721,24 @@ export class AlgoTradingEngine {
 
     const openSymbols = new Set(this.activePositions.map((p) => p.symbol));
 
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      currentNetPnl: cumulativeNetPnl,
+      tradesTakenToday: totalOrdersCount,
+    });
+    if (drawdownEval.blocked) {
+      return;
+    }
+
     for (const stock of qualifiedStocks) {
       if (this.activePositions.length + this.inFlightEntrySymbols.size >= this.maxOpenPositions) break;
+      const currentTotalTrades = this.tradeHistory.length + this.activePositions.length;
+      if (
+        drawdownEval.active &&
+        drawdownEval.maxTradesAllowed !== null &&
+        currentTotalTrades >= drawdownEval.maxTradesAllowed
+      ) {
+        break;
+      }
       if (openSymbols.has(stock.symbol) || this.inFlightEntrySymbols.has(stock.symbol)) continue;
 
       const { symbol, name, ltp, changePercent, oiChangePercent, referenceCandle } = stock;
@@ -740,10 +756,10 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} CE`;
 
         const costPerLot = lotSize * estimatedPremium;
-        const scheduledLotsCall = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+        const drawdownLotsCall = drawdownEval.active ? drawdownEval.enforcedLots : null;
         const numberOfLots =
-          scheduledLotsCall !== null
-            ? scheduledLotsCall
+          drawdownLotsCall !== null
+            ? drawdownLotsCall
             : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
@@ -812,10 +828,10 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} PE`;
 
         const costPerLot = lotSize * estimatedPremium;
-        const scheduledLotsPut = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+        const drawdownLotsPut = drawdownEval.active ? drawdownEval.enforcedLots : null;
         const numberOfLots =
-          scheduledLotsPut !== null
-            ? scheduledLotsPut
+          drawdownLotsPut !== null
+            ? drawdownLotsPut
             : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));

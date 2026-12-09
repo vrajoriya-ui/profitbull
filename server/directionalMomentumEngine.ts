@@ -4,7 +4,7 @@ import { liveMarketFetcher, LiveCandle } from './liveMarketFetcher';
 import { nseOptionChainService, getOptionLotSize } from './nseOptionChainService';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
-import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
@@ -1443,14 +1443,29 @@ class DirectionalMomentumEngine {
       throw new Error(`Max open positions (${cfg.maxOpenPositions}) reached.`);
     }
 
-    const todayCnt = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM Directional_Momentum_Trades
-           WHERE subscriber_id = ? AND trade_date = ? AND status != 'REJECTED'`
-        )
-        .get(actor.subscriberId, ist.dateStr) as { cnt: number }
-    ).cnt;
+    const todayStats = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl), 0) AS total_pnl
+         FROM Directional_Momentum_Trades
+         WHERE subscriber_id = ? AND trade_date = ? AND status != 'REJECTED'`
+      )
+      .get(actor.subscriberId, ist.dateStr) as { cnt: number; total_pnl: number };
+    const todayCnt = Number(todayStats?.cnt || 0);
+    const todayNetPnl = Number(todayStats?.total_pnl || 0);
+
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      subscriberId: actor.subscriberId,
+      tradeDate: ist.dateStr,
+      currentNetPnl: todayNetPnl,
+      tradesTakenToday: todayCnt,
+    });
+    if (drawdownEval.blocked) {
+      throw new Error(
+        drawdownEval.blockReason ||
+          'Drawdown Trade Settings maximum trade limit reached for today.'
+      );
+    }
+
     if (todayCnt >= cfg.maxDailyTrades) {
       throw new Error(`Max daily trades (${cfg.maxDailyTrades}) reached.`);
     }
@@ -1459,10 +1474,10 @@ class DirectionalMomentumEngine {
     this.recentOrderCooldowns.set(dedupeKey, Date.now());
 
     try {
-      const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+      const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
       const lots =
-        scheduledLots !== null
-          ? scheduledLots
+        drawdownLots !== null
+          ? drawdownLots
           : Math.max(1, Math.min(50, Math.round(params.lots || cfg.defaultLots || 1)));
       const lotSize = strike.lotSize || getOptionLotSize(signal.symbol);
       const quantity = lots * lotSize;

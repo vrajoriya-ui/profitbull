@@ -229,7 +229,10 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
       if (res.ok && json?.success) {
         setIsEditing(false);
         setChangeReason('');
-        emitFeedback('success', json.message || `Static Outbound IP updated and verified on ${cleanIp}.`);
+        emitFeedback(
+          json.status === 'SAVED_FIXED_PENDING_EGRESS' ? 'warning' : 'success',
+          json.message || `Fixed Static Outbound IP saved permanently as ${cleanIp}.`
+        );
       } else if (json?.rolledBack) {
         emitFeedback(
           'warning',
@@ -608,6 +611,12 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
             Live egress: {overview?.actualOutgoingIp || 'Probing...'}
             {overview?.probeSource ? ` · ${overview.probeSource}` : ''}
           </div>
+          {overview?.currentStaticIp && (
+            <div className="inline-flex items-center gap-1 text-[11px] text-emerald-400/90 font-medium">
+              <Lock size={11} className="shrink-0" />
+              <span>Fixed permanently until manually changed</span>
+            </div>
+          )}
         </div>
 
         {/* 2. IP Verification Status */}

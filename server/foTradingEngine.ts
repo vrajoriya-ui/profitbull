@@ -3,7 +3,7 @@ import { getDb } from './db';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import { tradeHistoryService } from './tradeHistoryService';
 import { liveMarketFetcher } from './liveMarketFetcher';
-import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
   calculateATMStrike,
   calculateFOCharges,
@@ -416,9 +416,15 @@ class FOTradingEngine {
       const globalRow = db.prepare('SELECT * FROM FO_Strategy_Config WHERE id = ?').get('global');
       cfg = this.mapConfigRow(globalRow);
     }
-    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
-    if (scheduledLots !== null) {
-      return { ...cfg, fixedLots: scheduledLots };
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      subscriberId: subscriberId || undefined,
+    });
+    if (drawdownEval.active && drawdownEval.enforcedLots !== null && drawdownEval.maxTradesAllowed !== null) {
+      return {
+        ...cfg,
+        fixedLots: drawdownEval.enforcedLots,
+        maxNormalTrades: Math.min(cfg.maxNormalTrades, drawdownEval.maxTradesAllowed),
+      };
     }
     return cfg;
   }
@@ -2994,16 +3000,33 @@ class FOTradingEngine {
       }
     }
 
-    // 4. Anti-Martingale / Fixed Lot-Size Enforcement (honors active 15-Day Trade Quantity Schedule in both Paper & Live modes)
-    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+    // 4. Drawdown Trade Settings & Fixed Lot-Size Enforcement (applies in both Paper Trading & Live Trading modes)
+    const drawdownEval = drawdownTradeSettingsService.evaluateDrawdownEnforcement({
+      subscriberId: params.subscriberId,
+      tradeDate: tradingDate,
+      currentNetPnl: currentSession.liveNetPnl,
+      peakNetPnl: currentSession.trailingPeakNetPnl ?? undefined,
+      tradesTakenToday: currentSession.totalTrades,
+    });
+    if (drawdownEval.blocked) {
+      const err: any = new Error(
+        drawdownEval.blockReason ||
+          'Drawdown Trade Settings maximum trade limit reached for this drawdown period.'
+      );
+      err.statusCode = 409;
+      err.errorCode = 'DRAWDOWN_TRADE_LIMIT_REACHED';
+      throw err;
+    }
+
+    const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
     const enforcedLots =
-      scheduledLots !== null
-        ? scheduledLots
+      drawdownLots !== null
+        ? drawdownLots
         : isForcedPaper
         ? Math.max(1, Math.min(20, Math.floor(Number(params.requestedLots || config.fixedLots || 1))))
         : currentSession.lockedLots || config.fixedLots || 1;
     if (
-      scheduledLots === null &&
+      drawdownLots === null &&
       !isForcedPaper &&
       typeof params.requestedLots === 'number' &&
       Number.isFinite(params.requestedLots) &&
@@ -6700,7 +6723,12 @@ class FOTradingEngine {
         signalId: stepSignalId,
         tradeSide: effectiveSide,
       },
-      requestedLots: tradeQuantityScheduleService.getActiveLotsIfEnabled() ?? (currentSession.lockedLots || config.fixedLots),
+      requestedLots:
+        drawdownTradeSettingsService.getEnforcedLotsIfInDrawdown({
+          subscriberId: params.subscriberId,
+          currentNetPnl: currentSession.liveNetPnl,
+          peakNetPnl: currentSession.trailingPeakNetPnl ?? undefined,
+        }) ?? (currentSession.lockedLots || config.fixedLots),
       bypassValidSignalCheck: false,
     });
 
@@ -6862,7 +6890,12 @@ class FOTradingEngine {
             ...sig,
             tradeSide: effectiveSide,
           },
-          requestedLots: tradeQuantityScheduleService.getActiveLotsIfEnabled() ?? (currentSession.lockedLots || config.fixedLots),
+          requestedLots:
+            drawdownTradeSettingsService.getEnforcedLotsIfInDrawdown({
+              subscriberId: params.subscriberId,
+              currentNetPnl: currentSession.liveNetPnl,
+              peakNetPnl: currentSession.trailingPeakNetPnl ?? undefined,
+            }) ?? (currentSession.lockedLots || config.fixedLots),
           bypassValidSignalCheck: false,
         });
         executedTrades.push(res.trade);
