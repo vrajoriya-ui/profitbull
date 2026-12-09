@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
+import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
 import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
@@ -533,7 +534,7 @@ class SensexOptionsEngine {
       next.maxDailyLossInr = Math.max(500, Math.min(500000, Math.round(patch.maxDailyLossInr)));
     }
     if (typeof patch.maxDailyTrades === 'number' && Number.isFinite(patch.maxDailyTrades)) {
-      next.maxDailyTrades = Math.max(1, Math.min(50, Math.floor(patch.maxDailyTrades)));
+      next.maxDailyTrades = Math.max(1, Math.min(20, Math.floor(patch.maxDailyTrades)));
     }
     if (typeof patch.maxOpenPositions === 'number' && Number.isFinite(patch.maxOpenPositions)) {
       next.maxOpenPositions = Math.max(1, Math.min(10, Math.floor(patch.maxOpenPositions)));
@@ -1336,8 +1337,9 @@ class SensexOptionsEngine {
     const slPoints = Math.max(0.5, initialTrail.trailingSlPoints);
     const targetPrice = roundToTick(entryPrice + slPoints * rr, 0.05);
 
-    let suggestedLots = Math.max(1, this.config.lotQuantity);
-    if (this.config.useRiskBasedLots && this.config.riskPerTradeInr > 0) {
+    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+    let suggestedLots = Math.max(1, scheduledLots ?? this.config.lotQuantity);
+    if (scheduledLots === null && this.config.useRiskBasedLots && this.config.riskPerTradeInr > 0) {
       const riskPerLot = slPoints * Math.max(1, lotSize);
       if (riskPerLot > 0) {
         const riskDerivedLots = Math.max(1, Math.floor(this.config.riskPerTradeInr / riskPerLot));
@@ -1810,8 +1812,11 @@ class SensexOptionsEngine {
         : this.config.orderType;
 
     const sizing = this.computeRiskPositionSizing(matchedSignal.currentPremium, matchedSignal.lotSize);
+    const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
     const chosenLots =
-      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
+      scheduledLots !== null
+        ? scheduledLots
+        : typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
         ? Math.min(50, Math.floor(params.lots))
         : sizing.suggestedLots;
     const quantity = chosenLots * matchedSignal.lotSize;

@@ -1,17 +1,12 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
+import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
 import {
   nseOptionChainService,
   HIGH_VOLUME_SCAN_UNIVERSE,
-  getInstrumentLotSize,
   getOptionLotSize,
-  getSegmentForSymbol,
-  getSegmentMarketSessionStatus,
-  getSymbolsForSegment,
-  isMcxSymbol,
 } from './nseOptionChainService';
-import { brokerMarketDataService } from './brokerMarketDataService';
 import {
   STRIKE_TRAILING_SL_TIERS,
   computeInitialStrikeTrailingSl,
@@ -26,8 +21,6 @@ import type {
   HighVolumeOptionsDashboardData,
   NseOptionChainSnapshot,
   NseOptionChainStrikeData,
-  OptionChainDataSource,
-  OptionChainSegment,
 } from '../src/types/scanner';
 
 export interface HighVolumeActorContext {
@@ -37,8 +30,7 @@ export interface HighVolumeActorContext {
   role: 'ADMIN' | 'SUBSCRIBER';
 }
 
-const NSE_LIVE_DATA_SOURCE_URL = 'https://www.nseindia.com/option-chain' as const;
-const MCX_LIVE_DATA_SOURCE_URL = 'https://www.mcxindia.com/market-data/option-chain' as const;
+const LIVE_DATA_SOURCE_URL = 'https://www.nseindia.in/option-chain' as const;
 const BACKGROUND_POLL_MS = 30_000;
 const DUPLICATE_COOLDOWN_MS = 45_000;
 
@@ -320,7 +312,7 @@ class HighVolumeOptionsEngine {
         typeof patch.defaultLots === 'number' &&
         Number.isFinite(patch.defaultLots) &&
         patch.defaultLots >= 1 &&
-        patch.defaultLots <= 50
+        patch.defaultLots <= 25
           ? Math.round(patch.defaultLots)
           : cur.defaultLots,
       maxOpenPositions:
@@ -334,7 +326,7 @@ class HighVolumeOptionsEngine {
         typeof patch.maxDailyTrades === 'number' &&
         Number.isFinite(patch.maxDailyTrades) &&
         patch.maxDailyTrades >= 1 &&
-        patch.maxDailyTrades <= 50
+        patch.maxDailyTrades <= 30
           ? Math.round(patch.maxDailyTrades)
           : cur.maxDailyTrades,
       updatedBy: String(updatedBy || 'admin').trim().slice(0, 120),
@@ -385,11 +377,7 @@ class HighVolumeOptionsEngine {
   ): HighVolumeOptionSignal {
     const cfg = configInput || this.getConfig();
     const scannedAt = new Date().toISOString();
-    const lotSizeFallback = getInstrumentLotSize(snapshot.symbol);
-    const segment = snapshot.segment || getSegmentForSymbol(snapshot.symbol);
-    const exchange: 'NFO' | 'MCX' =
-      snapshot.exchange || (segment === 'MCX_COMMODITIES' || isMcxSymbol(snapshot.symbol) ? 'MCX' : 'NFO');
-    const isEodSnapshot = Boolean(snapshot.isEodSnapshot || snapshot.source === 'EOD_SNAPSHOT');
+    const lotSizeFallback = getOptionLotSize(snapshot.symbol);
 
     const buildNoTrade = (
       spotDirection: 'RISING' | 'FALLING' | 'RANGE_BOUND',
@@ -407,9 +395,6 @@ class HighVolumeOptionsEngine {
         signalId: `HVO-${snapshot.symbol}-${Date.now()}`,
         symbol: snapshot.symbol,
         isIndex: snapshot.isIndex,
-        segment,
-        exchange,
-        isEodSnapshot,
         action: 'NO_TRADE',
         optionType: s ? s.optionType : null,
         strikePrice: s ? s.strikePrice : null,
@@ -444,15 +429,11 @@ class HighVolumeOptionsEngine {
       };
     };
 
-    // 1. Strict fail-closed check when option chain data is unavailable (allow read-only EOD snapshot after market close for scanner testing)
-    const hasUsableChain =
-      (snapshot.liveDataAvailable || isEodSnapshot) &&
-      snapshot.source !== 'UNAVAILABLE' &&
-      snapshot.strikes.length > 0;
-    if (!hasUsableChain) {
+    // 1. Strict fail-closed check on live data availability
+    if (!snapshot.liveDataAvailable || snapshot.source === 'UNAVAILABLE' || snapshot.strikes.length === 0) {
       return buildNoTrade('RANGE_BOUND', [
         snapshot.error ||
-          `Live ${exchange === 'MCX' ? 'MCX' : 'NSE'} option chain data unavailable. No orders permitted.`,
+          'Live NSE option chain data unavailable (https://www.nseindia.in/option-chain). No orders permitted.',
       ]);
     }
 
@@ -645,9 +626,6 @@ class HighVolumeOptionsEngine {
       signalId: `HVO-${snapshot.symbol}-${s.strikePrice}-${s.optionType}-${Date.now()}`,
       symbol: snapshot.symbol,
       isIndex: snapshot.isIndex,
-      segment,
-      exchange,
-      isEodSnapshot,
       action,
       optionType: s.optionType,
       strikePrice: s.strikePrice,
@@ -686,22 +664,21 @@ class HighVolumeOptionsEngine {
   }
 
   /**
-   * Refreshes option chain data across the requested segment (NSE Index, NSE Stock F&O, or MCX Commodities),
-   * re-evaluates all signals with identical rules, and updates trailing SLs for open positions.
+   * Refreshes live option chain data from NSE Option Chain across the scan universe,
+   * re-evaluates all signals, and updates trailing SLs for open positions.
    */
   public async refreshAll(options?: {
     forceRefresh?: boolean;
-    segment?: OptionChainSegment;
     spotHints?: Record<string, { spotPrice: number; spotChangePct: number }>;
   }): Promise<{
     liveDataAvailable: boolean;
     signals: HighVolumeOptionSignal[];
   }> {
     this.ensureSchema();
-    if (this.isRefreshing && !options?.forceRefresh && !options?.segment) {
+    if (this.isRefreshing && !options?.forceRefresh) {
       return {
-        liveDataAvailable: this.isLiveDataAvailable(options?.segment),
-        signals: this.getSignalsForSegment(options?.segment),
+        liveDataAvailable: this.isLiveDataAvailable(),
+        signals: Array.from(this.latestSignals.values()),
       };
     }
 
@@ -710,35 +687,15 @@ class HighVolumeOptionsEngine {
       const cfg = this.getConfig();
       const signals: HighVolumeOptionSignal[] = [];
 
-      let symbols: string[];
-      if (options?.segment) {
-        symbols = [...getSymbolsForSegment(options.segment)];
-      } else {
-        const nseSession = getSegmentMarketSessionStatus('NSE_INDEX');
-        const mcxSession = getSegmentMarketSessionStatus('MCX_COMMODITIES');
-        const combined = new Set<string>();
-        if (nseSession.isOpen || this.latestSignals.size === 0) {
-          for (const s of HIGH_VOLUME_SCAN_UNIVERSE) combined.add(s);
-        }
-        if (mcxSession.isOpen) {
-          for (const s of getSymbolsForSegment('MCX_COMMODITIES')) combined.add(s);
-        }
-        if (combined.size === 0) {
-          for (const s of getSymbolsForSegment('NSE_INDEX')) combined.add(s);
-        }
-        symbols = Array.from(combined);
-      }
-
-      // Fetch symbols in controlled batches of 3 to respect exchange & broker API rate limits
+      // Fetch symbols in controlled batches of 3 to respect NSE rate limits
+      const symbols = [...HIGH_VOLUME_SCAN_UNIVERSE];
       for (let i = 0; i < symbols.length; i += 3) {
         const batch = symbols.slice(i, i + 3);
         const batchSnapshots = await Promise.all(
           batch.map((sym) => {
             const hint = options?.spotHints?.[sym];
-            const symSegment = options?.segment || getSegmentForSymbol(sym);
             return nseOptionChainService.fetchOptionChain(sym, {
               forceRefresh: options?.forceRefresh,
-              segment: symSegment,
               spotPriceHint: hint?.spotPrice,
               spotChangePctHint: hint?.spotChangePct,
             });
@@ -755,12 +712,10 @@ class HighVolumeOptionsEngine {
 
       this.lastRefreshedAt = new Date().toISOString();
 
-      // Build live premium map from freshly fetched LIVE option chain strikes ONLY (never EOD snapshots)
+      // Build live premium map from freshly fetched option chain strikes and monitor open positions
       const livePremiumMap = new Map<string, number>();
       for (const snap of this.latestSnapshots.values()) {
-        if (!snap.liveDataAvailable || snap.isEodSnapshot || snap.source === 'EOD_SNAPSHOT') {
-          continue;
-        }
+        if (!snap.liveDataAvailable) continue;
         for (const s of snap.strikes) {
           if (s.ltp > 0) {
             livePremiumMap.set(s.tradingsymbol, s.ltp);
@@ -774,7 +729,7 @@ class HighVolumeOptionsEngine {
       }
 
       return {
-        liveDataAvailable: this.isLiveDataAvailable(options?.segment),
+        liveDataAvailable: this.isLiveDataAvailable(),
         signals,
       };
     } finally {
@@ -782,70 +737,39 @@ class HighVolumeOptionsEngine {
     }
   }
 
-  private getSnapshotsForSegment(segment?: OptionChainSegment): NseOptionChainSnapshot[] {
-    if (!segment) return Array.from(this.latestSnapshots.values());
-    const allowed = new Set(getSymbolsForSegment(segment));
-    return Array.from(this.latestSnapshots.values()).filter((snap) => allowed.has(snap.symbol));
-  }
-
-  private getSignalsForSegment(segment?: OptionChainSegment): HighVolumeOptionSignal[] {
-    if (!segment) return Array.from(this.latestSignals.values());
-    const allowed = new Set(getSymbolsForSegment(segment));
-    return Array.from(this.latestSignals.values()).filter((sig) => allowed.has(sig.symbol));
-  }
-
-  public isLiveDataAvailable(segment?: OptionChainSegment): boolean {
-    const snaps = this.getSnapshotsForSegment(segment);
-    for (const snap of snaps) {
-      if (
-        snap.liveDataAvailable &&
-        !snap.isEodSnapshot &&
-        snap.source !== 'UNAVAILABLE' &&
-        snap.source !== 'EOD_SNAPSHOT' &&
-        snap.strikes.length > 0
-      ) {
+  public isLiveDataAvailable(): boolean {
+    for (const snap of this.latestSnapshots.values()) {
+      if (snap.liveDataAvailable && snap.source !== 'UNAVAILABLE' && snap.strikes.length > 0) {
         return true;
       }
     }
     return false;
   }
 
-  private getActiveProvider(segment?: OptionChainSegment): OptionChainDataSource {
-    const snaps = this.getSnapshotsForSegment(segment);
-    const livePriority: OptionChainDataSource[] = [
-      'ANGEL_SMARTAPI_LIVE',
-      'DHAN_LIVE',
-      'KITE_CONNECT_LIVE',
-      'UPSTOX_LIVE',
-      'NSE_OPTION_CHAIN',
-      'MCX_OPTION_CHAIN',
-    ];
-    for (const provider of livePriority) {
-      if (snaps.some((s) => s.liveDataAvailable && !s.isEodSnapshot && s.source === provider)) {
-        return provider;
+  private getActiveProvider(): 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE' {
+    let hasAngel = false;
+    for (const snap of this.latestSnapshots.values()) {
+      if (snap.liveDataAvailable && snap.source === 'NSE_OPTION_CHAIN') {
+        return 'NSE_OPTION_CHAIN';
+      }
+      if (snap.liveDataAvailable && snap.source === 'ANGEL_SMARTAPI_LIVE') {
+        hasAngel = true;
       }
     }
-    if (snaps.some((s) => s.isEodSnapshot || s.source === 'EOD_SNAPSHOT')) {
-      return 'EOD_SNAPSHOT';
-    }
-    return 'UNAVAILABLE';
+    return hasAngel ? 'ANGEL_SMARTAPI_LIVE' : 'UNAVAILABLE';
   }
 
   private rowToPosition(r: any): HighVolumeOptionPosition {
-    const symbol = String(r.symbol);
-    const exchange: 'NFO' | 'MCX' =
-      r.exchange === 'MCX' || isMcxSymbol(symbol) ? 'MCX' : 'NFO';
     return {
       id: String(r.id),
       subscriberId: String(r.subscriber_id),
       subscriberEmail: String(r.subscriber_email),
       tradeDate: String(r.trade_date),
       executionMode: r.execution_mode === 'LIVE' ? 'LIVE' : 'PAPER_TRADING',
-      symbol,
+      symbol: String(r.symbol),
       tradingsymbol: String(r.tradingsymbol),
       symboltoken: r.symboltoken ? String(r.symboltoken) : null,
-      exchange,
-      segment: getSegmentForSymbol(symbol),
+      exchange: 'NFO',
       optionType: r.option_type === 'PE' ? 'PE' : 'CE',
       strikePrice: Number(r.strike_price),
       expiryDate: String(r.expiry_date || ''),
@@ -903,23 +827,10 @@ class HighVolumeOptionsEngine {
     const symbol = String(params.symbol || '').trim().toUpperCase();
     const signal = params.signalOverride || this.latestSignals.get(symbol);
 
-    const signalSegment = signal?.segment || getSegmentForSymbol(symbol);
-    const segmentSession = getSegmentMarketSessionStatus(signalSegment);
-
-    // 1. Fail-closed: Live data & open market session strictly required
+    // 1. Fail-closed: Live data required
     if (!signal || signal.dataSource === 'UNAVAILABLE') {
       throw new Error(
-        `Live ${segmentSession.exchange} option chain data is unavailable. Order placement is blocked fail-closed.`
-      );
-    }
-    if (signal.isEodSnapshot || signal.dataSource === 'EOD_SNAPSHOT') {
-      throw new Error(
-        `Market Closed (${segmentSession.exchange} hours: ${segmentSession.marketHoursLabel}). Showing last traded session data for scanner testing; order placement is disabled.`
-      );
-    }
-    if (!params.signalOverride && !segmentSession.isOpen) {
-      throw new Error(
-        `${segmentSession.sessionLabel}. Live order placement is disabled outside official ${segmentSession.exchange} hours (${segmentSession.marketHoursLabel}).`
+        'Live NSE option chain data is unavailable. Order placement is blocked fail-closed.'
       );
     }
 
@@ -991,11 +902,13 @@ class HighVolumeOptionsEngine {
     this.recentOrderCooldowns.set(dedupeKey, Date.now());
 
     try {
-      const lots = Math.max(1, Math.min(25, Math.round(params.lots || cfg.defaultLots || 1)));
-      const lotSize = signal.lotSize || getInstrumentLotSize(signal.symbol);
+      const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+      const lots =
+        scheduledLots !== null
+          ? scheduledLots
+          : Math.max(1, Math.min(50, Math.round(params.lots || cfg.defaultLots || 1)));
+      const lotSize = signal.lotSize || getOptionLotSize(signal.symbol);
       const quantity = lots * lotSize;
-      const orderExchange: 'NFO' | 'MCX' =
-        signal.exchange === 'MCX' || isMcxSymbol(signal.symbol) ? 'MCX' : 'NFO';
       let entryPrice = roundToOptionTick(signal.entryPrice);
       let resolvedToken = signal.symboltoken;
       let resolvedTradingsymbol = signal.tradingsymbol;
@@ -1014,16 +927,16 @@ class HighVolumeOptionsEngine {
           subscriberEmail: actor.role === 'SUBSCRIBER' ? actor.email : undefined,
         };
 
-        // Resolve exact Angel One NFO / MCX contract token before placing order
+        // Resolve exact Angel One NFO contract token before placing order
         const resolved = await angelBrokerService.resolveContractToken(
           `${signal.symbol} ${signal.strikePrice} ${signal.optionType}`,
-          orderExchange,
+          'NFO',
           resolvedToken || undefined,
           brokerCtx
         );
         if (!resolved.resolved || !resolved.symboltoken) {
           throw new Error(
-            `Unable to resolve live Angel One ${orderExchange} contract for ${signal.symbol} ${signal.strikePrice} ${signal.optionType}.`
+            `Unable to resolve live Angel One NFO contract for ${signal.symbol} ${signal.strikePrice} ${signal.optionType}.`
           );
         }
         resolvedToken = resolved.symboltoken;
@@ -1036,7 +949,7 @@ class HighVolumeOptionsEngine {
         const orderRes = await angelBrokerService.placeOrderLive(
           {
             symbol: resolvedTradingsymbol,
-            exchange: orderExchange,
+            exchange: 'NFO',
             symboltoken: resolvedToken,
             side: 'BUY',
             quantity: liveQty,
@@ -1077,8 +990,7 @@ class HighVolumeOptionsEngine {
         symbol: signal.symbol,
         tradingsymbol: resolvedTradingsymbol,
         symboltoken: resolvedToken,
-        exchange: orderExchange,
-        segment: signalSegment,
+        exchange: 'NFO',
         optionType: signal.optionType,
         strikePrice: signal.strikePrice,
         expiryDate: signal.expiryDate || '',
@@ -1278,7 +1190,7 @@ class HighVolumeOptionsEngine {
       const sellRes = await angelBrokerService.placeOrderLive(
         {
           symbol: pos.tradingsymbol,
-          exchange: pos.exchange === 'MCX' ? 'MCX' : 'NFO',
+          exchange: 'NFO',
           symboltoken: pos.symboltoken || undefined,
           side: 'SELL',
           quantity: pos.quantity,
@@ -1380,30 +1292,17 @@ class HighVolumeOptionsEngine {
 
   public async getDashboardData(
     actor: HighVolumeActorContext,
-    options?: { forceRefresh?: boolean; segment?: OptionChainSegment }
+    options?: { forceRefresh?: boolean }
   ): Promise<HighVolumeOptionsDashboardData> {
     this.ensureSchema();
 
-    const selectedSegment: OptionChainSegment =
-      options?.segment === 'NSE_STOCK_FO' || options?.segment === 'MCX_COMMODITIES'
-        ? options.segment
-        : 'NSE_INDEX';
-
-    const segmentSymbols = getSymbolsForSegment(selectedSegment);
-    const hasSegmentSignals = segmentSymbols.every((s) => this.latestSignals.has(s));
-
-    if (options?.forceRefresh || !hasSegmentSignals) {
-      await this.refreshAll({
-        forceRefresh: Boolean(options?.forceRefresh),
-        segment: selectedSegment,
-      });
+    if (options?.forceRefresh || this.latestSignals.size === 0) {
+      await this.refreshAll({ forceRefresh: Boolean(options?.forceRefresh) });
     }
 
     const db = getDb();
     const ist = getIstMeta();
     const cfg = this.getConfig();
-    const marketSession = getSegmentMarketSessionStatus(selectedSegment);
-    const brokerMarketData = brokerMarketDataService.getPublicConfig();
 
     const openRows =
       actor.role === 'ADMIN'
@@ -1442,42 +1341,27 @@ class HighVolumeOptionsEngine {
     const openPositions = openRows.map((r) => this.rowToPosition(r));
     const closedToday = closedRows.map((r) => this.rowToPosition(r));
 
-    const segmentSignals = this.getSignalsForSegment(selectedSegment);
-    const qualifiedSignals = segmentSignals
+    const allSignals = Array.from(this.latestSignals.values());
+    const qualifiedSignals = allSignals
       .filter((s) => s.confirmed && (s.action === 'BUY_CE' || s.action === 'BUY_PE'))
       .sort((a, b) => b.strengthScore - a.strengthScore);
-    const noTradeSignals = segmentSignals
+    const noTradeSignals = allSignals
       .filter((s) => !s.confirmed || s.action === 'NO_TRADE')
       .sort((a, b) => b.volume - a.volume);
 
-    const liveDataAvailable = this.isLiveDataAvailable(selectedSegment);
-    const activeDataProvider = this.getActiveProvider(selectedSegment);
-    const isEodFallbackMode = !liveDataAvailable && activeDataProvider === 'EOD_SNAPSHOT';
-
-    const liveDataSourceUrl =
-      selectedSegment === 'MCX_COMMODITIES'
-        ? MCX_LIVE_DATA_SOURCE_URL
-        : NSE_LIVE_DATA_SOURCE_URL;
+    const liveDataAvailable = this.isLiveDataAvailable();
+    const activeDataProvider = this.getActiveProvider();
 
     let liveDataStatusMessage: string;
-    if (activeDataProvider === 'ANGEL_SMARTAPI_LIVE') {
-      liveDataStatusMessage = `Live ${marketSession.exchange} option quotes connected via Angel One SmartAPI (Primary Broker API). Only strong high-volume confirmed strikes qualify.`;
-    } else if (activeDataProvider === 'DHAN_LIVE') {
-      liveDataStatusMessage = `Live ${marketSession.exchange} option chain connected via Dhan HQ Market Data API (Primary Broker API). Only confirmed high-volume strikes qualify.`;
-    } else if (activeDataProvider === 'KITE_CONNECT_LIVE') {
-      liveDataStatusMessage = `Live ${marketSession.exchange} option quotes connected via Kite Connect API (Primary Broker API). Only confirmed high-volume strikes qualify.`;
-    } else if (activeDataProvider === 'UPSTOX_LIVE') {
-      liveDataStatusMessage = `Live ${marketSession.exchange} option chain connected via Upstox Market Data API (Primary Broker API). Only confirmed high-volume strikes qualify.`;
-    } else if (activeDataProvider === 'NSE_OPTION_CHAIN') {
+    if (activeDataProvider === 'NSE_OPTION_CHAIN') {
       liveDataStatusMessage =
-        'Live NSE Option Chain feed connected (nseindia.com session cookies verified). Only strong high-volume confirmed strikes qualify.';
-    } else if (activeDataProvider === 'MCX_OPTION_CHAIN') {
+        'Live NSE Option Chain feed connected (https://www.nseindia.in/option-chain). Only strong high-volume confirmed strikes qualify.';
+    } else if (activeDataProvider === 'ANGEL_SMARTAPI_LIVE') {
       liveDataStatusMessage =
-        'Live MCX Commodities Option Chain feed connected (mcxindia.com). Only strong high-volume confirmed strikes qualify.';
-    } else if (isEodFallbackMode) {
-      liveDataStatusMessage = `Market Closed (Showing Last Traded Session Data) — ${marketSession.exchange} hours: ${marketSession.marketHoursLabel}. Scanner testing active using EOD snapshot; live order placement stays safely disabled.`;
+        'Live NFO option quotes connected via authenticated Angel One SmartAPI (NSE web endpoint throttled). Only confirmed high-volume strikes qualify.';
     } else {
-      liveDataStatusMessage = `Live ${marketSession.exchange} Option Chain data is currently unavailable. Configure a Broker Market Data API in Settings or reconnect Angel One SmartAPI. Order placement is blocked fail-closed (No live data = No order).`;
+      liveDataStatusMessage =
+        'Live NSE Option Chain data is currently unavailable. Order placement is blocked fail-closed (No live data = No order).';
     }
 
     const liveNetPnl = Number(
@@ -1487,12 +1371,8 @@ class HighVolumeOptionsEngine {
     );
 
     return {
-      selectedSegment,
-      marketSession,
-      isEodFallbackMode,
-      brokerMarketData,
       liveDataAvailable,
-      liveDataSourceUrl,
+      liveDataSourceUrl: LIVE_DATA_SOURCE_URL,
       activeDataProvider,
       liveDataStatusMessage,
       lastRefreshedAt: this.lastRefreshedAt,
@@ -1523,8 +1403,7 @@ class HighVolumeOptionsEngine {
    * Enforces:
    * - Daemon is enabled, not paused, and Emergency Stop is not active.
    * - High Volume Options `enabled` and `autoExecuteEnabled` are true.
-   * - Live option chain data is available and NOT an EOD snapshot (fail-closed).
-   * - Segment-aware entry windows: NSE Mon-Fri 09:20-15:10 IST, MCX Mon-Fri 09:05-23:25 IST.
+   * - Live option chain data is available (fail-closed).
    * - Only confirmed `BUY_CE` / `BUY_PE` setups execute; duplicate prevention & strike trailing SL apply.
    */
   public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
@@ -1550,23 +1429,14 @@ class HighVolumeOptionsEngine {
 
     const ist = getIstMeta();
     const isWeekday = ist.dayOfWeek >= 1 && ist.dayOfWeek <= 5;
-    if (!isWeekday) {
+    const withinNseEntryWindow =
+      isWeekday && ist.minutesOfDay >= 9 * 60 + 20 && ist.minutesOfDay < 15 * 60 + 10;
+    if (!withinNseEntryWindow) {
       return { placed: 0, symbols: [] };
     }
-    const withinNseEntryWindow =
-      ist.minutesOfDay >= 9 * 60 + 20 && ist.minutesOfDay < 15 * 60 + 10;
-    const withinMcxEntryWindow =
-      ist.minutesOfDay >= 9 * 60 + 5 && ist.minutesOfDay < 23 * 60 + 25;
 
     const qualified = Array.from(this.latestSignals.values())
-      .filter((s) => {
-        if (!s.confirmed || (s.action !== 'BUY_CE' && s.action !== 'BUY_PE')) return false;
-        if (s.isEodSnapshot || s.dataSource === 'EOD_SNAPSHOT' || s.dataSource === 'UNAVAILABLE') {
-          return false;
-        }
-        const isMcx = s.exchange === 'MCX' || isMcxSymbol(s.symbol);
-        return isMcx ? withinMcxEntryWindow : withinNseEntryWindow;
-      })
+      .filter((s) => s.confirmed && (s.action === 'BUY_CE' || s.action === 'BUY_PE'))
       .sort((a, b) => b.strengthScore - a.strengthScore);
 
     if (qualified.length === 0) {

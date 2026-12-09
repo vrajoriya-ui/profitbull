@@ -6,6 +6,7 @@ import {
   Nifty50Data,
 } from '../src/types/scanner';
 import { angelBrokerService } from './angelBrokerService.ts';
+import { tradeQuantityScheduleService } from './tradeQuantityScheduleService.ts';
 import {
   calculateATMStrike,
   getOptionLotSize,
@@ -54,8 +55,6 @@ export class AlgoTradingEngine {
   private totalRealizedPnl: number = 0;
   private totalUnrealizedPnl: number = 0;
   private maxOpenPositions: number = 2;
-  private maxDailyTrades: number = 2;
-  private configuredLots: number | null = null;
   private capitalPerTrade: number = 100000;
   private targetPct: number = 1.5;
   private stopLossPct: number = 0.8;
@@ -712,10 +711,6 @@ export class AlgoTradingEngine {
     if (this.activePositions.length >= this.maxOpenPositions) {
       return;
     }
-    const totalTradesToday = this.activePositions.length + this.tradeHistory.length;
-    if (totalTradesToday >= this.maxDailyTrades) {
-      return;
-    }
 
     // In BROKER_LIVE mode, foTradingEngine is the single authoritative live F&O execution engine
     // (enforcing fixed configured lots, SQLite dedup, max 2 concurrent trades, and daily loss lock).
@@ -745,9 +740,10 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} CE`;
 
         const costPerLot = lotSize * estimatedPremium;
+        const scheduledLotsCall = tradeQuantityScheduleService.getActiveLotsIfEnabled();
         const numberOfLots =
-          this.configuredLots !== null
-            ? this.configuredLots
+          scheduledLotsCall !== null
+            ? scheduledLotsCall
             : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
@@ -816,9 +812,10 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} PE`;
 
         const costPerLot = lotSize * estimatedPremium;
+        const scheduledLotsPut = tradeQuantityScheduleService.getActiveLotsIfEnabled();
         const numberOfLots =
-          this.configuredLots !== null
-            ? this.configuredLots
+          scheduledLotsPut !== null
+            ? scheduledLotsPut
             : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
@@ -972,21 +969,6 @@ export class AlgoTradingEngine {
 
   public setExecutionMode(mode: 'PAPER_TRADING' | 'BROKER_LIVE'): void {
     this.executionMode = mode;
-  }
-
-  public applyManualTradeLimits(limits: {
-    dailyTradeLimit: number;
-    tradeQuantityLots: number;
-  }): void {
-    this.maxDailyTrades = Math.max(1, Math.min(50, Math.floor(limits.dailyTradeLimit)));
-    this.configuredLots = Math.max(1, Math.min(50, Math.floor(limits.tradeQuantityLots)));
-  }
-
-  public getManualTradeLimits(): { dailyTradeLimit: number; tradeQuantityLots: number } {
-    return {
-      dailyTradeLimit: this.maxDailyTrades,
-      tradeQuantityLots: this.configuredLots ?? 1,
-    };
   }
 
   public setTrailingStopLoss(enabled: boolean): void {

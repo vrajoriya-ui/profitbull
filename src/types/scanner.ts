@@ -1840,7 +1840,7 @@ export interface StaticIpManagementOverview {
 
 export interface StaticIpUpdateResponse {
   success: boolean;
-  status: 'VERIFIED' | 'SAVED_FIXED_PENDING_EGRESS' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
+  status: 'VERIFIED' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
   message: string;
   rolledBack: boolean;
   previousStaticIp: string | null;
@@ -1855,47 +1855,6 @@ export interface StaticIpUpdateResponse {
 // ============================================================================
 
 export type HighVolumeOptionAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
-
-export type OptionChainSegment = 'NSE_INDEX' | 'NSE_STOCK_FO' | 'MCX_COMMODITIES';
-
-export type BrokerMarketDataProvider =
-  | 'ANGEL_ONE'
-  | 'DHAN'
-  | 'KITE_CONNECT'
-  | 'UPSTOX'
-  | 'PUBLIC_ONLY';
-
-export type OptionChainDataSource =
-  | 'ANGEL_SMARTAPI_LIVE'
-  | 'DHAN_LIVE'
-  | 'KITE_CONNECT_LIVE'
-  | 'UPSTOX_LIVE'
-  | 'NSE_OPTION_CHAIN'
-  | 'MCX_OPTION_CHAIN'
-  | 'EOD_SNAPSHOT'
-  | 'UNAVAILABLE';
-
-export interface SegmentMarketSessionStatus {
-  segment: OptionChainSegment;
-  exchange: 'NSE' | 'MCX';
-  isOpen: boolean;
-  sessionLabel: string;
-  marketHoursLabel: string;
-  istTime: string;
-  isWeekend: boolean;
-}
-
-export interface BrokerMarketDataConfigPublic {
-  provider: BrokerMarketDataProvider;
-  enabled: boolean;
-  clientIdMasked: string | null;
-  apiKeyMasked: string | null;
-  hasAccessToken: boolean;
-  angelSessionActive: boolean;
-  priorityOrder: string[];
-  updatedBy: string;
-  updatedAt: string | null;
-}
 
 export interface NseOptionChainStrikeData {
   symbol: string;
@@ -1922,10 +1881,6 @@ export interface NseOptionChainStrikeData {
 export interface NseOptionChainSnapshot {
   symbol: string;
   isIndex: boolean;
-  segment?: OptionChainSegment;
-  exchange?: 'NFO' | 'MCX';
-  isEodSnapshot?: boolean;
-  marketSession?: SegmentMarketSessionStatus;
   spotPrice: number;
   spotChange: number;
   spotChangePercent: number;
@@ -1933,7 +1888,7 @@ export interface NseOptionChainSnapshot {
   activeExpiry: string | null;
   timestamp: string;
   fetchedAt: string;
-  source: OptionChainDataSource;
+  source: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
   liveDataAvailable: boolean;
   error: string | null;
   strikes: NseOptionChainStrikeData[];
@@ -1943,9 +1898,6 @@ export interface HighVolumeOptionSignal {
   signalId: string;
   symbol: string;
   isIndex: boolean;
-  segment?: OptionChainSegment;
-  exchange?: 'NFO' | 'MCX';
-  isEodSnapshot?: boolean;
   action: HighVolumeOptionAction;
   optionType: 'CE' | 'PE' | null;
   strikePrice: number | null;
@@ -1972,7 +1924,7 @@ export interface HighVolumeOptionSignal {
   trailingSlPoints: number;
   trailingSlTierLabel: string;
   initialStopLoss: number;
-  dataSource: OptionChainDataSource;
+  dataSource: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
   confirmed: boolean;
   rejectionReasons: string[];
   confirmationNotes: string[];
@@ -1988,8 +1940,7 @@ export interface HighVolumeOptionPosition {
   symbol: string;
   tradingsymbol: string;
   symboltoken: string | null;
-  exchange: 'NFO' | 'MCX';
-  segment?: OptionChainSegment;
+  exchange: 'NFO';
   optionType: 'CE' | 'PE';
   strikePrice: number;
   expiryDate: string;
@@ -2038,13 +1989,9 @@ export interface HighVolumeOptionsConfig {
 }
 
 export interface HighVolumeOptionsDashboardData {
-  selectedSegment: OptionChainSegment;
-  marketSession: SegmentMarketSessionStatus;
-  isEodFallbackMode: boolean;
-  brokerMarketData: BrokerMarketDataConfigPublic;
   liveDataAvailable: boolean;
-  liveDataSourceUrl: string;
-  activeDataProvider: OptionChainDataSource;
+  liveDataSourceUrl: 'https://www.nseindia.in/option-chain';
+  activeDataProvider: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
   liveDataStatusMessage: string;
   lastRefreshedAt: string | null;
   istTime: string;
@@ -2355,106 +2302,27 @@ export interface GlobalTradingModeStatus {
   };
 }
 
-export type IntegratedRuleEngineId =
-  | 'STOCK_BREAKOUT_OI'
-  | 'FO_ATM_MOMENTUM'
-  | 'HIGH_VOLUME_OI'
-  | 'DIRECTIONAL_MOMENTUM'
-  | 'SENSEX_OPTIONS';
-
-export interface IntegratedRuleContribution {
-  engineId: IntegratedRuleEngineId;
-  engineLabel: string;
-  qualified: boolean;
-  engineScore: number; // 0-100 normalized
-  summary: string;
-}
-
-export interface IntegratedTradeOpportunity {
-  rank: number;
-  opportunityId: string;
-  symbol: string;
-  displayName: string;
-  instrumentCategory: 'STOCK_FO' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'COMMODITY';
-  optionType: 'CE' | 'PE' | 'FUT';
-  actionLabel: string;
-  contractSymbol: string;
-  strikePrice: number | null;
-  spotPrice: number;
-  entryPrice: number;
-  stopLossPrice: number;
-  targetPrice: number;
-  riskRewardRatio: number;
-  changePercent: number;
-  oiChangePercent: number | null;
-  volume: number;
-  qualificationScore: number; // 0-100 unified integrated score
-  qualificationTier: 'TOP_QUALIFIED' | 'QUALIFIED' | 'WATCHLIST';
-  confluenceCount: number;
-  totalApplicableEngines: number;
-  matchedEngines: IntegratedRuleContribution[];
-  matchedRules: string[];
-  dataSource: string;
-  updatedAt: string;
-}
-
-export interface IntegratedOpportunitiesResponse {
-  success: boolean;
-  topOpportunities: IntegratedTradeOpportunity[];
-  allAnalyzedCount: number;
-  qualifiedCount: number;
-  niftyDirection: string;
-  marketStatus: string;
-  istTime: string;
-  enginesIntegrated: Array<{
-    engineId: IntegratedRuleEngineId;
-    label: string;
-    totalSignals: number;
-    qualifiedSignals: number;
-  }>;
-  updatedAt: string;
-}
-
-export interface ManualTradeLimitsConfig {
-  dailyTradeLimit: number;
-  tradeQuantityLots: number;
-  applyToAllRules: boolean;
-  updatedBy: string;
-  updatedAt: string;
-  syncedEngines: {
-    foStrategyMaxNormalTrades: number;
-    foStrategyFixedLots: number;
-    sensexMaxDailyTrades: number;
-    sensexLotQuantity: number;
-    highVolumeMaxDailyTrades: number;
-    highVolumeDefaultLots: number;
-    directionalMaxDailyTrades: number;
-    directionalDefaultLots: number;
-    algoDailyTradeLimit: number;
-    algoConfiguredLots: number;
-  };
-}
-
 export type TradeQuantityAfterDay15Mode = 'HOLD_DAY_15' | 'LOOP_TO_DAY_1';
 
 export interface TradeQuantityScheduleDayEntry {
-  day: number;
-  quantity: number;
-  scheduledDate: string;
+  day: number; // 1..15
+  quantity: number; // Lots (1..50)
+  scheduledDate: string; // YYYY-MM-DD (IST trading day Mon-Fri)
   status: 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
 }
 
 export interface TradeQuantityScheduleStatus {
   enabled: boolean;
-  startTradingDate: string;
-  currentTradingDate: string;
-  activeDay: number;
-  activeQuantity: number;
-  dayQuantities: number[];
-  afterDay15Behavior: TradeQuantityAfterDay15Mode;
+  startTradingDate: string; // YYYY-MM-DD (IST)
+  currentTradingDate: string; // YYYY-MM-DD (IST)
+  activeDay: number; // 1..15
+  activeQuantity: number; // Lots active for today's trading day
+  dayQuantities: number[]; // Length 15
   schedule: TradeQuantityScheduleDayEntry[];
+  afterDay15Behavior: TradeQuantityAfterDay15Mode;
   lastSyncedDate: string | null;
   updatedBy: string;
   updatedAt: string;
 }
+
 

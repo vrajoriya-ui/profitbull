@@ -565,26 +565,11 @@ export async function authFetch(
     token &&
     (response.status === 401 || response.status === 403)
   ) {
-    const isActiveAdminSession = Boolean(getStoredAdminSession());
     try {
       const cloned = response.clone();
       const body = await safeJsonResponse(cloned);
       const code = body?.errorCode;
-      if (isActiveAdminSession) {
-        // Admin sessions stay logged in until Admin manually clicks Logout
-        if (code === 'ADMIN_MANUAL_LOGOUT') {
-          clearClientNetworkCaches();
-          clearMarketSnapshot();
-          window.dispatchEvent(
-            new CustomEvent(SESSION_TERMINATED_EVENT, {
-              detail: {
-                errorCode: code,
-                error: body?.error || null,
-              },
-            })
-          );
-        }
-      } else if (
+      if (
         response.status === 401 ||
         code === 'EMAIL_NOT_APPROVED' ||
         code === 'SUBSCRIPTION_EXPIRED' ||
@@ -602,7 +587,7 @@ export async function authFetch(
         );
       }
     } catch {
-      if (!isActiveAdminSession && response.status === 401) {
+      if (response.status === 401) {
         clearClientNetworkCaches();
         clearMarketSnapshot();
         window.dispatchEvent(

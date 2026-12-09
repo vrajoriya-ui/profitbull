@@ -17,7 +17,6 @@ export interface AuthTokenPayload {
   role: 'ADMIN' | 'SUBSCRIBER';
   sessionId: string;
   deviceId?: string;
-  noExpiry?: boolean;
   exp: number;
 }
 
@@ -28,16 +27,10 @@ export function hashAuthToken(token: string): string {
     .digest('hex');
 }
 
-export function signAuthToken(
-  payload: Omit<AuthTokenPayload, 'exp'>,
-  ttlSeconds = 60 * 60 * 24 * 7
-): string {
-  const isPersistentAdmin = payload.role === 'ADMIN' || payload.noExpiry === true;
-  const effectiveTtl = isPersistentAdmin ? 60 * 60 * 24 * 3650 : ttlSeconds;
+export function signAuthToken(payload: Omit<AuthTokenPayload, 'exp'>, ttlSeconds = 60 * 60 * 24 * 7): string {
   const fullPayload: AuthTokenPayload = {
     ...payload,
-    noExpiry: isPersistentAdmin ? true : undefined,
-    exp: Math.floor(Date.now() / 1000) + effectiveTtl,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const bodyB64 = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
@@ -65,10 +58,6 @@ export function verifyAuthToken(token: string): AuthTokenPayload | null {
     }
 
     const decoded = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as AuthTokenPayload;
-    // Admin sessions remain valid until explicit manual logout; subscribers enforce strict exp
-    if (decoded.role === 'ADMIN' && decoded.noExpiry) {
-      return decoded;
-    }
     if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) {
       return null;
     }

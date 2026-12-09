@@ -272,11 +272,6 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
       }
       const data = await safeJsonResponse(res);
       if (res.status === 401 || res.status === 403) {
-        const storedAdmin = getStoredAdminSession();
-        // Keep Admin logged in persistently until Admin manually clicks Logout
-        if (storedAdmin && data?.errorCode !== 'ADMIN_MANUAL_LOGOUT') {
-          return null;
-        }
         setStoredAuthToken(null);
         setStoredAdminSession(null);
         setAuthSession(null);
@@ -699,28 +694,19 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
         sessionEs.addEventListener('terminated', (evt) => {
           let message =
             'Your account has been logged in on another device. Your current session has been terminated.';
-          let reason: string | null = null;
           try {
             const payload = JSON.parse((evt as MessageEvent).data);
             if (payload?.error) message = payload.error;
-            if (payload?.reason) reason = String(payload.reason);
           } catch {
             // Keep default termination message
           }
-          // Admin sessions never auto-logout unless Admin manually clicked Logout
-          if (isAdminSessionRef.current && reason !== 'ADMIN_MANUAL_LOGOUT') {
-            return;
-          }
           setStoredAuthToken(null);
-          if (isAdminSessionRef.current) {
-            setStoredAdminSession(null);
-          }
           setAuthSession(null);
           hasScannerStateRef.current = false;
           setScannerState(null);
           setDailyRecords([]);
           setActiveTab('dashboard');
-          setAuthError(reason === 'ADMIN_MANUAL_LOGOUT' ? null : message);
+          setAuthError(message);
         });
         sessionEs.addEventListener('status', (evt) => {
           try {
@@ -758,16 +744,9 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     };
     const onForceTerminated = (evt: Event) => {
       const detail = (evt as CustomEvent<{ errorCode?: string; error?: string | null }>).detail;
-      // Admin sessions stay logged in until Admin manually clicks Logout
-      if (isAdminSessionRef.current && detail?.errorCode !== 'ADMIN_MANUAL_LOGOUT') {
-        return;
-      }
       clearClientNetworkCaches();
       clearMarketSnapshot();
       setStoredAuthToken(null);
-      if (isAdminSessionRef.current) {
-        setStoredAdminSession(null);
-      }
       setAuthSession(null);
       hasScannerStateRef.current = false;
       setScannerState(null);
@@ -775,10 +754,8 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
       setIsSettingsOpen(false);
       setActiveTab('dashboard');
       setAuthError(
-        detail?.errorCode === 'ADMIN_MANUAL_LOGOUT'
-          ? null
-          : detail?.error ||
-              'Your account has been logged in on another device. Your current session has been terminated.'
+        detail?.error ||
+          'Your account has been logged in on another device. Your current session has been terminated.'
       );
     };
     const onPageHide = () => {
@@ -843,9 +820,51 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     syncSessionFromServer,
   ]);
 
-  // Automatic inactivity logout is disabled for Admin Console sessions:
-  // Admin stays logged in persistently until manually clicking the Logout button.
+  // Automatic logout for inactive Admin Console sessions (30 minutes of no interaction).
   // Approved subscriber login authorization stays active throughout the approved subscription period until expiry.
+  useEffect(() => {
+    if (!hasFullAccess || !authSession || !isAdminSession) return;
+    const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+    let idleTimer: number | null = null;
+    let lastActivity = Date.now();
+
+    const triggerIdleLogout = () => {
+      if (getStoredAuthToken()) {
+        authFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+      }
+      setStoredAuthToken(null);
+      setAuthSession(null);
+      hasScannerStateRef.current = false;
+      setScannerState(null);
+      setDailyRecords([]);
+      setIsSettingsOpen(false);
+      setActiveTab('dashboard');
+      setAuthError('Your admin session expired due to inactivity. Please log in again.');
+    };
+
+    const resetIdleTimer = () => {
+      const now = Date.now();
+      if (now - lastActivity < 5_000 && idleTimer !== null) return;
+      lastActivity = now;
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(triggerIdleLogout, IDLE_TIMEOUT_MS);
+    };
+
+    idleTimer = window.setTimeout(triggerIdleLogout, IDLE_TIMEOUT_MS);
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'mousemove',
+    ];
+    events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+
+    return () => {
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [hasFullAccess, isAdminSession, authSession?.sessionId]);
 
   const handleAcknowledgePopup = async () => {
     if (!authSession?.pendingApprovalPopup) return;

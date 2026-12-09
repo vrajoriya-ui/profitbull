@@ -1596,7 +1596,7 @@ class SubscriptionService {
     const deviceId = rawDev.length >= 6 ? rawDev : `dev_${crypto.randomBytes(8).toString('hex')}`;
     const deviceLabel =
       String(deviceMeta?.deviceLabel || '').trim().slice(0, 80) || 'Admin Console Browser';
-    const sessionExpiresIso: string | null = null;
+    const sessionExpiresIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
 
     const token = signAuthToken({
       uid: user.id,
@@ -1604,7 +1604,6 @@ class SubscriptionService {
       role: 'ADMIN',
       sessionId,
       deviceId,
-      noExpiry: true,
     });
     const tokenHash = hashAuthToken(token);
 
@@ -1735,7 +1734,7 @@ class SubscriptionService {
     const deviceId = rawDev.length >= 6 ? rawDev : `dev_${crypto.randomBytes(8).toString('hex')}`;
     const deviceLabel =
       String(deviceMeta?.deviceLabel || '').trim().slice(0, 80) || 'Admin Console Browser';
-    const sessionExpiresIso: string | null = null;
+    const sessionExpiresIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
 
     const token = signAuthToken({
       uid: user.id,
@@ -1743,7 +1742,6 @@ class SubscriptionService {
       role: 'ADMIN',
       sessionId,
       deviceId,
-      noExpiry: true,
     });
     const tokenHash = hashAuthToken(token);
 
@@ -1821,16 +1819,15 @@ class SubscriptionService {
       | { id: string; active_session_id: string | null; active_device_id: string | null; phone: string | null }
       | undefined;
 
-    const logoutReason = params.role === 'ADMIN' ? 'ADMIN_MANUAL_LOGOUT' : 'SUBSCRIBER_LOGOUT';
     db.prepare(
       `UPDATE Users
        SET active_session_id = NULL,
            active_token_hash = NULL,
-           session_terminated_reason = ?,
+           session_terminated_reason = 'SUBSCRIBER_LOGOUT',
            session_terminated_at = ?,
            updated_at = ?
        WHERE email = ?`
-    ).run(logoutReason, nowIso, nowIso, cleanEmail);
+    ).run(nowIso, nowIso, cleanEmail);
 
     this.logAudit({
       actorEmail: cleanEmail,
@@ -1842,7 +1839,6 @@ class SubscriptionService {
       details: {
         terminatedSessionId: existingUser?.active_session_id || null,
         deviceId: existingUser?.active_device_id || null,
-        reason: logoutReason,
       },
       ipAddress: params.ipAddress,
     });
@@ -1855,7 +1851,7 @@ class SubscriptionService {
         mobileNumber: existingUser.phone || null,
         terminatedSessionId: existingUser.active_session_id,
         deviceId: existingUser.active_device_id || null,
-        reason: logoutReason,
+        reason: 'SUBSCRIBER_LOGOUT',
       });
     }
   }
@@ -2004,7 +2000,6 @@ class SubscriptionService {
       | 'TOKEN_INVALID'
       | 'SESSION_REPLACED'
       | 'SESSION_TERMINATED'
-      | 'ADMIN_MANUAL_LOGOUT'
       | 'EMAIL_NOT_APPROVED';
     errorMessage?: string;
   } {
@@ -2066,20 +2061,10 @@ class SubscriptionService {
         })
       : null;
 
-    // Admin sessions stay logged in persistently until explicit manual logout (clear any legacy expiry timestamp).
-    if (isAdmin && userRow.session_expires_at) {
-      db.prepare(
-        `UPDATE Users
-         SET session_expires_at = NULL,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(nowIso, userRow.id);
-      userRow.session_expires_at = null;
-    }
-
-    if (!isAdmin && userRow.session_expires_at && new Date(userRow.session_expires_at).getTime() <= nowMs) {
+    if (userRow.session_expires_at && new Date(userRow.session_expires_at).getTime() <= nowMs) {
       const hasValidActivePlan = Boolean(
-        syncedSubscriberAuth?.approved?.status === 'APPROVED' &&
+        !isAdmin &&
+          syncedSubscriberAuth?.approved?.status === 'APPROVED' &&
           syncedSubscriberAuth?.approved?.isActive &&
           syncedSubscriberAuth?.activeSub &&
           new Date(syncedSubscriberAuth.activeSub.expiry_date).getTime() > nowMs
@@ -2116,13 +2101,6 @@ class SubscriptionService {
     const incomingTokenHash = hashAuthToken(token);
 
     if (!userRow.active_session_id || !userRow.active_token_hash) {
-      if (isAdmin && userRow.session_terminated_reason === 'ADMIN_MANUAL_LOGOUT') {
-        return {
-          valid: false,
-          errorCode: 'ADMIN_MANUAL_LOGOUT',
-          errorMessage: 'You have logged out of the Admin Console. Please sign in again.',
-        };
-      }
       if (userRow.session_terminated_reason === 'REPLACED_BY_NEW_DEVICE') {
         return {
           valid: false,
@@ -2165,13 +2143,11 @@ class SubscriptionService {
     }
     const tokenHashMismatch = userRow.active_token_hash !== incomingTokenHash && !matchesGraceHash;
     const tokenDeviceMismatch =
-      !isAdmin &&
       Boolean(payload.deviceId) &&
       Boolean(userRow.active_device_id) &&
       payload.deviceId !== userRow.active_device_id;
     const cleanHeaderDevice = String(expectedDeviceId || '').trim();
     const headerDeviceMismatch =
-      !isAdmin &&
       Boolean(cleanHeaderDevice) &&
       Boolean(userRow.active_device_id) &&
       cleanHeaderDevice !== userRow.active_device_id;
@@ -4152,7 +4128,7 @@ class SubscriptionService {
          )`
     ).run(nowIso, nowIso, nowIso, nowIso);
 
-    // Expire only truly stale non-Admin subscriber sessions that do not have an active unexpired subscription
+    // Expire only truly stale sessions that do not have an active unexpired subscription
     db.prepare(
       `UPDATE Users
        SET active_session_id = NULL,
@@ -4163,9 +4139,6 @@ class SubscriptionService {
        WHERE active_session_id IS NOT NULL
          AND session_expires_at IS NOT NULL
          AND session_expires_at <= ?
-         AND NOT EXISTS (
-           SELECT 1 FROM Admin_Users au WHERE au.email = Users.email AND au.is_active = 1
-         )
          AND NOT EXISTS (
            SELECT 1
            FROM User_Subscriptions us

@@ -22,15 +22,11 @@ import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
-import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
-import { nseOptionChainService } from './server/nseOptionChainService.ts';
-import type { BrokerMarketDataProvider, OptionChainSegment } from './src/types/scanner.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
+import { tradeQuantityScheduleService } from './server/tradeQuantityScheduleService.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
-import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
-import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
   createRateLimiter,
@@ -3125,27 +3121,15 @@ async function startServer() {
 
   // ============================================================================
   // HIGH VOLUME OPTIONS & STRIKE PREMIUM-WISE TRAILING SL (/api/high-volume-options/*)
-  // Segments: NSE_INDEX, NSE_STOCK_FO, MCX_COMMODITIES
-  // Priority: Broker Market Data API -> NSE/MCX Cookie Session -> After-Hours EOD Snapshot
+  // Live Data Source: https://www.nseindia.in/option-chain (Fail-closed when unavailable)
   // Protected by requireActiveSubscriptionOrAdmin; strict per-subscriber isolation
   // ============================================================================
-  const parseOptionChainSegment = (raw: unknown): OptionChainSegment => {
-    const val = String(raw || '').trim().toUpperCase();
-    if (val === 'NSE_STOCK_FO') return 'NSE_STOCK_FO';
-    if (val === 'MCX_COMMODITIES') return 'MCX_COMMODITIES';
-    return 'NSE_INDEX';
-  };
-
   app.get('/api/high-volume-options/dashboard', async (req, res) => {
     try {
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
       const forceRefresh = String(req.query.refresh || '').trim() === '1';
-      const segment = parseOptionChainSegment(req.query.segment);
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
-        forceRefresh,
-        segment,
-      });
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, dashboard });
     } catch (err: any) {
@@ -3160,17 +3144,15 @@ async function startServer() {
     try {
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
-      const segment = parseOptionChainSegment(req.body?.segment ?? req.query.segment);
       const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
         forceRefresh: true,
-        segment,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, dashboard });
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Failed to refresh Option Chain data.',
+        error: err?.message || 'Failed to refresh NSE Option Chain data.',
       });
     }
   });
@@ -3187,12 +3169,11 @@ async function startServer() {
       const actor = buildSensexActor(session);
       const symbol = String(req.body?.symbol || '').trim().toUpperCase();
       if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
-        return res.status(400).json({ success: false, error: 'Valid option symbol is required.' });
+        return res.status(400).json({ success: false, error: 'Valid NSE option symbol is required.' });
       }
-      const segment = parseOptionChainSegment(req.body?.segment);
       const lots = req.body?.lots !== undefined ? Number(req.body.lots) : undefined;
       const position = await highVolumeOptionsEngine.executeConfirmedSignal(actor, { symbol, lots });
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { segment });
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, position, dashboard });
     } catch (err: any) {
@@ -3211,13 +3192,12 @@ async function startServer() {
       if (!tradeId) {
         return res.status(400).json({ success: false, error: 'tradeId is required.' });
       }
-      const segment = parseOptionChainSegment(req.body?.segment);
       const position = await highVolumeOptionsEngine.closePosition(
         actor,
         tradeId,
         'Manual exit requested'
       );
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { segment });
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, position, dashboard });
     } catch (err: any) {
@@ -4008,76 +3988,136 @@ async function startServer() {
   });
 
   // ============================================================================
-  // INTEGRATED QUALIFICATION RULES — TOP QUALIFIED STOCK & F&O OPPORTUNITIES
+  // ADMIN-ONLY 15-DAY CONSECUTIVE TRADING DAY QUANTITY SCHEDULE
   // ============================================================================
-  app.get('/api/integrated-opportunities', requireAuthenticatedUser, async (req, res) => {
+  app.get('/api/admin/trade-quantity-schedule', (req, res) => {
     try {
-      const limitRaw = Number(req.query.limit || 12);
-      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(30, Math.floor(limitRaw))) : 12;
-      const forceRefresh = String(req.query.refresh || '').trim() === '1';
-      const result = await integratedQualificationEngine.evaluateIntegratedOpportunities({
-        limit,
-        forceRefresh,
-      });
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(result);
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to evaluate integrated qualified opportunities.',
-      });
-    }
-  });
-
-  // ============================================================================
-  // MANUAL DAILY TRADE LIMIT & TRADE QUANTITY CONTROL (ADMIN SETTINGS)
-  // ============================================================================
-  app.get('/api/admin/trade-limits', requireAdmin, (req, res) => {
-    try {
-      const limits = manualTradeLimitsService.getLimits();
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const schedule = tradeQuantityScheduleService.getStatus();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        limits,
+        schedule,
       });
     } catch (err: any) {
       res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to load manual trade limits.',
+        error: err?.message || 'Failed to load 15-Day Trade Quantity Schedule.',
       });
     }
   });
 
-  app.post('/api/admin/trade-limits', requireAdmin, (req, res) => {
+  app.post('/api/admin/trade-quantity-schedule', (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({
           success: false,
-          error: 'Administrator authorization is required to update manual trade limits.',
+          error: 'Only authorized Admin users can update the 15-Day Trade Quantity Schedule.',
         });
       }
-      const dailyTradeLimit = Number(req.body?.dailyTradeLimit);
-      const tradeQuantityLots = Number(req.body?.tradeQuantityLots);
-      const limits = manualTradeLimitsService.updateLimits({
-        dailyTradeLimit,
-        tradeQuantityLots,
+      const body = req.body || {};
+      const schedule = tradeQuantityScheduleService.updateSchedule({
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        dayQuantities: Array.isArray(body.dayQuantities) ? body.dayQuantities : undefined,
+        activeDay: typeof body.activeDay === 'number' ? body.activeDay : undefined,
+        startTradingDate: typeof body.startTradingDate === 'string' ? body.startTradingDate : undefined,
+        afterDay15Behavior:
+          body.afterDay15Behavior === 'LOOP_TO_DAY_1' || body.afterDay15Behavior === 'HOLD_DAY_15'
+            ? body.afterDay15Behavior
+            : undefined,
         actorEmail: admin.email,
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'TRADE_QUANTITY_SCHEDULE_UPDATED',
+        entityType: 'Trade_Quantity_Schedule',
+        entityId: 'global',
+        details: {
+          enabled: schedule.enabled,
+          activeDay: schedule.activeDay,
+          activeQuantity: schedule.activeQuantity,
+          startTradingDate: schedule.startTradingDate,
+          afterDay15Behavior: schedule.afterDay15Behavior,
+          dayQuantities: schedule.dayQuantities,
+        },
         ipAddress: req.ip,
       });
+
       const state = marketEngine.refreshMarketData(false);
       const overview = foTradingEngine.getAdminMonitorOverview(state);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        limits,
+        schedule,
         overview,
-        message: `Manual trade limits saved and synchronized across all trading rules (${limits.dailyTradeLimit} trades/day · ${limits.tradeQuantityLots} lots/trade).`,
+        message: schedule.enabled
+          ? `15-Day Trade Quantity Schedule saved. Day ${schedule.activeDay} active (${schedule.activeQuantity} lot${schedule.activeQuantity === 1 ? '' : 's'}).`
+          : '15-Day Trade Quantity Schedule saved (currently paused; default lot settings apply).',
       });
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Unable to update manual trade limits.',
+        error: err?.message || 'Unable to save 15-Day Trade Quantity Schedule.',
+      });
+    }
+  });
+
+  app.post('/api/admin/trade-quantity-schedule/reset', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized Admin users can reset the 15-Day Trade Quantity Schedule.',
+        });
+      }
+      const body = req.body || {};
+      const defaultQuantity =
+        typeof body.defaultQuantity === 'number' && Number.isFinite(body.defaultQuantity)
+          ? Math.floor(body.defaultQuantity)
+          : 1;
+      const keepEnabled = typeof body.keepEnabled === 'boolean' ? body.keepEnabled : undefined;
+
+      const schedule = tradeQuantityScheduleService.resetSchedule({
+        defaultQuantity,
+        keepEnabled,
+        actorEmail: admin.email,
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'TRADE_QUANTITY_SCHEDULE_RESET',
+        entityType: 'Trade_Quantity_Schedule',
+        entityId: 'global',
+        details: {
+          defaultQuantity,
+          enabled: schedule.enabled,
+          activeDay: schedule.activeDay,
+          startTradingDate: schedule.startTradingDate,
+        },
+        ipAddress: req.ip,
+      });
+
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        schedule,
+        overview,
+        message: `15-Day Trade Quantity Schedule reset to Day 1 (${schedule.activeQuantity} lot${schedule.activeQuantity === 1 ? '' : 's'} across all 15 trading days).`,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Unable to reset 15-Day Trade Quantity Schedule.',
       });
     }
   });
@@ -5057,83 +5097,13 @@ async function startServer() {
         ipAddress: req.ip,
       });
       const actor = buildSensexActor(admin);
-      const segment = parseOptionChainSegment(req.body?.segment);
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
-        forceRefresh: true,
-        segment,
-      });
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh: true });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, config: updatedConfig, dashboard });
     } catch (err: any) {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update High Volume Options config.',
-      });
-    }
-  });
-
-  // ============================================================================
-  // Admin Console Broker Market Data API Priority (/api/admin/market-data-provider)
-  // Supports Angel One SmartAPI, Dhan HQ, Kite Connect, Upstox, or Public Exchange Feeds Only
-  // ============================================================================
-  app.get('/api/admin/market-data-provider', requireAdmin, (_req, res) => {
-    try {
-      const config = brokerMarketDataService.getPublicConfig();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ success: true, config });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to load Broker Market Data API settings.',
-      });
-    }
-  });
-
-  app.post('/api/admin/market-data-provider', requireAdmin, async (req, res) => {
-    try {
-      const admin = (req as any).authSession;
-      const body = req.body || {};
-      const allowedProviders = new Set<BrokerMarketDataProvider>([
-        'ANGEL_ONE',
-        'DHAN',
-        'KITE_CONNECT',
-        'UPSTOX',
-        'PUBLIC_ONLY',
-      ]);
-      const rawProvider = body.provider !== undefined ? String(body.provider).trim().toUpperCase() : undefined;
-      if (rawProvider !== undefined && !allowedProviders.has(rawProvider as BrokerMarketDataProvider)) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid Broker Market Data provider. Allowed: ANGEL_ONE, DHAN, KITE_CONNECT, UPSTOX, PUBLIC_ONLY.',
-        });
-      }
-
-      const updated = brokerMarketDataService.updateConfig({
-        provider: rawProvider as BrokerMarketDataProvider | undefined,
-        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-        clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
-        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
-        accessToken: typeof body.accessToken === 'string' ? body.accessToken : undefined,
-        clearCredentials: Boolean(body.clearCredentials),
-        actorEmail: admin.email,
-        ipAddress: req.ip,
-      });
-
-      nseOptionChainService.clearOptionChainCaches();
-
-      const actor = buildSensexActor(admin);
-      const segment = parseOptionChainSegment(body.segment);
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
-        forceRefresh: true,
-        segment,
-      });
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ success: true, config: updated, dashboard });
-    } catch (err: any) {
-      res.status(400).json({
-        success: false,
-        error: err?.message || 'Failed to save Broker Market Data API settings.',
       });
     }
   });
@@ -5585,9 +5555,9 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
-    // Synchronize all trading modules to the single centralized Global Trading Mode and Manual Trade Limits on boot
+    // Synchronize all trading modules to the single centralized Global Trading Mode on boot
     tradingModeService.syncAllEngines('system-boot');
-    manualTradeLimitsService.syncAllEngines('system-boot');
+    tradeQuantityScheduleService.startDailyRolloverWatcher();
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();

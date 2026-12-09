@@ -4,6 +4,7 @@ import { liveMarketFetcher, LiveCandle } from './liveMarketFetcher';
 import { nseOptionChainService, getOptionLotSize } from './nseOptionChainService';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
+import { tradeQuantityScheduleService } from './tradeQuantityScheduleService';
 import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
@@ -488,7 +489,7 @@ class DirectionalMomentumEngine {
         typeof patch.defaultLots === 'number' &&
         Number.isFinite(patch.defaultLots) &&
         patch.defaultLots >= 1 &&
-        patch.defaultLots <= 50
+        patch.defaultLots <= 25
           ? Math.round(patch.defaultLots)
           : cur.defaultLots,
       maxOpenPositions:
@@ -502,7 +503,7 @@ class DirectionalMomentumEngine {
         typeof patch.maxDailyTrades === 'number' &&
         Number.isFinite(patch.maxDailyTrades) &&
         patch.maxDailyTrades >= 1 &&
-        patch.maxDailyTrades <= 50
+        patch.maxDailyTrades <= 20
           ? Math.round(patch.maxDailyTrades)
           : cur.maxDailyTrades,
       paperVerified,
@@ -1458,7 +1459,11 @@ class DirectionalMomentumEngine {
     this.recentOrderCooldowns.set(dedupeKey, Date.now());
 
     try {
-      const lots = Math.max(1, Math.min(25, Math.round(params.lots || cfg.defaultLots || 1)));
+      const scheduledLots = tradeQuantityScheduleService.getActiveLotsIfEnabled();
+      const lots =
+        scheduledLots !== null
+          ? scheduledLots
+          : Math.max(1, Math.min(50, Math.round(params.lots || cfg.defaultLots || 1)));
       const lotSize = strike.lotSize || getOptionLotSize(signal.symbol);
       const quantity = lots * lotSize;
       let entryPrice = roundToOptionTick(strike.ltp);
