@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   BarChart3,
   CheckCircle2,
+  Clock,
+  Database,
   ExternalLink,
   RefreshCw,
   Settings2,
@@ -14,10 +16,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  BrokerMarketDataProvider,
   HighVolumeOptionPosition,
   HighVolumeOptionSignal,
   HighVolumeOptionsConfig,
   HighVolumeOptionsDashboardData,
+  OptionChainSegment,
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { TradingModeBadge } from './TradingModeBadge';
@@ -31,6 +35,27 @@ interface HighVolumeOptionsPanelProps {
 }
 
 type PanelTab = 'qualified' | 'positions' | 'notrade' | 'settings';
+
+const SEGMENT_OPTIONS: Array<{
+  id: OptionChainSegment;
+  label: string;
+  sublabel: string;
+}> = [
+  { id: 'NSE_INDEX', label: 'NSE Index', sublabel: 'NIFTY · BANKNIFTY · FINNIFTY' },
+  { id: 'NSE_STOCK_FO', label: 'NSE Stock F&O', sublabel: 'RELIANCE · HDFCBANK · SBIN' },
+  { id: 'MCX_COMMODITIES', label: 'MCX Commodities', sublabel: 'CRUDEOIL · GOLD · SILVER · NG' },
+];
+
+const PROVIDER_LABELS: Record<string, string> = {
+  ANGEL_SMARTAPI_LIVE: 'Angel One SmartAPI',
+  DHAN_LIVE: 'Dhan HQ API',
+  KITE_CONNECT_LIVE: 'Kite Connect API',
+  UPSTOX_LIVE: 'Upstox API',
+  NSE_OPTION_CHAIN: 'NSE Option Chain',
+  MCX_OPTION_CHAIN: 'MCX Option Chain',
+  EOD_SNAPSHOT: 'Last Traded Session EOD',
+  UNAVAILABLE: 'Unavailable',
+};
 
 function formatInr(val: number, signed = false): string {
   const num = Number(val || 0);
@@ -52,6 +77,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
   onTradeChanged,
   onNotify,
 }) => {
+  const [selectedSegment, setSelectedSegment] = useState<OptionChainSegment>('NSE_INDEX');
   const [dashboard, setDashboard] = useState<HighVolumeOptionsDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -61,9 +87,17 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<PanelTab>('qualified');
 
-  // Admin config draft state
+  // Admin strategy rules draft state
   const [draftConfig, setDraftConfig] = useState<Partial<HighVolumeOptionsConfig>>({});
   const [savingConfig, setSavingConfig] = useState(false);
+
+  // Admin Broker Market Data API priority draft state
+  const [brokerProvider, setBrokerProvider] = useState<BrokerMarketDataProvider>('ANGEL_ONE');
+  const [brokerEnabled, setBrokerEnabled] = useState<boolean>(true);
+  const [brokerClientId, setBrokerClientId] = useState<string>('');
+  const [brokerApiKey, setBrokerApiKey] = useState<string>('');
+  const [brokerAccessToken, setBrokerAccessToken] = useState<string>('');
+  const [savingBrokerData, setSavingBrokerData] = useState(false);
 
   const notify = useCallback(
     (tone: 'success' | 'error' | 'info', msg: string) => {
@@ -78,43 +112,71 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
     [onNotify]
   );
 
-  const fetchDashboard = useCallback(async (forceRefresh = false) => {
-    try {
-      if (forceRefresh) {
-        setRefreshing(true);
+  const fetchDashboard = useCallback(
+    async (forceRefresh = false, segmentOverride?: OptionChainSegment) => {
+      const targetSegment = segmentOverride || selectedSegment;
+      try {
+        if (forceRefresh) {
+          setRefreshing(true);
+        }
+        setErrorMsg(null);
+        const endpoint = forceRefresh
+          ? '/api/high-volume-options/refresh'
+          : `/api/high-volume-options/dashboard?segment=${encodeURIComponent(targetSegment)}`;
+        const res = await authFetch(endpoint, {
+          method: forceRefresh ? 'POST' : 'GET',
+          ...(forceRefresh
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ segment: targetSegment }),
+              }
+            : {}),
+        });
+        const json = await safeJsonResponse(res);
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'Failed to load High Volume Options data.');
+        }
+        const next = json.dashboard as HighVolumeOptionsDashboardData;
+        setDashboard(next);
+        setDraftConfig(next.config);
+        if (next.brokerMarketData) {
+          setBrokerProvider(next.brokerMarketData.provider);
+          setBrokerEnabled(next.brokerMarketData.enabled);
+        }
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Unable to load High Volume Options dashboard.');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
       }
-      setErrorMsg(null);
-      const endpoint = forceRefresh
-        ? '/api/high-volume-options/refresh'
-        : '/api/high-volume-options/dashboard';
-      const res = await authFetch(endpoint, {
-        method: forceRefresh ? 'POST' : 'GET',
-      });
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Failed to load High Volume Options data.');
-      }
-      const next = json.dashboard as HighVolumeOptionsDashboardData;
-      setDashboard(next);
-      setDraftConfig(next.config);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to load High Volume Options dashboard.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
+    },
+    [selectedSegment]
+  );
 
   useEffect(() => {
-    void fetchDashboard(false);
+    void fetchDashboard(false, selectedSegment);
     const interval = setInterval(() => {
-      void fetchDashboard(false);
+      void fetchDashboard(false, selectedSegment);
     }, 25_000);
     return () => clearInterval(interval);
-  }, [fetchDashboard]);
+  }, [fetchDashboard, selectedSegment]);
+
+  const handleSegmentChange = (nextSegment: OptionChainSegment) => {
+    if (nextSegment === selectedSegment) return;
+    setSelectedSegment(nextSegment);
+    setRefreshing(true);
+    void fetchDashboard(false, nextSegment);
+  };
 
   const handleExecuteSignal = async (signal: HighVolumeOptionSignal) => {
-    if (!signal.confirmed || !dashboard?.liveDataAvailable) return;
+    const canPlaceOrder =
+      signal.confirmed &&
+      Boolean(dashboard?.liveDataAvailable) &&
+      !dashboard?.isEodFallbackMode &&
+      !signal.isEodSnapshot &&
+      Boolean(dashboard?.marketSession?.isOpen);
+    if (!canPlaceOrder) return;
+
     setExecutingSymbol(signal.symbol);
     setErrorMsg(null);
     setStatusBanner(null);
@@ -124,7 +186,8 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           symbol: signal.symbol,
-          lots: dashboard.config.defaultLots || 1,
+          segment: selectedSegment,
+          lots: dashboard?.config.defaultLots || 1,
         }),
       });
       const json = await safeJsonResponse(res);
@@ -153,7 +216,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
       const res = await authFetch('/api/high-volume-options/close', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tradeId: position.id }),
+        body: JSON.stringify({ tradeId: position.id, segment: selectedSegment }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
@@ -179,7 +242,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
       const res = await authFetch('/api/admin/high-volume-options/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(safeDraftConfig),
+        body: JSON.stringify({ ...safeDraftConfig, segment: selectedSegment }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
@@ -195,12 +258,54 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
     }
   };
 
+  const handleSaveBrokerDataConfig = async (clearCredentials = false) => {
+    if (!isAdmin) return;
+    setSavingBrokerData(true);
+    setErrorMsg(null);
+    try {
+      const res = await authFetch('/api/admin/market-data-provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: brokerProvider,
+          enabled: brokerEnabled,
+          ...(clearCredentials
+            ? { clearCredentials: true }
+            : {
+                ...(brokerClientId.trim() ? { clientId: brokerClientId.trim() } : {}),
+                ...(brokerApiKey.trim() ? { apiKey: brokerApiKey.trim() } : {}),
+                ...(brokerAccessToken.trim() ? { accessToken: brokerAccessToken.trim() } : {}),
+              }),
+          segment: selectedSegment,
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Failed to save Broker Market Data API settings.');
+      }
+      setDashboard(json.dashboard);
+      setBrokerClientId('');
+      setBrokerApiKey('');
+      setBrokerAccessToken('');
+      notify(
+        'success',
+        clearCredentials
+          ? 'Stored Broker Market Data credentials cleared.'
+          : 'Broker Market Data API priority saved and option chain refreshed.'
+      );
+    } catch (err: any) {
+      notify('error', err?.message || 'Unable to update Broker Market Data settings.');
+    } finally {
+      setSavingBrokerData(false);
+    }
+  };
+
   if (loading && !dashboard) {
     return (
       <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-8 text-center">
         <div className="w-6 h-6 border-2 border-orange-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
         <p className="text-xs text-slate-400">
-          Connecting to live NSE Option Chain scanner...
+          Connecting to Option Chain scanner...
         </p>
       </div>
     );
@@ -211,6 +316,13 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
   const openPositions = dashboard?.openPositions || [];
   const closedToday = dashboard?.closedToday || [];
   const liveAvailable = Boolean(dashboard?.liveDataAvailable);
+  const isEodFallbackMode = Boolean(dashboard?.isEodFallbackMode);
+  const marketSession = dashboard?.marketSession;
+  const isMcxSegment = selectedSegment === 'MCX_COMMODITIES';
+  const brokerMarketData = dashboard?.brokerMarketData;
+  const activeProviderLabel =
+    PROVIDER_LABELS[dashboard?.activeDataProvider || 'UNAVAILABLE'] || 'Unavailable';
+
   const slTiers = dashboard?.trailingSlTable || [
     { label: 'Below ₹10', points: 2 },
     { label: '₹10 – ₹30', points: 5 },
@@ -219,10 +331,17 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
   ];
 
   const displayedQualified = compact ? qualifiedSignals.slice(0, 4) : qualifiedSignals;
+  const scanButtonLabel = refreshing
+    ? isMcxSegment
+      ? 'Scanning MCX...'
+      : 'Scanning NSE...'
+    : isMcxSegment
+    ? 'Scan MCX Chain'
+    : 'Scan NSE Chain';
 
   return (
     <div className="space-y-4">
-      {/* Header & Live NSE Source Status */}
+      {/* Header, Segment Selector & Live/EOD Status */}
       <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
@@ -233,18 +352,25 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
               <TradingModeBadge mode={dashboard?.config.executionMode} compact />
             </div>
             <p className="text-xs text-slate-400">
-              Enters only on strong strike-wise high volume, rising OI, option premium momentum, and spot confirmation. No confirmed setup = No order.
+              Enters only on strong strike-wise high volume, rising OI, option premium momentum, and underlying confirmation across NSE Indices, NSE Stock F&amp;O, and MCX Commodities.
             </p>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-[11px] text-slate-400">
               <a
-                href="https://www.nseindia.in/option-chain"
+                href={dashboard?.liveDataSourceUrl || 'https://www.nseindia.com/option-chain'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-orange-400 hover:text-orange-300 font-medium"
               >
-                <span>Live Data Source: nseindia.in/option-chain</span>
+                <span>
+                  Feed: {activeProviderLabel}
+                </span>
                 <ExternalLink size={11} strokeWidth={PB_ICON_STROKE} />
               </a>
+              {marketSession && (
+                <span className="text-slate-400">
+                  {marketSession.sessionLabel} ({marketSession.marketHoursLabel})
+                </span>
+              )}
               <span className="font-mono text-slate-500">
                 IST {dashboard?.istTime || '--:--:--'}
               </span>
@@ -254,7 +380,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void fetchDashboard(true)}
+              onClick={() => void fetchDashboard(true, selectedSegment)}
               disabled={refreshing}
               className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
@@ -263,27 +389,57 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                 strokeWidth={PB_ICON_STROKE}
                 className={refreshing ? 'animate-spin' : ''}
               />
-              <span>{refreshing ? 'Scanning...' : 'Scan NSE Chain'}</span>
+              <span>{scanButtonLabel}</span>
             </button>
           </div>
         </div>
 
-        {/* Fail-closed Live Data Notice */}
+        {/* Segment Selector: NSE Index | NSE Stock F&O | MCX Commodities */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {SEGMENT_OPTIONS.map((seg) => {
+            const active = selectedSegment === seg.id;
+            return (
+              <button
+                key={seg.id}
+                type="button"
+                onClick={() => handleSegmentChange(seg.id)}
+                className={`px-3.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-orange-500/15 border-orange-500/60 text-white'
+                    : 'bg-[#080E1C] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <div className="text-xs font-semibold leading-tight">{seg.label}</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">{seg.sublabel}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 3-State Live / Market Closed (EOD) / Fail-Closed Notice */}
         <div
           className={`mt-4 rounded-lg border px-3.5 py-2.5 flex items-start gap-2.5 text-xs ${
             liveAvailable
               ? 'bg-emerald-500/5 border-emerald-500/25 text-emerald-200'
+              : isEodFallbackMode
+              ? 'bg-sky-500/10 border-sky-500/30 text-sky-200'
               : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
           }`}
         >
           {liveAvailable ? (
             <ShieldCheck size={16} className="text-emerald-400 shrink-0 mt-0.5" />
+          ) : isEodFallbackMode ? (
+            <Clock size={16} className="text-sky-400 shrink-0 mt-0.5" />
           ) : (
             <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
           )}
           <div className="leading-relaxed">
             <span className="font-semibold">
-              {liveAvailable ? 'Live Option Chain Active: ' : 'Fail-Closed Protection Active: '}
+              {liveAvailable
+                ? 'Live Option Chain Active: '
+                : isEodFallbackMode
+                ? 'Market Closed (Showing Last Traded Session Data): '
+                : 'Fail-Closed Protection Active: '}
             </span>
             <span>{dashboard?.liveDataStatusMessage}</span>
           </div>
@@ -293,7 +449,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
         <div className="mt-4 pt-4 border-t border-slate-800/80">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Strike Premium-Wise Automatic Trailing Stop Loss
+              Strike Premium-Wise Automatic Trailing Stop Loss (NSE &amp; MCX)
             </span>
             <span className="text-[11px] text-slate-400">
               Initial SL = Entry − Trail Pts · Trails from Highest Premium · Never Decreases · Auto-Exit on SL Touch
@@ -423,7 +579,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
               }`}
             >
               <Settings2 size={14} strokeWidth={PB_ICON_STROKE} />
-              <span>Admin Rules</span>
+              <span>Settings &amp; Rules</span>
             </button>
           )}
         </div>
@@ -432,9 +588,10 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
       {/* TAB 1: QUALIFIED HIGH VOLUME SETUPS */}
       {(compact || activeTab === 'qualified') && (
         <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              Strongest Qualified Option Strikes
+              Strongest Qualified {isMcxSegment ? 'MCX Commodity' : 'NSE'} Option Strikes
+              {isEodFallbackMode ? ' (EOD Test View)' : ''}
             </h3>
             <span className="text-[11px] text-slate-400">
               Auto-selected by Volume, OI &amp; Liquidity
@@ -447,9 +604,9 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                 No confirmed high-volume setup — No order placed.
               </p>
               <p className="mt-1 text-xs text-slate-400 max-w-lg mx-auto">
-                {liveAvailable
-                  ? 'All scanned stocks are currently range-bound, conflicting, or below high-volume + rising OI thresholds.'
-                  : 'Waiting for live NSE Option Chain data (https://www.nseindia.in/option-chain). Orders remain disabled fail-closed.'}
+                {liveAvailable || isEodFallbackMode
+                  ? `All scanned ${isMcxSegment ? 'MCX commodities' : 'NSE symbols'} are currently range-bound, conflicting, or below high-volume + rising OI thresholds.`
+                  : `Waiting for live ${isMcxSegment ? 'MCX' : 'NSE'} Option Chain data. Orders remain disabled fail-closed.`}
               </p>
             </div>
           ) : (
@@ -457,11 +614,11 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-800/80 text-[11px] font-semibold uppercase tracking-wider text-slate-400 bg-[#080E1C]/60">
-                    <th className="px-4 py-2.5">Stock / Strike</th>
+                    <th className="px-4 py-2.5">Instrument / Strike</th>
                     <th className="px-3 py-2.5">Type</th>
                     <th className="px-3 py-2.5 text-right">Volume</th>
                     <th className="px-3 py-2.5 text-right">OI (Chg %)</th>
-                    <th className="px-3 py-2.5 text-right">Spot / Mom</th>
+                    <th className="px-3 py-2.5 text-right">Underlying / Mom</th>
                     <th className="px-3 py-2.5 text-right">Entry Price</th>
                     <th className="px-3 py-2.5 text-right">Active Trailing SL</th>
                     <th className="px-4 py-2.5 text-right">Order</th>
@@ -471,15 +628,23 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                   {displayedQualified.map((sig) => {
                     const isCe = sig.action === 'BUY_CE';
                     const isBusy = executingSymbol === sig.symbol;
+                    const orderBlocked =
+                      !liveAvailable ||
+                      isEodFallbackMode ||
+                      Boolean(sig.isEodSnapshot) ||
+                      !marketSession?.isOpen;
                     return (
                       <tr key={sig.signalId} className="hover:bg-slate-800/30 transition-colors">
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-white">
-                            {sig.symbol}{' '}
+                          <div className="flex items-center gap-1.5 font-semibold text-white">
+                            <span>{sig.symbol}</span>
                             <span className="font-mono text-orange-300">{sig.strikePrice}</span>
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                              {sig.exchange || (isMcxSegment ? 'MCX' : 'NFO')}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-400 font-mono">
-                            {sig.tradingsymbol}
+                            {sig.tradingsymbol} · Lot {sig.lotSize}
                           </div>
                         </td>
                         <td className="px-3 py-3">
@@ -533,16 +698,31 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
-                            disabled={!liveAvailable || isBusy}
+                            disabled={orderBlocked || isBusy}
+                            title={
+                              orderBlocked
+                                ? 'Live order placement is disabled while market is closed or live data is unavailable'
+                                : `Execute ${sig.action.replace('_', ' ')}`
+                            }
                             onClick={() => void handleExecuteSignal(sig)}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 transition-colors ${
-                              isCe
-                                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                                : 'bg-rose-500 hover:bg-rose-400 text-white'
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition-colors ${
+                              orderBlocked
+                                ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed'
+                                : isCe
+                                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer disabled:opacity-40'
+                                : 'bg-rose-500 hover:bg-rose-400 text-white cursor-pointer disabled:opacity-40'
                             }`}
                           >
-                            <span>{isBusy ? 'Placing...' : sig.action.replace('_', ' ')}</span>
-                            <ArrowUpRight size={13} />
+                            <span>
+                              {isBusy
+                                ? 'Placing...'
+                                : orderBlocked
+                                ? isEodFallbackMode
+                                  ? 'Market Closed'
+                                  : 'Blocked'
+                                : sig.action.replace('_', ' ')}
+                            </span>
+                            {!orderBlocked && <ArrowUpRight size={13} />}
                           </button>
                         </td>
                       </tr>
@@ -577,7 +757,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-800/80 text-[11px] font-semibold uppercase tracking-wider text-slate-400 bg-[#080E1C]/60">
-                      <th className="px-4 py-2.5">Stock / Strike</th>
+                      <th className="px-4 py-2.5">Instrument / Strike</th>
                       <th className="px-3 py-2.5">CE / PE</th>
                       <th className="px-3 py-2.5 text-right">Volume / OI</th>
                       <th className="px-3 py-2.5 text-right">Entry</th>
@@ -591,9 +771,12 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                     {openPositions.map((pos) => (
                       <tr key={pos.id} className="hover:bg-slate-800/30">
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-white">
-                            {pos.symbol}{' '}
+                          <div className="flex items-center gap-1.5 font-semibold text-white">
+                            <span>{pos.symbol}</span>
                             <span className="font-mono text-orange-300">{pos.strikePrice}</span>
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                              {pos.exchange}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-400 font-mono">
                             Qty {pos.quantity} ({pos.lots} lot) · {pos.executionMode}
@@ -690,6 +873,9 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                       <tr key={pos.id}>
                         <td className="px-4 py-2.5 font-medium text-white">
                           {pos.symbol} {pos.strikePrice} {pos.optionType}
+                          <span className="ml-1.5 text-[10px] font-mono text-slate-400">
+                            ({pos.exchange})
+                          </span>
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-300">
                           ₹{pos.entryPrice.toFixed(2)}
@@ -708,7 +894,9 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                         >
                           {formatInr(pos.netPnl, true)}
                         </td>
-                        <td className="px-4 py-2.5 text-slate-400">{pos.status.replace(/_/g, ' ')}</td>
+                        <td className="px-4 py-2.5 text-slate-400">
+                          {pos.status.replace(/_/g, ' ')}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -738,6 +926,9 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
               >
                 <div>
                   <span className="font-semibold text-white">{sig.symbol}</span>
+                  <span className="ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                    {sig.exchange || (isMcxSegment ? 'MCX' : 'NFO')}
+                  </span>
                   {sig.strikePrice && sig.optionType && (
                     <span className="ml-2 font-mono text-slate-400">
                       {sig.strikePrice} {sig.optionType}
@@ -757,136 +948,298 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
         </section>
       )}
 
-      {/* TAB 4: ADMIN CONFIG */}
+      {/* TAB 4: SETTINGS & ADMIN RULES */}
       {isAdmin && activeTab === 'settings' && (
-        <form
-          onSubmit={handleSaveAdminConfig}
-          className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4"
-        >
-          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-white">
-                High Volume Options Filter &amp; Execution Rules
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Orders execute via Angel One SmartAPI only when live data is verified and all volume/OI/spot conditions confirm.
-              </p>
+        <div className="space-y-4">
+          {/* Broker Market Data API Priority Card */}
+          <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/80 pb-3">
+              <div className="flex items-start gap-2.5">
+                <Database size={16} className="text-orange-400 mt-0.5 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Broker Market Data API Priority (NSE NFO &amp; MCX)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Route live option chain requests through your configured Broker API first to avoid exchange firewall blocks. Falls back to official NSE / MCX cookie sessions only when broker credentials are inactive.
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded border ${
+                  brokerMarketData?.angelSessionActive || brokerMarketData?.hasAccessToken
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {brokerMarketData?.angelSessionActive
+                  ? 'Angel One Session Connected'
+                  : brokerMarketData?.hasAccessToken
+                  ? 'Broker Token Saved'
+                  : 'Public Fallback Mode'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Primary Market Data Provider</span>
+                <select
+                  value={brokerProvider}
+                  onChange={(e) => setBrokerProvider(e.target.value as BrokerMarketDataProvider)}
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 text-white"
+                >
+                  <option value="ANGEL_ONE">Angel One SmartAPI (NFO + MCX Primary)</option>
+                  <option value="DHAN">Dhan HQ Market Data API</option>
+                  <option value="KITE_CONNECT">Kite Connect (Zerodha) API</option>
+                  <option value="UPSTOX">Upstox Market Data API</option>
+                  <option value="PUBLIC_ONLY">Public Exchange Feeds Only (NSE / MCX)</option>
+                </select>
+              </label>
+
+              <div className="flex items-end pb-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={brokerEnabled}
+                    onChange={(e) => setBrokerEnabled(e.target.checked)}
+                    className="rounded border-slate-700 bg-[#080E1C]"
+                  />
+                  <span>Prioritize Broker Market Data API before public NSE / MCX endpoints</span>
+                </label>
+              </div>
+            </div>
+
+            {brokerProvider === 'ANGEL_ONE' && (
+              <div className="rounded-lg bg-[#080E1C] border border-slate-800 px-3.5 py-2.5 text-xs text-slate-300">
+                Uses your active Angel One SmartAPI broker connection automatically for both{' '}
+                <span className="font-semibold text-white">NFO</span> (NSE Index &amp; Stock F&amp;O) and{' '}
+                <span className="font-semibold text-white">MCX</span> (Commodities) live quotes. No duplicate credentials needed.
+              </div>
+            )}
+
+            {(brokerProvider === 'DHAN' ||
+              brokerProvider === 'KITE_CONNECT' ||
+              brokerProvider === 'UPSTOX') && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                {brokerProvider === 'DHAN' && (
+                  <label className="space-y-1.5">
+                    <span className="text-slate-300 font-medium block">
+                      Dhan Client ID{' '}
+                      {brokerMarketData?.clientIdMasked && (
+                        <span className="text-emerald-400 font-mono text-[10px]">
+                          (Saved: {brokerMarketData.clientIdMasked})
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="text"
+                      value={brokerClientId}
+                      onChange={(e) => setBrokerClientId(e.target.value)}
+                      placeholder="Enter Client ID to update"
+                      className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                    />
+                  </label>
+                )}
+
+                {brokerProvider === 'KITE_CONNECT' && (
+                  <label className="space-y-1.5">
+                    <span className="text-slate-300 font-medium block">
+                      Kite API Key{' '}
+                      {brokerMarketData?.apiKeyMasked && (
+                        <span className="text-emerald-400 font-mono text-[10px]">
+                          (Saved: {brokerMarketData.apiKeyMasked})
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="password"
+                      value={brokerApiKey}
+                      onChange={(e) => setBrokerApiKey(e.target.value)}
+                      placeholder="Enter API Key to update"
+                      className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                    />
+                  </label>
+                )}
+
+                <label className="space-y-1.5 sm:col-span-2">
+                  <span className="text-slate-300 font-medium block">
+                    Access Token{' '}
+                    {brokerMarketData?.hasAccessToken && (
+                      <span className="text-emerald-400 font-mono text-[10px]">
+                        (Encrypted token stored)
+                      </span>
+                    )}
+                  </span>
+                  <input
+                    type="password"
+                    value={brokerAccessToken}
+                    onChange={(e) => setBrokerAccessToken(e.target.value)}
+                    placeholder="Enter fresh session access token (stored encrypted)"
+                    className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                  />
+                </label>
+              </div>
+            )}
+
+            {brokerMarketData?.priorityOrder && brokerMarketData.priorityOrder.length > 0 && (
+              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 px-3.5 py-2.5 text-[11px] text-slate-400">
+                <span className="font-semibold text-slate-300">Active Data Routing Order: </span>
+                <span>{brokerMarketData.priorityOrder.join(' → ')}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800/80">
+              {brokerMarketData?.hasAccessToken && (
+                <button
+                  type="button"
+                  disabled={savingBrokerData}
+                  onClick={() => void handleSaveBrokerDataConfig(true)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-200 hover:text-white border border-slate-700 text-xs font-medium cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  Clear Stored Credentials
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingBrokerData}
+                onClick={() => void handleSaveBrokerDataConfig(false)}
+                className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {savingBrokerData ? 'Saving...' : 'Save Market Data Priority'}
+              </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Min Volume Surge Ratio (x)</span>
-              <input
-                type="number"
-                step="0.1"
-                min="1.1"
-                max="20"
-                value={draftConfig.minVolumeSurgeRatio ?? 1.8}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    minVolumeSurgeRatio: Number(e.target.value),
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-              />
-            </label>
+          {/* Existing High Volume Options Filter & Execution Rules Form */}
+          <form
+            onSubmit={handleSaveAdminConfig}
+            className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  High Volume Options Filter &amp; Execution Rules
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Orders execute via Angel One SmartAPI only during live market hours when live data is verified and all volume/OI/spot conditions confirm.
+                </p>
+              </div>
+            </div>
 
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Min Strike Volume Contracts</span>
-              <input
-                type="number"
-                min="100"
-                max="1000000"
-                step="100"
-                value={draftConfig.minVolumeContracts ?? 2000}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    minVolumeContracts: Number(e.target.value),
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-              />
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Volume Surge Ratio (x)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="1.1"
+                  max="20"
+                  value={draftConfig.minVolumeSurgeRatio ?? 1.8}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minVolumeSurgeRatio: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
 
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Min OI Change (%)</span>
-              <input
-                type="number"
-                step="0.5"
-                min="0.5"
-                max="100"
-                value={draftConfig.minOiChangePercent ?? 3.0}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    minOiChangePercent: Number(e.target.value),
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-              />
-            </label>
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Strike Volume Contracts</span>
+                <input
+                  type="number"
+                  min="100"
+                  max="1000000"
+                  step="100"
+                  value={draftConfig.minVolumeContracts ?? 2000}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minVolumeContracts: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
 
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Min Spot Move (%)</span>
-              <input
-                type="number"
-                step="0.05"
-                min="0.05"
-                max="5"
-                value={draftConfig.minSpotMovePercent ?? 0.15}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    minSpotMovePercent: Number(e.target.value),
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-              />
-            </label>
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min OI Change (%)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0.5"
+                  max="100"
+                  value={draftConfig.minOiChangePercent ?? 3.0}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minOiChangePercent: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
 
-            <label className="space-y-1.5">
-              <span className="text-slate-300 font-medium block">Default Lots Per Trade</span>
-              <input
-                type="number"
-                min="1"
-                max="25"
-                value={draftConfig.defaultLots ?? 1}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({
-                    ...prev,
-                    defaultLots: Number(e.target.value),
-                  }))
-                }
-                className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-              />
-            </label>
-          </div>
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Spot Move (%)</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="5"
+                  value={draftConfig.minSpotMovePercent ?? 0.15}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minSpotMovePercent: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(draftConfig.enabled)}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({ ...prev, enabled: e.target.checked }))
-                }
-                className="rounded border-slate-700 bg-[#080E1C]"
-              />
-              <span>Enable High Volume Options Module</span>
-            </label>
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Default Lots Per Trade</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="25"
+                  value={draftConfig.defaultLots ?? 1}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      defaultLots: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
+            </div>
 
-            <button
-              type="submit"
-              disabled={savingConfig}
-              className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer transition-colors"
-            >
-              {savingConfig ? 'Saving...' : 'Save High Volume Rules'}
-            </button>
-          </div>
-        </form>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftConfig.enabled)}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({ ...prev, enabled: e.target.checked }))
+                  }
+                  className="rounded border-slate-700 bg-[#080E1C]"
+                />
+                <span>Enable High Volume Options Module</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingConfig}
+                className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {savingConfig ? 'Saving...' : 'Save High Volume Rules'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

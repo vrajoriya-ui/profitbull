@@ -1856,6 +1856,47 @@ export interface StaticIpUpdateResponse {
 
 export type HighVolumeOptionAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
 
+export type OptionChainSegment = 'NSE_INDEX' | 'NSE_STOCK_FO' | 'MCX_COMMODITIES';
+
+export type BrokerMarketDataProvider =
+  | 'ANGEL_ONE'
+  | 'DHAN'
+  | 'KITE_CONNECT'
+  | 'UPSTOX'
+  | 'PUBLIC_ONLY';
+
+export type OptionChainDataSource =
+  | 'ANGEL_SMARTAPI_LIVE'
+  | 'DHAN_LIVE'
+  | 'KITE_CONNECT_LIVE'
+  | 'UPSTOX_LIVE'
+  | 'NSE_OPTION_CHAIN'
+  | 'MCX_OPTION_CHAIN'
+  | 'EOD_SNAPSHOT'
+  | 'UNAVAILABLE';
+
+export interface SegmentMarketSessionStatus {
+  segment: OptionChainSegment;
+  exchange: 'NSE' | 'MCX';
+  isOpen: boolean;
+  sessionLabel: string;
+  marketHoursLabel: string;
+  istTime: string;
+  isWeekend: boolean;
+}
+
+export interface BrokerMarketDataConfigPublic {
+  provider: BrokerMarketDataProvider;
+  enabled: boolean;
+  clientIdMasked: string | null;
+  apiKeyMasked: string | null;
+  hasAccessToken: boolean;
+  angelSessionActive: boolean;
+  priorityOrder: string[];
+  updatedBy: string;
+  updatedAt: string | null;
+}
+
 export interface NseOptionChainStrikeData {
   symbol: string;
   expiryDate: string;
@@ -1881,6 +1922,10 @@ export interface NseOptionChainStrikeData {
 export interface NseOptionChainSnapshot {
   symbol: string;
   isIndex: boolean;
+  segment?: OptionChainSegment;
+  exchange?: 'NFO' | 'MCX';
+  isEodSnapshot?: boolean;
+  marketSession?: SegmentMarketSessionStatus;
   spotPrice: number;
   spotChange: number;
   spotChangePercent: number;
@@ -1888,7 +1933,7 @@ export interface NseOptionChainSnapshot {
   activeExpiry: string | null;
   timestamp: string;
   fetchedAt: string;
-  source: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  source: OptionChainDataSource;
   liveDataAvailable: boolean;
   error: string | null;
   strikes: NseOptionChainStrikeData[];
@@ -1898,6 +1943,9 @@ export interface HighVolumeOptionSignal {
   signalId: string;
   symbol: string;
   isIndex: boolean;
+  segment?: OptionChainSegment;
+  exchange?: 'NFO' | 'MCX';
+  isEodSnapshot?: boolean;
   action: HighVolumeOptionAction;
   optionType: 'CE' | 'PE' | null;
   strikePrice: number | null;
@@ -1924,7 +1972,7 @@ export interface HighVolumeOptionSignal {
   trailingSlPoints: number;
   trailingSlTierLabel: string;
   initialStopLoss: number;
-  dataSource: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  dataSource: OptionChainDataSource;
   confirmed: boolean;
   rejectionReasons: string[];
   confirmationNotes: string[];
@@ -1940,7 +1988,8 @@ export interface HighVolumeOptionPosition {
   symbol: string;
   tradingsymbol: string;
   symboltoken: string | null;
-  exchange: 'NFO';
+  exchange: 'NFO' | 'MCX';
+  segment?: OptionChainSegment;
   optionType: 'CE' | 'PE';
   strikePrice: number;
   expiryDate: string;
@@ -1989,9 +2038,13 @@ export interface HighVolumeOptionsConfig {
 }
 
 export interface HighVolumeOptionsDashboardData {
+  selectedSegment: OptionChainSegment;
+  marketSession: SegmentMarketSessionStatus;
+  isEodFallbackMode: boolean;
+  brokerMarketData: BrokerMarketDataConfigPublic;
   liveDataAvailable: boolean;
-  liveDataSourceUrl: 'https://www.nseindia.in/option-chain';
-  activeDataProvider: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  liveDataSourceUrl: string;
+  activeDataProvider: OptionChainDataSource;
   liveDataStatusMessage: string;
   lastRefreshedAt: string | null;
   istTime: string;
@@ -2381,3 +2434,27 @@ export interface ManualTradeLimitsConfig {
     algoConfiguredLots: number;
   };
 }
+
+export type TradeQuantityAfterDay15Mode = 'HOLD_DAY_15' | 'LOOP_TO_DAY_1';
+
+export interface TradeQuantityScheduleDayEntry {
+  day: number;
+  quantity: number;
+  scheduledDate: string;
+  status: 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
+}
+
+export interface TradeQuantityScheduleStatus {
+  enabled: boolean;
+  startTradingDate: string;
+  currentTradingDate: string;
+  activeDay: number;
+  activeQuantity: number;
+  dayQuantities: number[];
+  afterDay15Behavior: TradeQuantityAfterDay15Mode;
+  schedule: TradeQuantityScheduleDayEntry[];
+  lastSyncedDate: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+

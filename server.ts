@@ -22,6 +22,9 @@ import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
+import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
+import { nseOptionChainService } from './server/nseOptionChainService.ts';
+import type { BrokerMarketDataProvider, OptionChainSegment } from './src/types/scanner.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
@@ -3122,15 +3125,27 @@ async function startServer() {
 
   // ============================================================================
   // HIGH VOLUME OPTIONS & STRIKE PREMIUM-WISE TRAILING SL (/api/high-volume-options/*)
-  // Live Data Source: https://www.nseindia.in/option-chain (Fail-closed when unavailable)
+  // Segments: NSE_INDEX, NSE_STOCK_FO, MCX_COMMODITIES
+  // Priority: Broker Market Data API -> NSE/MCX Cookie Session -> After-Hours EOD Snapshot
   // Protected by requireActiveSubscriptionOrAdmin; strict per-subscriber isolation
   // ============================================================================
+  const parseOptionChainSegment = (raw: unknown): OptionChainSegment => {
+    const val = String(raw || '').trim().toUpperCase();
+    if (val === 'NSE_STOCK_FO') return 'NSE_STOCK_FO';
+    if (val === 'MCX_COMMODITIES') return 'MCX_COMMODITIES';
+    return 'NSE_INDEX';
+  };
+
   app.get('/api/high-volume-options/dashboard', async (req, res) => {
     try {
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
       const forceRefresh = String(req.query.refresh || '').trim() === '1';
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh });
+      const segment = parseOptionChainSegment(req.query.segment);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
+        forceRefresh,
+        segment,
+      });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, dashboard });
     } catch (err: any) {
@@ -3145,15 +3160,17 @@ async function startServer() {
     try {
       const session = (req as any).authSession;
       const actor = buildSensexActor(session);
+      const segment = parseOptionChainSegment(req.body?.segment ?? req.query.segment);
       const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
         forceRefresh: true,
+        segment,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, dashboard });
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Failed to refresh NSE Option Chain data.',
+        error: err?.message || 'Failed to refresh Option Chain data.',
       });
     }
   });
@@ -3170,11 +3187,12 @@ async function startServer() {
       const actor = buildSensexActor(session);
       const symbol = String(req.body?.symbol || '').trim().toUpperCase();
       if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
-        return res.status(400).json({ success: false, error: 'Valid NSE option symbol is required.' });
+        return res.status(400).json({ success: false, error: 'Valid option symbol is required.' });
       }
+      const segment = parseOptionChainSegment(req.body?.segment);
       const lots = req.body?.lots !== undefined ? Number(req.body.lots) : undefined;
       const position = await highVolumeOptionsEngine.executeConfirmedSignal(actor, { symbol, lots });
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { segment });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, position, dashboard });
     } catch (err: any) {
@@ -3193,12 +3211,13 @@ async function startServer() {
       if (!tradeId) {
         return res.status(400).json({ success: false, error: 'tradeId is required.' });
       }
+      const segment = parseOptionChainSegment(req.body?.segment);
       const position = await highVolumeOptionsEngine.closePosition(
         actor,
         tradeId,
         'Manual exit requested'
       );
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { segment });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, position, dashboard });
     } catch (err: any) {
@@ -5038,13 +5057,83 @@ async function startServer() {
         ipAddress: req.ip,
       });
       const actor = buildSensexActor(admin);
-      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, { forceRefresh: true });
+      const segment = parseOptionChainSegment(req.body?.segment);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
+        forceRefresh: true,
+        segment,
+      });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, config: updatedConfig, dashboard });
     } catch (err: any) {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update High Volume Options config.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console Broker Market Data API Priority (/api/admin/market-data-provider)
+  // Supports Angel One SmartAPI, Dhan HQ, Kite Connect, Upstox, or Public Exchange Feeds Only
+  // ============================================================================
+  app.get('/api/admin/market-data-provider', requireAdmin, (_req, res) => {
+    try {
+      const config = brokerMarketDataService.getPublicConfig();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Broker Market Data API settings.',
+      });
+    }
+  });
+
+  app.post('/api/admin/market-data-provider', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const body = req.body || {};
+      const allowedProviders = new Set<BrokerMarketDataProvider>([
+        'ANGEL_ONE',
+        'DHAN',
+        'KITE_CONNECT',
+        'UPSTOX',
+        'PUBLIC_ONLY',
+      ]);
+      const rawProvider = body.provider !== undefined ? String(body.provider).trim().toUpperCase() : undefined;
+      if (rawProvider !== undefined && !allowedProviders.has(rawProvider as BrokerMarketDataProvider)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Broker Market Data provider. Allowed: ANGEL_ONE, DHAN, KITE_CONNECT, UPSTOX, PUBLIC_ONLY.',
+        });
+      }
+
+      const updated = brokerMarketDataService.updateConfig({
+        provider: rawProvider as BrokerMarketDataProvider | undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        accessToken: typeof body.accessToken === 'string' ? body.accessToken : undefined,
+        clearCredentials: Boolean(body.clearCredentials),
+        actorEmail: admin.email,
+        ipAddress: req.ip,
+      });
+
+      nseOptionChainService.clearOptionChainCaches();
+
+      const actor = buildSensexActor(admin);
+      const segment = parseOptionChainSegment(body.segment);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
+        forceRefresh: true,
+        segment,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: updated, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to save Broker Market Data API settings.',
       });
     }
   });
