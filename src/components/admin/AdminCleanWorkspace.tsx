@@ -105,6 +105,11 @@ const AdminAutonomousTradingPanel = lazy(() =>
     default: m.AdminAutonomousTradingPanel,
   }))
 );
+const MasterTradingControlPanel = lazy(() =>
+  import('./MasterTradingControlPanel').then((m) => ({
+    default: m.MasterTradingControlPanel,
+  }))
+);
 
 const AdminSectionFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
@@ -182,6 +187,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 }) => {
   const [activeSection, setActiveSection] = useState<AdminNavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [masterControlOpen, setMasterControlOpen] = useState(false);
 
   const [subData, setSubData] = useState<AdminDashboardData | null>(null);
   const [foOverview, setFoOverview] = useState<AdminFOMonitorOverview | null>(null);
@@ -815,6 +821,15 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
               >
                 {isBrokerConnected ? 'API Live' : 'API Off'}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMasterControlOpen(true)}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+            >
+              <Settings size={13} strokeWidth={PB_ICON_STROKE} />
+              <span className="hidden sm:inline">Control Panel</span>
             </button>
 
             <button
@@ -1734,6 +1749,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   compact
                   onNotify={notify}
                   onOpenFullSection={() => handleNavigate('precision-engine')}
+                  onOpenMasterControl={() => setMasterControlOpen(true)}
                 />
               </Suspense>
             </div>
@@ -1805,7 +1821,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           )}
           {activeSection === 'precision-engine' && (
             <Suspense fallback={<AdminSectionFallback />}>
-              <PrecisionTradingPanel isAdmin onNotify={notify} />
+              <PrecisionTradingPanel
+                isAdmin
+                onNotify={notify}
+                onOpenMasterControl={() => setMasterControlOpen(true)}
+              />
             </Suspense>
           )}
           {activeSection === 'directional-momentum' && (
@@ -1877,6 +1897,22 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           })}
         </div>
       </nav>
+
+      {/* Unified Master Trading Control Panel Modal */}
+      {masterControlOpen && (
+        <Suspense fallback={null}>
+          <MasterTradingControlPanel
+            isModal
+            onClose={() => setMasterControlOpen(false)}
+            sessionMode={scannerState?.mode || 'LIVE'}
+            onSetSessionMode={onSetSessionMode}
+            onNotify={notify}
+            onSaved={() => {
+              refreshAll(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Confirmation Dialog for all Sensitive Actions */}
       <AdminConfirmDialog

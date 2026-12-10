@@ -27,6 +27,7 @@ import { precisionTradingEngine } from './server/precisionTradingEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
+import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
@@ -1467,6 +1468,7 @@ async function startServer() {
       '/api/directional-momentum',
       '/api/precision-engine',
       '/api/trading-mode',
+      '/api/system-trading-config',
     ],
     requireActiveSubscriptionOrAdmin
   );
@@ -1487,6 +1489,20 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Failed to read global trading mode.',
+      });
+    }
+  });
+
+  // Read-only persisted Master Trading Control Panel config (active 24/7 even when admin is logged out)
+  app.get('/api/system-trading-config', (_req, res) => {
+    try {
+      const config = systemTradingConfigService.getConfig();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to read system trading configuration.',
       });
     }
   });
@@ -5218,6 +5234,76 @@ async function startServer() {
   });
 
   // ============================================================================
+  // Master Trading Control Panel — Persistent System Trading Config (/api/admin/system-trading-config)
+  // Stored in SQLite system_trading_config table; survives restarts & admin login/logout.
+  // ============================================================================
+  app.get('/api/admin/system-trading-config', requireAdmin, async (_req, res) => {
+    try {
+      const config = systemTradingConfigService.getConfig();
+      const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config,
+        globalTradingModeStatus,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Master Trading Control Panel configuration.',
+      });
+    }
+  });
+
+  app.post('/api/admin/system-trading-config', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updatedConfig = systemTradingConfigService.saveAndApplyAll(body, admin.email);
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'SYSTEM_TRADING_CONFIG_UPDATED',
+        entityType: 'System_Trading_Config',
+        entityId: 'global',
+        details: {
+          version: updatedConfig.version,
+          adx_min_threshold: updatedConfig.adx_min_threshold,
+          breakout_body_atr_multiplier: updatedConfig.breakout_body_atr_multiplier,
+          target_delta_min: updatedConfig.target_delta_min,
+          target_delta_max: updatedConfig.target_delta_max,
+          max_bid_ask_spread_pct: updatedConfig.max_bid_ask_spread_pct,
+          initial_sl_atr_multiplier: updatedConfig.initial_sl_atr_multiplier,
+          partial_book_rr: updatedConfig.partial_book_rr,
+          runner_trail_mode: updatedConfig.runner_trail_mode,
+          time_exit_candles: updatedConfig.time_exit_candles,
+          risk_per_trade_pct: updatedConfig.risk_per_trade_pct,
+          cooldown_after_2_losses_min: updatedConfig.cooldown_after_2_losses_min,
+          daily_profit_lock_trigger_pct: updatedConfig.daily_profit_lock_trigger_pct,
+          daily_profit_lock_protect_pct: updatedConfig.daily_profit_lock_protect_pct,
+          drawdown_mode_enabled: updatedConfig.drawdown_mode_enabled,
+        },
+        ipAddress: req.ip,
+      });
+
+      const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: updatedConfig,
+        globalTradingModeStatus,
+        message: 'All settings saved to database and applied across Paper & Live engines.',
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to save Master Trading Control Panel configuration.',
+      });
+    }
+  });
+
+  // ============================================================================
   // Admin Console Upgraded Precision Auto-Trading Ruleset Config (/api/admin/precision-engine/*)
   // ============================================================================
   app.get('/api/admin/precision-engine/config', requireAdmin, async (req, res) => {
@@ -5728,9 +5814,10 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
-    // Synchronize all trading modules to the single centralized Global Trading Mode on boot
+    // Synchronize all trading modules to the single centralized Global Trading Mode and persisted System Trading Config on boot
     tradingModeService.syncAllEngines('system-boot');
     drawdownTradeSettingsService.ensureSchema();
+    systemTradingConfigService.bootstrapAndSyncAllEngines('system-boot');
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     precisionTradingEngine.startBackgroundScheduler();

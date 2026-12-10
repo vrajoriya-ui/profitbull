@@ -1,0 +1,546 @@
+import { getDb } from './db';
+import { foTradingEngine } from './foTradingEngine';
+import { algoEngine } from './algoEngine';
+import { sensexOptionsEngine } from './sensexOptionsEngine';
+import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
+import { directionalMomentumEngine } from './directionalMomentumEngine';
+import { precisionTradingEngine } from './precisionTradingEngine';
+import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import type { SystemTradingConfig } from '../src/types/scanner';
+
+// ============================================================================
+// DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
+// Persisted in SQLite `system_trading_config` table — survives admin logout & restarts
+// ============================================================================
+
+export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
+  // 1. Entry & Filters
+  require_candle_close_confirmation: true,
+  require_vwap_alignment: true,
+  adx_period: 14,
+  adx_min_threshold: 20,
+  breakout_body_atr_multiplier: 1.2,
+  min_signal_score: 85,
+  volume_surge_multiplier: 1.5,
+  rsi_bullish_min: 58,
+  rsi_bullish_max: 68,
+  rsi_bearish_min: 32,
+  rsi_bearish_max: 42,
+  block_opening_start_ist: '09:15',
+  block_opening_end_ist: '09:30',
+  nse_last_entry_time_ist: '14:45',
+  mcx_last_entry_time_ist: '22:45',
+  auto_square_off_time_ist: '15:15',
+  mcx_square_off_time_ist: '23:15',
+  enabled_segments: {
+    NIFTY: true,
+    BANKNIFTY: true,
+    SENSEX: true,
+    FINNIFTY: true,
+    FO_STOCKS: true,
+    MCX_COMMODITY: true,
+  },
+
+  // 2. Strike & Execution
+  strike_selection_mode: 'ATM_OR_1_ITM',
+  target_delta_min: 0.5,
+  target_delta_max: 0.6,
+  expiry_rollover_to_next_week: true,
+  expiry_rollover_time_ist: '13:00',
+  max_bid_ask_spread_pct: 1.5,
+  order_execution_type: 'LIMIT_WITH_CHASE',
+  limit_chase_tick_offset: 1,
+  limit_chase_max_pct: 0.5,
+  limit_chase_timeout_sec: 2,
+  auto_trading_enabled: true,
+  scanner_enabled: true,
+
+  // 3. Exits & Trailing
+  initial_sl_atr_multiplier: 1.5,
+  breakeven_trigger_rr: 1.0,
+  breakeven_brokerage_buffer_inr: 2.0,
+  partial_book_pct: 50,
+  partial_book_rr: 1.5,
+  runner_trail_mode: 'EMA9_OR_CHANDELIER_1ATR',
+  chandelier_atr_multiplier: 1.0,
+  time_exit_enabled: true,
+  time_exit_candles: 8,
+  time_exit_min_rr: 0.5,
+  trailing_sl_enabled: true,
+
+  // 4. Risk & Capital
+  account_capital_inr: 100000,
+  risk_per_trade_pct: 1.0,
+  max_risk_per_trade_inr: 1000,
+  max_trades_per_day: 3,
+  max_open_positions: 3,
+  max_consecutive_losses: 2,
+  cooldown_after_2_losses_min: 60,
+  daily_max_loss_inr: 1500,
+  daily_profit_lock_trigger_pct: 3.0,
+  daily_profit_lock_protect_pct: 50,
+  no_recovery_averaging: true,
+  drawdown_mode_enabled: false,
+  drawdown_trade_count: 5,
+  drawdown_lot_size: 1,
+
+  // Metadata
+  version: 1,
+  updatedBy: 'system',
+  updatedAt: new Date().toISOString(),
+};
+
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function sanitizeHhmm(val: unknown, fallback: string): string {
+  const s = String(val ?? '').trim();
+  return HHMM_RE.test(s) ? s : fallback;
+}
+
+function clampNum(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+  roundInt = false
+): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return roundInt ? Math.round(clamped) : Number(clamped.toFixed(2));
+}
+
+function sanitizeBool(val: unknown, fallback: boolean): boolean {
+  return typeof val === 'boolean' ? val : fallback;
+}
+
+class SystemTradingConfigService {
+  private schemaReady = false;
+
+  public ensureSchema(): void {
+    if (this.schemaReady) return;
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS system_trading_config (
+        id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    const existing = db
+      .prepare(`SELECT id FROM system_trading_config WHERE id = 'global' LIMIT 1`)
+      .get() as { id: string } | undefined;
+
+    if (!existing) {
+      const nowIso = new Date().toISOString();
+      const seeded: SystemTradingConfig = {
+        ...DEFAULT_SYSTEM_TRADING_CONFIG,
+        updatedAt: nowIso,
+      };
+      // Seed drawdown fields from existing Drawdown_Trade_Settings if already configured
+      try {
+        const dd = drawdownTradeSettingsService.getSettings();
+        seeded.drawdown_mode_enabled = dd.is_enabled;
+        seeded.drawdown_trade_count = dd.drawdown_trade_count;
+        seeded.drawdown_lot_size = dd.drawdown_lot_size;
+      } catch {
+        // Use defaults
+      }
+      db.prepare(
+        `INSERT INTO system_trading_config (id, config_json, version, updated_by, updated_at)
+         VALUES ('global', ?, 1, 'system', ?)`
+      ).run(JSON.stringify(seeded), nowIso);
+    }
+
+    this.schemaReady = true;
+  }
+
+  public getConfig(): SystemTradingConfig {
+    this.ensureSchema();
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT config_json, version, updated_by, updated_at FROM system_trading_config WHERE id = 'global' LIMIT 1`)
+      .get() as
+      | { config_json: string; version: number; updated_by: string; updated_at: string }
+      | undefined;
+
+    if (!row) {
+      return { ...DEFAULT_SYSTEM_TRADING_CONFIG, updatedAt: new Date().toISOString() };
+    }
+
+    try {
+      const parsed = JSON.parse(row.config_json) as Partial<SystemTradingConfig>;
+      return this.mergeAndSanitize(parsed, DEFAULT_SYSTEM_TRADING_CONFIG, {
+        version: Number(row.version || 1),
+        updatedBy: String(row.updated_by || 'system'),
+        updatedAt: String(row.updated_at || new Date().toISOString()),
+      });
+    } catch {
+      return {
+        ...DEFAULT_SYSTEM_TRADING_CONFIG,
+        version: Number(row.version || 1),
+        updatedBy: String(row.updated_by || 'system'),
+        updatedAt: String(row.updated_at || new Date().toISOString()),
+      };
+    }
+  }
+
+  private mergeAndSanitize(
+    patch: Partial<SystemTradingConfig>,
+    base: SystemTradingConfig,
+    meta: { version: number; updatedBy: string; updatedAt: string }
+  ): SystemTradingConfig {
+    const segPatch = (patch.enabled_segments || {}) as Partial<SystemTradingConfig['enabled_segments']>;
+    const deltaMin = clampNum(patch.target_delta_min, 0.25, 0.75, base.target_delta_min);
+    const rawDeltaMax = clampNum(patch.target_delta_max, 0.3, 0.9, base.target_delta_max);
+    const deltaMax = Math.max(deltaMin + 0.05, rawDeltaMax);
+
+    const capital = clampNum(patch.account_capital_inr, 10000, 100000000, base.account_capital_inr, true);
+    const riskPct = clampNum(patch.risk_per_trade_pct, 0.25, 5.0, base.risk_per_trade_pct);
+    const computedRiskInr = Math.round((capital * riskPct) / 100);
+    const maxRiskInr =
+      patch.max_risk_per_trade_inr !== undefined
+        ? clampNum(patch.max_risk_per_trade_inr, 200, 100000, computedRiskInr, true)
+        : computedRiskInr;
+
+    return {
+      // 1. Entry & Filters
+      require_candle_close_confirmation: sanitizeBool(
+        patch.require_candle_close_confirmation,
+        base.require_candle_close_confirmation
+      ),
+      require_vwap_alignment: sanitizeBool(patch.require_vwap_alignment, base.require_vwap_alignment),
+      adx_period: clampNum(patch.adx_period, 7, 30, base.adx_period, true),
+      adx_min_threshold: clampNum(patch.adx_min_threshold, 10, 45, base.adx_min_threshold),
+      breakout_body_atr_multiplier: clampNum(
+        patch.breakout_body_atr_multiplier,
+        0.5,
+        3.0,
+        base.breakout_body_atr_multiplier
+      ),
+      min_signal_score: clampNum(patch.min_signal_score, 50, 100, base.min_signal_score, true),
+      volume_surge_multiplier: clampNum(
+        patch.volume_surge_multiplier,
+        1.0,
+        5.0,
+        base.volume_surge_multiplier
+      ),
+      rsi_bullish_min: clampNum(patch.rsi_bullish_min, 45, 65, base.rsi_bullish_min),
+      rsi_bullish_max: clampNum(patch.rsi_bullish_max, 62, 85, base.rsi_bullish_max),
+      rsi_bearish_min: clampNum(patch.rsi_bearish_min, 15, 40, base.rsi_bearish_min),
+      rsi_bearish_max: clampNum(patch.rsi_bearish_max, 35, 55, base.rsi_bearish_max),
+      block_opening_start_ist: sanitizeHhmm(
+        patch.block_opening_start_ist,
+        base.block_opening_start_ist
+      ),
+      block_opening_end_ist: sanitizeHhmm(patch.block_opening_end_ist, base.block_opening_end_ist),
+      nse_last_entry_time_ist: sanitizeHhmm(
+        patch.nse_last_entry_time_ist,
+        base.nse_last_entry_time_ist
+      ),
+      mcx_last_entry_time_ist: sanitizeHhmm(
+        patch.mcx_last_entry_time_ist,
+        base.mcx_last_entry_time_ist
+      ),
+      auto_square_off_time_ist: sanitizeHhmm(
+        patch.auto_square_off_time_ist,
+        base.auto_square_off_time_ist
+      ),
+      mcx_square_off_time_ist: sanitizeHhmm(
+        patch.mcx_square_off_time_ist,
+        base.mcx_square_off_time_ist
+      ),
+      enabled_segments: {
+        NIFTY: sanitizeBool(segPatch.NIFTY, base.enabled_segments.NIFTY),
+        BANKNIFTY: sanitizeBool(segPatch.BANKNIFTY, base.enabled_segments.BANKNIFTY),
+        SENSEX: sanitizeBool(segPatch.SENSEX, base.enabled_segments.SENSEX),
+        FINNIFTY: sanitizeBool(segPatch.FINNIFTY, base.enabled_segments.FINNIFTY),
+        FO_STOCKS: sanitizeBool(segPatch.FO_STOCKS, base.enabled_segments.FO_STOCKS),
+        MCX_COMMODITY: sanitizeBool(segPatch.MCX_COMMODITY, base.enabled_segments.MCX_COMMODITY),
+      },
+
+      // 2. Strike & Execution
+      strike_selection_mode: 'ATM_OR_1_ITM',
+      target_delta_min: deltaMin,
+      target_delta_max: Number(Math.min(0.9, deltaMax).toFixed(2)),
+      expiry_rollover_to_next_week: sanitizeBool(
+        patch.expiry_rollover_to_next_week,
+        base.expiry_rollover_to_next_week
+      ),
+      expiry_rollover_time_ist: sanitizeHhmm(
+        patch.expiry_rollover_time_ist,
+        base.expiry_rollover_time_ist
+      ),
+      max_bid_ask_spread_pct: clampNum(
+        patch.max_bid_ask_spread_pct,
+        0.2,
+        10.0,
+        base.max_bid_ask_spread_pct
+      ),
+      order_execution_type:
+        patch.order_execution_type === 'MARKET' ? 'MARKET' : 'LIMIT_WITH_CHASE',
+      limit_chase_tick_offset: clampNum(
+        patch.limit_chase_tick_offset,
+        1,
+        5,
+        base.limit_chase_tick_offset,
+        true
+      ),
+      limit_chase_max_pct: clampNum(patch.limit_chase_max_pct, 0.1, 2.0, base.limit_chase_max_pct),
+      limit_chase_timeout_sec: clampNum(
+        patch.limit_chase_timeout_sec,
+        1,
+        10,
+        base.limit_chase_timeout_sec,
+        true
+      ),
+      auto_trading_enabled: sanitizeBool(patch.auto_trading_enabled, base.auto_trading_enabled),
+      scanner_enabled: sanitizeBool(patch.scanner_enabled, base.scanner_enabled),
+
+      // 3. Exits & Trailing
+      initial_sl_atr_multiplier: clampNum(
+        patch.initial_sl_atr_multiplier,
+        0.5,
+        3.5,
+        base.initial_sl_atr_multiplier
+      ),
+      breakeven_trigger_rr: clampNum(patch.breakeven_trigger_rr, 0.5, 2.0, base.breakeven_trigger_rr),
+      breakeven_brokerage_buffer_inr: clampNum(
+        patch.breakeven_brokerage_buffer_inr,
+        0.5,
+        15.0,
+        base.breakeven_brokerage_buffer_inr
+      ),
+      partial_book_pct: clampNum(patch.partial_book_pct, 25, 75, base.partial_book_pct, true),
+      partial_book_rr: clampNum(patch.partial_book_rr, 1.0, 4.0, base.partial_book_rr),
+      runner_trail_mode:
+        patch.runner_trail_mode === '5m_EMA_9' ? '5m_EMA_9' : 'EMA9_OR_CHANDELIER_1ATR',
+      chandelier_atr_multiplier: clampNum(
+        patch.chandelier_atr_multiplier,
+        0.5,
+        3.0,
+        base.chandelier_atr_multiplier
+      ),
+      time_exit_enabled: sanitizeBool(patch.time_exit_enabled, base.time_exit_enabled),
+      time_exit_candles: clampNum(patch.time_exit_candles, 3, 25, base.time_exit_candles, true),
+      time_exit_min_rr: clampNum(patch.time_exit_min_rr, 0.2, 1.5, base.time_exit_min_rr),
+      trailing_sl_enabled: sanitizeBool(patch.trailing_sl_enabled, base.trailing_sl_enabled),
+
+      // 4. Risk & Capital
+      account_capital_inr: capital,
+      risk_per_trade_pct: riskPct,
+      max_risk_per_trade_inr: maxRiskInr,
+      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 15, base.max_trades_per_day, true),
+      max_open_positions: clampNum(patch.max_open_positions, 1, 10, base.max_open_positions, true),
+      max_consecutive_losses: clampNum(
+        patch.max_consecutive_losses,
+        1,
+        5,
+        base.max_consecutive_losses,
+        true
+      ),
+      cooldown_after_2_losses_min: clampNum(
+        patch.cooldown_after_2_losses_min,
+        5,
+        240,
+        base.cooldown_after_2_losses_min,
+        true
+      ),
+      daily_max_loss_inr: clampNum(patch.daily_max_loss_inr, 300, 500000, base.daily_max_loss_inr, true),
+      daily_profit_lock_trigger_pct: clampNum(
+        patch.daily_profit_lock_trigger_pct,
+        0.5,
+        20.0,
+        base.daily_profit_lock_trigger_pct
+      ),
+      daily_profit_lock_protect_pct: clampNum(
+        patch.daily_profit_lock_protect_pct,
+        20,
+        90,
+        base.daily_profit_lock_protect_pct,
+        true
+      ),
+      no_recovery_averaging: sanitizeBool(patch.no_recovery_averaging, base.no_recovery_averaging),
+      drawdown_mode_enabled: sanitizeBool(patch.drawdown_mode_enabled, base.drawdown_mode_enabled),
+      drawdown_trade_count: clampNum(
+        patch.drawdown_trade_count,
+        1,
+        50,
+        base.drawdown_trade_count,
+        true
+      ),
+      drawdown_lot_size: clampNum(patch.drawdown_lot_size, 1, 100, base.drawdown_lot_size, true),
+
+      version: meta.version,
+      updatedBy: meta.updatedBy,
+      updatedAt: meta.updatedAt,
+    };
+  }
+
+  /**
+   * Saves the unified Master Trading Control Panel config to SQLite `system_trading_config`
+   * and immediately propagates it across ALL active Paper and Live trading engines.
+   */
+  public saveAndApplyAll(
+    patch: Partial<SystemTradingConfig>,
+    actorEmail: string
+  ): SystemTradingConfig {
+    this.ensureSchema();
+    const cur = this.getConfig();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(cur.version || 0) + 1;
+    const cleanActor = String(actorEmail || 'admin').slice(0, 120);
+
+    const next = this.mergeAndSanitize(patch, cur, {
+      version: nextVersion,
+      updatedBy: cleanActor,
+      updatedAt: nowIso,
+    });
+
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO system_trading_config (id, config_json, version, updated_by, updated_at)
+       VALUES ('global', ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         config_json = excluded.config_json,
+         version = excluded.version,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).run(JSON.stringify(next), next.version, next.updatedBy, next.updatedAt);
+
+    this.syncAllEngines(next, cleanActor);
+    return next;
+  }
+
+  /**
+   * Propagates the persistent DB config to every active Paper and Live engine.
+   * Called both on server boot AND immediately upon saving in the Master Control Panel.
+   */
+  public syncAllEngines(cfg: SystemTradingConfig, actorEmail = 'system'): void {
+    const dailyProfitTriggerInr = Math.round(
+      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
+    );
+    const dailyProfitFloorInr = Math.round(
+      (dailyProfitTriggerInr * cfg.daily_profit_lock_protect_pct) / 100
+    );
+
+    // 1. Sync Upgraded Precision Engine
+    try {
+      precisionTradingEngine.applySystemTradingConfig(cfg, actorEmail);
+    } catch {
+      // Non-fatal
+    }
+
+    // 2. Sync F&O Trading Engine
+    try {
+      foTradingEngine.updateStrategyConfig(
+        {
+          isAutoEnabled: cfg.auto_trading_enabled,
+          scannerEnabled: cfg.scanner_enabled,
+          trailingSlEnabled: cfg.trailing_sl_enabled,
+          riskAmountPerTradeInr: cfg.max_risk_per_trade_inr,
+          dailyLossLimitInr: cfg.daily_max_loss_inr,
+          dailyProfitTargetInr: dailyProfitTriggerInr,
+          maxNormalTrades: cfg.max_trades_per_day,
+          maxOpenPositions: cfg.max_open_positions,
+          noRecoveryAveraging: cfg.no_recovery_averaging,
+          squareOffTime: cfg.auto_square_off_time_ist,
+          instruments: {
+            NIFTY: cfg.enabled_segments.NIFTY,
+            BANKNIFTY: cfg.enabled_segments.BANKNIFTY,
+            FO_STOCKS: cfg.enabled_segments.FO_STOCKS,
+            COMMODITY: cfg.enabled_segments.MCX_COMMODITY,
+          },
+        },
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    // 3. Sync Algo Engine
+    try {
+      algoEngine.setAlgoEnabled(cfg.auto_trading_enabled);
+      algoEngine.updateRiskSettings({
+        maxOpenPositions: cfg.max_open_positions,
+        trailingStopLossEnabled: cfg.trailing_sl_enabled,
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    // 4. Sync SENSEX Options Engine
+    try {
+      sensexOptionsEngine.updateConfig(
+        {
+          enabled: cfg.auto_trading_enabled && cfg.enabled_segments.SENSEX,
+          riskPerTradeInr: cfg.max_risk_per_trade_inr,
+          trailingStopLossEnabled: cfg.trailing_sl_enabled,
+          maxDailyLossInr: cfg.daily_max_loss_inr,
+        },
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    // 5. Sync High Volume Options Engine
+    try {
+      highVolumeOptionsEngine.updateConfig(
+        {
+          autoExecuteEnabled: cfg.auto_trading_enabled,
+          maxOpenPositions: cfg.max_open_positions,
+          maxDailyTrades: cfg.max_trades_per_day,
+          maxSpreadPercent: cfg.max_bid_ask_spread_pct,
+        },
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    // 6. Sync Directional Momentum Engine
+    try {
+      directionalMomentumEngine.updateConfig(
+        {
+          autoExecuteEnabled: cfg.auto_trading_enabled,
+          maxOpenPositions: cfg.max_open_positions,
+          maxDailyTrades: cfg.max_trades_per_day,
+          maxSpreadPercent: cfg.max_bid_ask_spread_pct,
+          minVolumeSurgeRatio: cfg.volume_surge_multiplier,
+          bullishRsiMin: cfg.rsi_bullish_min,
+          bearishRsiMax: cfg.rsi_bearish_max,
+        },
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    // 7. Sync Drawdown Trade Settings
+    try {
+      drawdownTradeSettingsService.updateSettings({
+        is_enabled: cfg.drawdown_mode_enabled,
+        drawdown_trade_count: cfg.drawdown_trade_count,
+        drawdown_lot_size: cfg.drawdown_lot_size,
+        actorEmail,
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    // Keep lint/unused happy
+    void dailyProfitFloorInr;
+  }
+
+  public bootstrapAndSyncAllEngines(actorEmail = 'system-boot'): SystemTradingConfig {
+    const cfg = this.getConfig();
+    this.syncAllEngines(cfg, actorEmail);
+    return cfg;
+  }
+}
+
+export const systemTradingConfigService = new SystemTradingConfigService();

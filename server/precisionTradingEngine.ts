@@ -20,10 +20,11 @@ import type {
   PrecisionTradePosition,
   PrecisionTradingConfig,
   PrecisionTradingMode,
+  SystemTradingConfig,
 } from '../src/types/scanner';
 
 // ============================================================================
-// CONSTANTS & DEFAULT HIGH-PRECISION RULESET CONFIGURATION
+// CONSTANTS & FINE-TUNED PROFIT EFFICIENCY RULESET DEFAULTS
 // ============================================================================
 
 export const DEFAULT_PRECISION_CONFIG: PrecisionTradingConfig = {
@@ -32,28 +33,51 @@ export const DEFAULT_PRECISION_CONFIG: PrecisionTradingConfig = {
   max_trades_per_day: 3,
   max_consecutive_losses: 2,
   max_risk_per_trade_inr: 1000,
+  account_capital_inr: 100000,
+  risk_per_trade_pct: 1.0,
   daily_max_loss_inr: 1500,
-  daily_profit_lock_trigger_inr: 2500,
-  daily_profit_floor_inr: 1800,
+  daily_profit_lock_trigger_inr: 3000, // +3% of ₹1,00,000
+  daily_profit_floor_inr: 1500, // 50% of peak intraday profit once > +3%
+  daily_profit_lock_trigger_pct: 3.0,
+  daily_profit_lock_protect_pct: 50,
   cooldown_minutes_after_sl: 30,
+  cooldown_after_2_losses_min: 60,
   min_signal_score: 85,
-  adx_min_threshold: 25,
+  adx_min_threshold: 20, // Fine-tuned: 14-period ADX > 20
+  breakout_body_atr_multiplier: 1.2, // Fine-tuned: breakout candle body >= 1.2x ATR(14)
+  require_candle_close_confirmation: true,
+  require_vwap_alignment: true,
   rsi_bullish_min: 58,
   rsi_bullish_max: 68,
   rsi_bearish_min: 32,
   rsi_bearish_max: 42,
   volume_surge_multiplier: 1.5,
   max_bid_ask_spread: 1.5,
-  sl_atr_multiplier: 1.2,
-  breakeven_plus_inr: 2,
-  partial_book_50pct_at_rr: 2.0,
-  trail_remaining_with: '5m_EMA_9',
-  morning_session_start: '09:35',
-  morning_session_end: '11:45',
-  afternoon_session_start: '13:30',
-  afternoon_session_end: '15:00',
+  max_bid_ask_spread_pct: 1.5, // Fine-tuned: reject if bid-ask spread > 1.5%
+  target_delta_min: 0.5, // Fine-tuned: ATM or 1-strike ITM (Delta 0.50-0.60)
+  target_delta_max: 0.6,
+  expiry_rollover_time_ist: '13:00', // Fine-tuned: switch to next-week expiry after 13:00 IST on expiry days
+  expiry_rollover_to_next_week: true,
+  order_execution_type: 'LIMIT_WITH_CHASE', // Best Bid + 1 tick, max 0.5% chase for 2s
+  limit_chase_tick_offset: 1,
+  limit_chase_max_pct: 0.5,
+  limit_chase_timeout_sec: 2,
+  sl_atr_multiplier: 1.5, // Fine-tuned: Initial SL at 1.5x ATR(14)
+  breakeven_plus_inr: 2.0, // Breakeven + brokerage/taxes at 1:1 R:R
+  partial_book_50pct_at_rr: 1.5, // Fine-tuned: Book 50% quantity at 1:1.5 R:R
+  trail_remaining_with: 'EMA9_OR_CHANDELIER_1ATR', // 9-EMA candle-close or 1.0x ATR Chandelier stop
+  chandelier_atr_multiplier: 1.0,
+  time_exit_enabled: true,
+  time_exit_candles: 8, // Exit if trade does not reach +0.5R within 8 candles
+  time_exit_min_rr: 0.5,
+  morning_session_start: '09:30', // Fine-tuned: Block 09:15-09:30 IST
+  morning_session_end: '14:45',
+  afternoon_session_start: '13:00',
+  afternoon_session_end: '14:45', // Fine-tuned: Block after 14:45 IST (NSE)
+  nse_last_entry_time_ist: '14:45',
+  mcx_last_entry_time_ist: '22:45', // Fine-tuned: Block after 22:45 IST (MCX)
   auto_square_off_time: '15:15',
-  expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY',
+  expiry_afternoon_strike_mode: 'NEXT_WEEK_EXPIRY',
   updatedBy: 'system',
   updatedAt: new Date().toISOString(),
 };
@@ -111,14 +135,15 @@ export interface PrecisionActor {
 
 const CANDLE_CACHE_TTL_MS = 25_000;
 const TICK_INTERVAL_MS = 12_000;
+const TICK_SIZE = 0.05;
 
 // ============================================================================
 // PURE UTILITY & TECHNICAL INDICATOR FUNCTIONS (EXPORTED FOR VERIFICATION)
 // ============================================================================
 
 export function roundToTick(price: number): number {
-  if (!Number.isFinite(price) || price <= 0) return 0.05;
-  return Math.max(0.05, Number((Math.round(price * 20) / 20).toFixed(2)));
+  if (!Number.isFinite(price) || price <= 0) return TICK_SIZE;
+  return Math.max(TICK_SIZE, Number((Math.round(price * 20) / 20).toFixed(2)));
 }
 
 export function getIstDateMeta(now = new Date()): {
@@ -163,113 +188,176 @@ function parseHhMmToMinutes(hhmm: string, fallbackMinutes: number): number {
   return h * 60 + min;
 }
 
+/**
+ * Fine-tuned IST Trading Window Gate:
+ * - Blocks opening volatility between 09:15 and 09:30 IST.
+ * - Allows NSE/BSE entries from 09:30 to 14:45 IST (blocks after 14:45 IST).
+ * - Allows MCX entries from 09:30 to 22:45 IST (blocks after 22:45 IST).
+ * - Flags expiry-day rollover window after 13:00 IST to switch to next-week expiry.
+ * - Triggers mandatory NSE intraday square-off at 15:15 IST.
+ */
 export function getPrecisionSessionWindow(
   cfg: PrecisionTradingConfig = DEFAULT_PRECISION_CONFIG,
-  now = new Date()
+  now = new Date(),
+  segment: 'NSE' | 'MCX' = 'NSE'
 ): PrecisionSessionWindowStatus {
   const ist = getIstDateMeta(now);
   const marketOpenMin = 9 * 60 + 15;
-  const marketCloseMin = 15 * 60 + 30;
-  const morningStart = parseHhMmToMinutes(cfg.morning_session_start, 9 * 60 + 35);
-  const morningEnd = parseHhMmToMinutes(cfg.morning_session_end, 11 * 60 + 45);
-  const afternoonStart = parseHhMmToMinutes(cfg.afternoon_session_start, 13 * 60 + 30);
-  const afternoonEnd = parseHhMmToMinutes(cfg.afternoon_session_end, 15 * 60);
+  const nseCloseMin = 15 * 60 + 30;
+  const mcxCloseMin = 23 * 60 + 30;
+  const openingEndMin = parseHhMmToMinutes(cfg.morning_session_start, 9 * 60 + 30);
+  const nseLastEntryMin = parseHhMmToMinutes(cfg.nse_last_entry_time_ist, 14 * 60 + 45);
+  const mcxLastEntryMin = parseHhMmToMinutes(cfg.mcx_last_entry_time_ist, 22 * 60 + 45);
+  const expiryRolloverMin = parseHhMmToMinutes(cfg.expiry_rollover_time_ist, 13 * 60);
   const squareOffMin = parseHhMmToMinutes(cfg.auto_square_off_time, 15 * 60 + 15);
 
-  const strikeRuleAfternoon =
-    ist.minutesOfDay >= afternoonStart
-      ? 'Expiry Afternoon: 2-Step ITM Only (Normal Days: ATM / 1-Step ITM)'
-      : 'Normal Session: ATM or 1-Step ITM Only';
+  const isExpiryRolloverWindow = ist.isWeekday && ist.minutesOfDay >= expiryRolloverMin;
+  const mcxEntriesAllowed =
+    ist.isWeekday && ist.minutesOfDay >= openingEndMin && ist.minutesOfDay <= mcxLastEntryMin;
 
-  if (!ist.isWeekday || ist.minutesOfDay < marketOpenMin || ist.minutesOfDay > marketCloseMin) {
+  if (segment === 'MCX') {
+    if (!ist.isWeekday || ist.minutesOfDay < 9 * 60 || ist.minutesOfDay > mcxCloseMin) {
+      return {
+        code: 'MARKET_CLOSED',
+        label: 'MCX Market Closed',
+        entriesAllowed: false,
+        shouldSquareOff: false,
+        isAfternoonSession: false,
+        isExpiryRolloverWindow,
+        mcxEntriesAllowed: false,
+        istTime: ist.timeStr,
+        istDate: ist.dateStr,
+        activeWindowLabel: `MCX 09:30–${cfg.mcx_last_entry_time_ist} IST`,
+        strikeRuleLabel: 'ATM / 1-Strike ITM (Delta 0.50–0.60)',
+        reason: 'Outside MCX trading hours (Mon–Fri 09:00–23:30 IST).',
+      };
+    }
+    if (ist.minutesOfDay >= marketOpenMin && ist.minutesOfDay < openingEndMin) {
+      return {
+        code: 'OPENING_VOLATILITY_BLOCKED',
+        label: 'Opening Volatility Blocked (09:15–09:30)',
+        entriesAllowed: false,
+        shouldSquareOff: false,
+        isAfternoonSession: false,
+        isExpiryRolloverWindow: false,
+        mcxEntriesAllowed: false,
+        istTime: ist.timeStr,
+        istDate: ist.dateStr,
+        activeWindowLabel: `Opens ${cfg.morning_session_start} IST`,
+        strikeRuleLabel: 'Blocked (09:15–09:30 IST)',
+        reason: `New entries blocked during opening volatility (09:15–${cfg.morning_session_start} IST).`,
+      };
+    }
+    if (ist.minutesOfDay > mcxLastEntryMin) {
+      return {
+        code: 'SQUARE_OFF_CUTOFF',
+        label: `MCX Cutoff (${cfg.mcx_last_entry_time_ist} IST)`,
+        entriesAllowed: false,
+        shouldSquareOff: ist.minutesOfDay >= 23 * 60 + 15,
+        isAfternoonSession: true,
+        isExpiryRolloverWindow,
+        mcxEntriesAllowed: false,
+        istTime: ist.timeStr,
+        istDate: ist.dateStr,
+        activeWindowLabel: `MCX Cutoff @ ${cfg.mcx_last_entry_time_ist} IST`,
+        strikeRuleLabel: 'No New MCX Entries After 22:45 IST',
+        reason: `MCX new entries blocked after ${cfg.mcx_last_entry_time_ist} IST.`,
+      };
+    }
+    return {
+      code: 'AFTERNOON_ACTIVE',
+      label: 'MCX Session Active',
+      entriesAllowed: true,
+      shouldSquareOff: false,
+      isAfternoonSession: ist.minutesOfDay >= expiryRolloverMin,
+      isExpiryRolloverWindow,
+      mcxEntriesAllowed: true,
+      istTime: ist.timeStr,
+      istDate: ist.dateStr,
+      activeWindowLabel: `MCX 09:30–${cfg.mcx_last_entry_time_ist} IST`,
+      strikeRuleLabel: 'ATM / 1-Strike ITM (Delta 0.50–0.60)',
+      reason: `Active MCX trading window until ${cfg.mcx_last_entry_time_ist} IST.`,
+    };
+  }
+
+  // NSE / BSE Intraday Session
+  const strikeRuleLabel = isExpiryRolloverWindow
+    ? `ATM / 1-ITM (Δ 0.50–0.60) · Expiry > ${cfg.expiry_rollover_time_ist}: Next-Week`
+    : 'ATM / 1-Strike ITM (Delta 0.50–0.60)';
+
+  if (!ist.isWeekday || ist.minutesOfDay < marketOpenMin || ist.minutesOfDay > nseCloseMin) {
     return {
       code: 'MARKET_CLOSED',
       label: 'Market Closed',
       entriesAllowed: false,
       shouldSquareOff: false,
       isAfternoonSession: false,
+      isExpiryRolloverWindow: false,
+      mcxEntriesAllowed,
       istTime: ist.timeStr,
       istDate: ist.dateStr,
-      activeWindowLabel: `${cfg.morning_session_start}–${cfg.morning_session_end} & ${cfg.afternoon_session_start}–${cfg.afternoon_session_end} IST`,
-      strikeRuleLabel: 'ATM / 1-Step ITM (Expiry PM: 2-Step ITM Only)',
+      activeWindowLabel: `NSE ${cfg.morning_session_start}–${cfg.nse_last_entry_time_ist} · MCX ≤${cfg.mcx_last_entry_time_ist}`,
+      strikeRuleLabel,
       reason: 'Outside NSE/BSE intraday trading hours (Mon–Fri 09:15–15:30 IST).',
     };
   }
 
-  if (ist.minutesOfDay < morningStart) {
+  if (ist.minutesOfDay < openingEndMin) {
     return {
       code: 'OPENING_VOLATILITY_BLOCKED',
-      label: 'Opening Volatility Blocked',
+      label: `Opening Blocked (09:15–${cfg.morning_session_start})`,
       entriesAllowed: false,
       shouldSquareOff: false,
       isAfternoonSession: false,
+      isExpiryRolloverWindow: false,
+      mcxEntriesAllowed: false,
       istTime: ist.timeStr,
       istDate: ist.dateStr,
-      activeWindowLabel: `Morning opens ${cfg.morning_session_start} IST`,
-      strikeRuleLabel: strikeRuleAfternoon,
-      reason: `Opening volatility filter active (09:15–${cfg.morning_session_start} IST). Waiting for institutional structure.`,
+      activeWindowLabel: `Entries open ${cfg.morning_session_start} IST`,
+      strikeRuleLabel,
+      reason: `Opening volatility filter active (09:15–${cfg.morning_session_start} IST). New entries blocked.`,
     };
   }
 
-  if (ist.minutesOfDay >= morningStart && ist.minutesOfDay <= morningEnd) {
+  if (ist.minutesOfDay <= nseLastEntryMin) {
+    const isAfternoon = ist.minutesOfDay >= expiryRolloverMin;
     return {
-      code: 'MORNING_ACTIVE',
-      label: 'Morning Session Active',
+      code: isAfternoon ? 'AFTERNOON_ACTIVE' : 'MORNING_ACTIVE',
+      label: isAfternoon ? 'Afternoon Session Active' : 'Morning Session Active',
       entriesAllowed: true,
       shouldSquareOff: false,
-      isAfternoonSession: false,
+      isAfternoonSession: isAfternoon,
+      isExpiryRolloverWindow,
+      mcxEntriesAllowed,
       istTime: ist.timeStr,
       istDate: ist.dateStr,
-      activeWindowLabel: `Morning ${cfg.morning_session_start}–${cfg.morning_session_end} IST`,
-      strikeRuleLabel: 'ATM or 1-Step ITM Only',
-      reason: `Active Morning Trading Window (${cfg.morning_session_start}–${cfg.morning_session_end} IST).`,
-    };
-  }
-
-  if (ist.minutesOfDay > morningEnd && ist.minutesOfDay < afternoonStart) {
-    return {
-      code: 'MIDDAY_THETA_BLOCKED',
-      label: 'Midday Theta-Decay Blocked',
-      entriesAllowed: false,
-      shouldSquareOff: false,
-      isAfternoonSession: false,
-      istTime: ist.timeStr,
-      istDate: ist.dateStr,
-      activeWindowLabel: `Resumes ${cfg.afternoon_session_start} IST`,
-      strikeRuleLabel: 'Blocked (Midday Chop / Theta Decay)',
-      reason: `Midday theta-decay zone (${cfg.morning_session_end}–${cfg.afternoon_session_start} IST). New entries strictly blocked.`,
-    };
-  }
-
-  if (ist.minutesOfDay >= afternoonStart && ist.minutesOfDay <= afternoonEnd) {
-    return {
-      code: 'AFTERNOON_ACTIVE',
-      label: 'Afternoon Session Active',
-      entriesAllowed: true,
-      shouldSquareOff: false,
-      isAfternoonSession: true,
-      istTime: ist.timeStr,
-      istDate: ist.dateStr,
-      activeWindowLabel: `Afternoon ${cfg.afternoon_session_start}–${cfg.afternoon_session_end} IST`,
-      strikeRuleLabel: strikeRuleAfternoon,
-      reason: `Active Afternoon Trading Window (${cfg.afternoon_session_start}–${cfg.afternoon_session_end} IST).`,
+      activeWindowLabel: `NSE ${cfg.morning_session_start}–${cfg.nse_last_entry_time_ist} IST`,
+      strikeRuleLabel,
+      reason: isAfternoon
+        ? `Active NSE Afternoon Window (cutoff ${cfg.nse_last_entry_time_ist} IST; expiry days roll to next-week after ${cfg.expiry_rollover_time_ist} IST).`
+        : `Active NSE Morning Window (${cfg.morning_session_start}–${cfg.nse_last_entry_time_ist} IST).`,
     };
   }
 
   return {
     code: 'SQUARE_OFF_CUTOFF',
-    label: ist.minutesOfDay >= squareOffMin ? 'Auto Square-Off Active (15:15)' : 'Entry Cutoff (15:00)',
+    label:
+      ist.minutesOfDay >= squareOffMin
+        ? `Auto Square-Off (${cfg.auto_square_off_time} IST)`
+        : `NSE Entry Cutoff (${cfg.nse_last_entry_time_ist} IST)`,
     entriesAllowed: false,
     shouldSquareOff: ist.minutesOfDay >= squareOffMin,
     isAfternoonSession: true,
+    isExpiryRolloverWindow,
+    mcxEntriesAllowed,
     istTime: ist.timeStr,
     istDate: ist.dateStr,
     activeWindowLabel: `Auto Square-Off @ ${cfg.auto_square_off_time} IST`,
-    strikeRuleLabel: 'No New Entries (Square-Off Window)',
+    strikeRuleLabel: 'No New NSE Entries After 14:45 IST',
     reason:
       ist.minutesOfDay >= squareOffMin
         ? `Force-closing all open intraday positions at ${cfg.auto_square_off_time} IST.`
-        : `New entries stopped after ${cfg.afternoon_session_end} IST; open positions square off at ${cfg.auto_square_off_time} IST.`,
+        : `New NSE entries strictly blocked after ${cfg.nse_last_entry_time_ist} IST; open positions square off at ${cfg.auto_square_off_time} IST.`,
   };
 }
 
@@ -321,7 +409,6 @@ export function computeEmaSeries(values: number[], period: number): number[] {
 
 export function computeIntradayVwap(candles: LiveCandle[]): number {
   if (!candles.length) return 0;
-  // Anchor VWAP to the latest trading date in IST present in the candle array
   const latestIstDate = getIstDateMeta(new Date(candles[candles.length - 1].timestamp)).dateStr;
   const sessionBars = candles.filter(
     (c) => getIstDateMeta(new Date(c.timestamp)).dateStr === latestIstDate
@@ -563,9 +650,74 @@ export function computeVolumeRatio10(candles5m: LiveCandle[]): {
 }
 
 /**
- * Checks if an option expiry string (e.g. "27-Mar-2025", "2025-03-27", "27MAR2025") matches today's IST date.
+ * Estimates absolute option Delta (0.05 – 0.95) for ATM / ITM / OTM strikes
+ * so the engine strictly targets Delta 0.50–0.60 (ATM or 1-strike ITM).
  */
-export function isExpiryTodayIst(expiryDateStr: string | null | undefined, istDateStr: string): boolean {
+export function estimateOptionDelta(
+  spotPrice: number,
+  strikePrice: number,
+  strikeStep: number,
+  optionType: 'CE' | 'PE'
+): number {
+  if (spotPrice <= 0 || strikeStep <= 0) return 0.52;
+  const stepsItm =
+    optionType === 'CE'
+      ? (spotPrice - strikePrice) / strikeStep
+      : (strikePrice - spotPrice) / strikeStep;
+  // Smooth logistic approximation around ATM (~0.52), 1-step ITM (~0.59), 2-step ITM (~0.68), 1-step OTM (~0.42)
+  const raw = 1 / (1 + Math.exp(-(stepsItm * 0.34 + 0.08)));
+  return Number(Math.max(0.05, Math.min(0.95, raw)).toFixed(2));
+}
+
+/**
+ * Computes Limit-with-Chase entry quote:
+ * - Initial limit price = Best Bid + 1 tick (₹0.05)
+ * - Max chase cap = initial limit * (1 + maxChasePct / 100) (max 0.5%)
+ */
+export function computeLimitWithChaseQuote(params: {
+  bidPrice: number;
+  askPrice: number;
+  ltp: number;
+  tickOffset: number;
+  maxChasePct: number;
+}): {
+  initialLimitPrice: number;
+  maxChasePrice: number;
+  expectedFillPrice: number;
+  spreadPct: number;
+} {
+  const ltp = roundToTick(params.ltp);
+  const bid = params.bidPrice > 0 ? roundToTick(params.bidPrice) : roundToTick(ltp - TICK_SIZE);
+  const ask = params.askPrice > 0 ? roundToTick(params.askPrice) : roundToTick(ltp + TICK_SIZE);
+  const ticks = Math.max(1, Math.round(params.tickOffset || 1));
+  const maxChasePct = Math.max(0.1, Number(params.maxChasePct || 0.5));
+  const initialLimitPrice = roundToTick(bid + ticks * TICK_SIZE);
+  const maxChasePrice = roundToTick(initialLimitPrice * (1 + maxChasePct / 100));
+  const expectedFillPrice = roundToTick(Math.min(ask, maxChasePrice));
+  const spreadPct = ltp > 0 ? Number((((ask - bid) / ltp) * 100).toFixed(2)) : 99;
+  return { initialLimitPrice, maxChasePrice, expectedFillPrice, spreadPct };
+}
+
+/**
+ * Estimates round-trip brokerage + STT + exchange/SEBI/GST charges per option unit
+ * so Breakeven SL at 1:1 R:R genuinely covers brokerage & statutory taxes.
+ */
+export function estimateBrokerageBufferPerUnit(
+  entryPremium: number,
+  quantity: number,
+  configuredMinInr = 2.0
+): number {
+  const flatBrokerage = 40; // ₹20 buy + ₹20 sell
+  const turnover = entryPremium * Math.max(1, quantity) * 2;
+  const statutoryTaxes = turnover * 0.0012; // STT + Exchange + GST + Stamp
+  const perUnit = (flatBrokerage + statutoryTaxes) / Math.max(1, quantity);
+  return roundToTick(Math.max(configuredMinInr, perUnit));
+}
+
+export function isExpiryTodayIst(
+  expiryDateStr: string | null | undefined,
+  istDateStr: string
+): boolean {
   if (!expiryDateStr) return false;
   const raw = String(expiryDateStr).trim().toUpperCase();
   if (!raw) return false;
@@ -586,7 +738,6 @@ export function isExpiryTodayIst(expiryDateStr: string | null | undefined, istDa
     DEC: '12',
   };
 
-  // Match DD-MMM-YYYY or DDMMMYYYY or DD MMM YYYY
   const m = raw.match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{2,4})$/);
   if (m) {
     const dd = m[1].padStart(2, '0');
@@ -600,15 +751,19 @@ export function isExpiryTodayIst(expiryDateStr: string | null | undefined, istDa
 }
 
 /**
- * Auto-calculates lot size so maximum SL loss never exceeds max_risk_per_trade_inr (₹1,000),
- * with a 1-lot minimum and SL-points cap if even 1 lot would exceed the risk cap.
+ * Dynamic ATR-based lot sizing (risk % per trade):
+ * - Computes risk budget from account_capital_inr * (risk_per_trade_pct / 100), bounded by max_risk_per_trade_inr
+ * - Sets initial SL at 1.5x ATR(14) translated via option delta
+ * - Sizes lots so total SL risk stays within budget (minimum 1 lot)
  */
-export function computeRiskCappedSizing(params: {
+export function computeDynamicAtrSizing(params: {
   entryPremium: number;
   atr14Underlying: number;
-  approxDelta: number;
+  optionDelta: number;
   slAtrMultiplier: number;
   lotSize: number;
+  accountCapitalInr: number;
+  riskPerTradePct: number;
   maxRiskInr: number;
 }): {
   lots: number;
@@ -616,28 +771,36 @@ export function computeRiskCappedSizing(params: {
   initialStopLoss: number;
   initialRiskPerUnit: number;
   maxRiskInr: number;
+  riskBudgetInr: number;
 } {
   const entry = roundToTick(params.entryPremium);
   const lotSize = Math.max(1, Math.round(params.lotSize));
-  const maxRiskInr = Math.max(100, Number(params.maxRiskInr) || 1000);
+  const pctBudget = Math.max(
+    200,
+    (Math.max(10000, Number(params.accountCapitalInr) || 100000) *
+      Math.max(0.25, Number(params.riskPerTradePct) || 1.0)) /
+      100
+  );
+  const riskBudgetInr = Math.min(pctBudget, Math.max(200, Number(params.maxRiskInr) || pctBudget));
 
-  // Translate 1.2x ATR(14) on underlying into option premium risk using delta
+  // Initial SL at 1.5x ATR(14) translated into option premium via delta
   const rawAtrRiskPoints =
     params.atr14Underlying > 0
-      ? params.atr14Underlying * params.slAtrMultiplier * Math.max(0.35, Math.min(0.85, params.approxDelta))
-      : Math.max(4, entry * 0.12);
+      ? params.atr14Underlying *
+        Math.max(0.5, params.slAtrMultiplier || 1.5) *
+        Math.max(0.45, Math.min(0.75, params.optionDelta))
+      : Math.max(5, entry * 0.14);
 
-  // Clamp option SL risk to reasonable minimum (₹2) and ensure even 1 lot respects ₹1,000 cap
-  const maxRiskPerUnitFor1Lot = Math.max(1.5, maxRiskInr / lotSize);
+  const maxRiskPerUnitFor1Lot = Math.max(2.0, riskBudgetInr / lotSize);
   const boundedRiskPerUnit = Math.min(
-    Math.max(2, roundToTick(rawAtrRiskPoints)),
+    Math.max(2.5, roundToTick(rawAtrRiskPoints)),
     roundToTick(maxRiskPerUnitFor1Lot),
-    roundToTick(entry * 0.4)
+    roundToTick(entry * 0.45)
   );
-  const initialStopLoss = roundToTick(Math.max(0.05, entry - boundedRiskPerUnit));
+  const initialStopLoss = roundToTick(Math.max(TICK_SIZE, entry - boundedRiskPerUnit));
   const actualRiskPerUnit = Math.max(0.5, Number((entry - initialStopLoss).toFixed(2)));
   const riskPerLot = actualRiskPerUnit * lotSize;
-  const lots = Math.max(1, Math.floor(maxRiskInr / Math.max(1, riskPerLot)));
+  const lots = Math.max(1, Math.floor(riskBudgetInr / Math.max(1, riskPerLot)));
   const quantity = lots * lotSize;
 
   return {
@@ -646,6 +809,7 @@ export function computeRiskCappedSizing(params: {
     initialStopLoss,
     initialRiskPerUnit: actualRiskPerUnit,
     maxRiskInr: Number((actualRiskPerUnit * quantity).toFixed(2)),
+    riskBudgetInr: Number(riskBudgetInr.toFixed(2)),
   };
 }
 
@@ -664,7 +828,6 @@ export function computePartialBookingLots(
   const cleanLots = Math.max(1, Math.floor(remainingLots));
   const cleanLotSize = Math.max(1, Math.floor(lotSize));
   if (cleanLots < 2) {
-    // 1-lot position cannot split into fractional lots; retain 1 lot and lock SL to 1:1 profit level
     return {
       partialLots: 0,
       partialQuantity: 0,
@@ -683,7 +846,10 @@ export function computePartialBookingLots(
 }
 
 /**
- * Selects ATM / 1-step ITM on normal days, or strictly 2-step ITM on Expiry Day afternoons (>= 13:30 IST).
+ * Fine-tuned Strike Selection:
+ * - Auto-selects ATM or 1-strike ITM targeting Delta 0.50–0.60.
+ * - On expiry days after 13:00 IST, switches to next-week expiry when available.
+ * - Computes percentage Bid-Ask spread (rejects > 1.5%) and Limit-with-Chase entry quote (Best Bid + 1 tick, max 0.5%).
  */
 export function selectPrecisionOptionStrike(params: {
   item: PrecisionUniverseItem;
@@ -691,12 +857,21 @@ export function selectPrecisionOptionStrike(params: {
   optionType: 'CE' | 'PE';
   optionChain: NseOptionChainSnapshot | null;
   istDateStr: string;
-  isAfternoonSession: boolean;
+  isExpiryRolloverWindow: boolean;
   atr14_5m: number;
   cfg: PrecisionTradingConfig;
-  forceExpiryAfternoon?: boolean;
+  forceExpiryRollover?: boolean;
 }): PrecisionStrikeCandidate | null {
-  const { item, spotPrice, optionType, optionChain, istDateStr, isAfternoonSession, atr14_5m, cfg } = params;
+  const {
+    item,
+    spotPrice,
+    optionType,
+    optionChain,
+    istDateStr,
+    isExpiryRolloverWindow,
+    atr14_5m,
+    cfg,
+  } = params;
   if (!optionChain || !optionChain.strikes || optionChain.strikes.length === 0 || spotPrice <= 0) {
     return null;
   }
@@ -704,90 +879,147 @@ export function selectPrecisionOptionStrike(params: {
   const step = item.strikeStep;
   const atmStrike = Math.round(spotPrice / step) * step;
   const itm1Strike = optionType === 'CE' ? atmStrike - step : atmStrike + step;
-  const itm2Strike = optionType === 'CE' ? atmStrike - step * 2 : atmStrike + step * 2;
 
   const isExpiryDay =
-    params.forceExpiryAfternoon === true ||
+    params.forceExpiryRollover === true ||
     isExpiryTodayIst(optionChain.activeExpiry, istDateStr) ||
     (optionChain.expiryDates || []).some((d) => isExpiryTodayIst(d, istDateStr));
 
-  const applyExpiryAfternoon2Itm =
-    (params.forceExpiryAfternoon === true || (isExpiryDay && isAfternoonSession)) &&
-    cfg.expiry_afternoon_strike_mode === '2_STEP_ITM_ONLY';
+  const shouldRollToNextWeek =
+    cfg.expiry_rollover_to_next_week &&
+    (params.forceExpiryRollover === true || (isExpiryDay && isExpiryRolloverWindow));
 
-  const targetDefs: Array<{ strike: number; moneyness: 'ATM' | '1_STEP_ITM' | '2_STEP_ITM'; delta: number }> =
-    applyExpiryAfternoon2Itm
-      ? [{ strike: itm2Strike, moneyness: '2_STEP_ITM', delta: 0.72 }]
-      : [
-          { strike: atmStrike, moneyness: 'ATM', delta: item.approxDeltaAtm },
-          { strike: itm1Strike, moneyness: '1_STEP_ITM', delta: 0.62 },
-        ];
+  // Identify next-week expiry date (first expiry date strictly after today)
+  const nextWeekExpiry =
+    (optionChain.expiryDates || []).find((d) => !isExpiryTodayIst(d, istDateStr)) || null;
+  const targetExpiry = shouldRollToNextWeek && nextWeekExpiry ? nextWeekExpiry : optionChain.activeExpiry || '';
 
-  const matchingRows: Array<{
+  const targetDefs: Array<{ strike: number; moneyness: 'ATM' | '1_STEP_ITM' }> = [
+    { strike: atmStrike, moneyness: 'ATM' },
+    { strike: itm1Strike, moneyness: '1_STEP_ITM' },
+  ];
+
+  const candidates: Array<{
     row: NseOptionChainStrikeData;
-    moneyness: 'ATM' | '1_STEP_ITM' | '2_STEP_ITM';
+    moneyness: 'ATM' | '1_STEP_ITM';
     delta: number;
+    deltaInRange: boolean;
     spreadInr: number;
+    spreadPct: number;
+    limitEntryPrice: number;
+    limitChaseMaxPrice: number;
+    rolledToNextWeekExpiry: boolean;
   }> = [];
 
   for (const def of targetDefs) {
-    const match = optionChain.strikes.find(
+    // Prefer strikes matching targetExpiry (next-week if rolled), else fallback to strike match & tag expiry
+    const exactExpiryMatch = optionChain.strikes.find(
+      (s) =>
+        s.optionType === optionType &&
+        Math.abs(s.strikePrice - def.strike) < 0.01 &&
+        s.ltp > 0 &&
+        (!targetExpiry || s.expiryDate === targetExpiry)
+    );
+    const fallbackMatch = optionChain.strikes.find(
       (s) => s.optionType === optionType && Math.abs(s.strikePrice - def.strike) < 0.01 && s.ltp > 0
     );
+    const match = exactExpiryMatch || fallbackMatch;
     if (!match) continue;
+
+    const delta = estimateOptionDelta(spotPrice, def.strike, step, optionType);
+    const deltaInRange = delta >= cfg.target_delta_min && delta <= cfg.target_delta_max;
     const bid = match.bidPrice > 0 ? match.bidPrice : roundToTick(match.ltp - 0.5);
     const ask = match.askPrice > 0 ? match.askPrice : roundToTick(match.ltp + 0.5);
     const spreadInr = Number(Math.max(0, ask - bid).toFixed(2));
-    matchingRows.push({ row: match, moneyness: def.moneyness, delta: def.delta, spreadInr });
+    const quote = computeLimitWithChaseQuote({
+      bidPrice: bid,
+      askPrice: ask,
+      ltp: match.ltp,
+      tickOffset: cfg.limit_chase_tick_offset,
+      maxChasePct: cfg.limit_chase_max_pct,
+    });
+
+    candidates.push({
+      row: match,
+      moneyness: def.moneyness,
+      delta,
+      deltaInRange,
+      spreadInr,
+      spreadPct: quote.spreadPct,
+      limitEntryPrice: quote.initialLimitPrice,
+      limitChaseMaxPrice: quote.maxChasePrice,
+      rolledToNextWeekExpiry: shouldRollToNextWeek && Boolean(nextWeekExpiry),
+    });
   }
 
-  if (matchingRows.length === 0) return null;
+  if (candidates.length === 0) return null;
 
-  // Prefer strike with spread <= max_bid_ask_spread and highest liquidity (volume + OI)
-  matchingRows.sort((a, b) => {
-    const aSpreadOk = a.spreadInr <= cfg.max_bid_ask_spread ? 1 : 0;
-    const bSpreadOk = b.spreadInr <= cfg.max_bid_ask_spread ? 1 : 0;
+  // Prefer strikes inside Delta 0.50-0.60, spread <= 1.5%, and highest liquidity
+  candidates.sort((a, b) => {
+    const aDeltaOk = a.deltaInRange ? 1 : 0;
+    const bDeltaOk = b.deltaInRange ? 1 : 0;
+    if (aDeltaOk !== bDeltaOk) return bDeltaOk - aDeltaOk;
+    const aSpreadOk = a.spreadPct <= cfg.max_bid_ask_spread_pct ? 1 : 0;
+    const bSpreadOk = b.spreadPct <= cfg.max_bid_ask_spread_pct ? 1 : 0;
     if (aSpreadOk !== bSpreadOk) return bSpreadOk - aSpreadOk;
-    if (a.spreadInr !== b.spreadInr) return a.spreadInr - b.spreadInr;
+    if (a.spreadPct !== b.spreadPct) return a.spreadPct - b.spreadPct;
     return b.row.volume + b.row.openInterest - (a.row.volume + a.row.openInterest);
   });
 
-  const best = matchingRows[0];
-  const lotSize = best.row.lotSize > 0 ? best.row.lotSize : getInstrumentLotSize(item.symbol) || item.defaultLotSize;
-  const sizing = computeRiskCappedSizing({
-    entryPremium: best.row.ltp,
+  const best = candidates[0];
+  const lotSize =
+    best.row.lotSize > 0 ? best.row.lotSize : getInstrumentLotSize(item.symbol) || item.defaultLotSize;
+  const sizing = computeDynamicAtrSizing({
+    entryPremium: best.limitEntryPrice > 0 ? best.limitEntryPrice : best.row.ltp,
     atr14Underlying: atr14_5m,
-    approxDelta: best.delta,
+    optionDelta: best.delta,
     slAtrMultiplier: cfg.sl_atr_multiplier,
     lotSize,
+    accountCapitalInr: cfg.account_capital_inr,
+    riskPerTradePct: cfg.risk_per_trade_pct,
     maxRiskInr: cfg.max_risk_per_trade_inr,
   });
 
+  const entryRef = roundToTick(best.row.ltp);
   const oiChangePct = Number(best.row.pchangeInOpenInterest || 0);
   const oiConfirmed = oiChangePct > 0 || best.row.changeInOpenInterest > 0;
-  const stage1BreakevenTrigger = roundToTick(best.row.ltp + sizing.initialRiskPerUnit);
-  const stage1BreakevenSl = roundToTick(best.row.ltp + cfg.breakeven_plus_inr);
+  const beBuffer = estimateBrokerageBufferPerUnit(entryRef, sizing.quantity, cfg.breakeven_plus_inr);
+  const stage1BreakevenTrigger = roundToTick(entryRef + sizing.initialRiskPerUnit);
+  const stage1BreakevenSl = roundToTick(entryRef + beBuffer);
   const stage2PartialTrigger = roundToTick(
-    best.row.ltp + sizing.initialRiskPerUnit * cfg.partial_book_50pct_at_rr
+    entryRef + sizing.initialRiskPerUnit * cfg.partial_book_50pct_at_rr
   );
-  const stage2SlLevel = stage1BreakevenTrigger; // 1:1 profit level
+  const stage2SlLevel = roundToTick(entryRef + sizing.initialRiskPerUnit * 0.5);
+
+  const effectiveExpiry =
+    best.rolledToNextWeekExpiry && nextWeekExpiry
+      ? nextWeekExpiry
+      : best.row.expiryDate || optionChain.activeExpiry || '';
 
   return {
     symbol: item.symbol,
     exchange: item.exchange,
-    tradingsymbol: best.row.tradingsymbol || `${item.symbol}${best.row.strikePrice}${optionType}`,
+    tradingsymbol: best.rolledToNextWeekExpiry
+      ? `${item.symbol}_${effectiveExpiry.replace(/[^A-Z0-9]/gi, '')}_${best.row.strikePrice}${optionType}`
+      : best.row.tradingsymbol || `${item.symbol}${best.row.strikePrice}${optionType}`,
     symboltoken: best.row.symboltoken || null,
     optionType,
     strikePrice: best.row.strikePrice,
     moneyness: best.moneyness,
-    expiryDate: best.row.expiryDate || optionChain.activeExpiry || '',
+    expiryDate: effectiveExpiry,
     isExpiryDay,
-    isExpiryAfternoonRuleApplied: applyExpiryAfternoon2Itm,
+    isExpiryAfternoonRuleApplied: best.rolledToNextWeekExpiry,
+    rolledToNextWeekExpiry: best.rolledToNextWeekExpiry,
+    estimatedDelta: best.delta,
+    deltaInRange: best.deltaInRange,
     lotSize,
-    ltp: roundToTick(best.row.ltp),
-    bidPrice: roundToTick(best.row.bidPrice > 0 ? best.row.bidPrice : best.row.ltp - best.spreadInr / 2),
-    askPrice: roundToTick(best.row.askPrice > 0 ? best.row.askPrice : best.row.ltp + best.spreadInr / 2),
+    ltp: entryRef,
+    bidPrice: roundToTick(best.row.bidPrice > 0 ? best.row.bidPrice : entryRef - best.spreadInr / 2),
+    askPrice: roundToTick(best.row.askPrice > 0 ? best.row.askPrice : entryRef + best.spreadInr / 2),
     bidAskSpreadInr: best.spreadInr,
+    bidAskSpreadPct: best.spreadPct,
+    limitEntryPrice: best.limitEntryPrice,
+    limitChaseMaxPrice: best.limitChaseMaxPrice,
     volume: Math.max(0, Number(best.row.volume || 0)),
     openInterest: Math.max(0, Number(best.row.openInterest || 0)),
     oiChangePercent: Number(oiChangePct.toFixed(2)),
@@ -826,6 +1058,15 @@ class PrecisionTradingEngine {
   private latestEvaluations = new Map<string, PrecisionSignalEvaluation>();
   private inFlightExecutions = new Set<string>();
 
+  private safeAddColumn(table: string, colDef: string): void {
+    const db = getDb();
+    try {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+    } catch {
+      // Column already exists
+    }
+  }
+
   private ensureSchema(): void {
     if (this.schemaReady) return;
     const db = getDb();
@@ -838,27 +1079,27 @@ class PrecisionTradingEngine {
         max_consecutive_losses INTEGER NOT NULL DEFAULT 2,
         max_risk_per_trade_inr REAL NOT NULL DEFAULT 1000,
         daily_max_loss_inr REAL NOT NULL DEFAULT 1500,
-        daily_profit_lock_trigger_inr REAL NOT NULL DEFAULT 2500,
-        daily_profit_floor_inr REAL NOT NULL DEFAULT 1800,
+        daily_profit_lock_trigger_inr REAL NOT NULL DEFAULT 3000,
+        daily_profit_floor_inr REAL NOT NULL DEFAULT 1500,
         cooldown_minutes_after_sl INTEGER NOT NULL DEFAULT 30,
         min_signal_score INTEGER NOT NULL DEFAULT 85,
-        adx_min_threshold REAL NOT NULL DEFAULT 25,
+        adx_min_threshold REAL NOT NULL DEFAULT 20,
         rsi_bullish_min REAL NOT NULL DEFAULT 58,
         rsi_bullish_max REAL NOT NULL DEFAULT 68,
         rsi_bearish_min REAL NOT NULL DEFAULT 32,
         rsi_bearish_max REAL NOT NULL DEFAULT 42,
         volume_surge_multiplier REAL NOT NULL DEFAULT 1.5,
         max_bid_ask_spread REAL NOT NULL DEFAULT 1.5,
-        sl_atr_multiplier REAL NOT NULL DEFAULT 1.2,
+        sl_atr_multiplier REAL NOT NULL DEFAULT 1.5,
         breakeven_plus_inr REAL NOT NULL DEFAULT 2,
-        partial_book_50pct_at_rr REAL NOT NULL DEFAULT 2.0,
-        trail_remaining_with TEXT NOT NULL DEFAULT '5m_EMA_9',
-        morning_session_start TEXT NOT NULL DEFAULT '09:35',
-        morning_session_end TEXT NOT NULL DEFAULT '11:45',
-        afternoon_session_start TEXT NOT NULL DEFAULT '13:30',
-        afternoon_session_end TEXT NOT NULL DEFAULT '15:00',
+        partial_book_50pct_at_rr REAL NOT NULL DEFAULT 1.5,
+        trail_remaining_with TEXT NOT NULL DEFAULT 'EMA9_OR_CHANDELIER_1ATR',
+        morning_session_start TEXT NOT NULL DEFAULT '09:30',
+        morning_session_end TEXT NOT NULL DEFAULT '14:45',
+        afternoon_session_start TEXT NOT NULL DEFAULT '13:00',
+        afternoon_session_end TEXT NOT NULL DEFAULT '14:45',
         auto_square_off_time TEXT NOT NULL DEFAULT '15:15',
-        expiry_afternoon_strike_mode TEXT NOT NULL DEFAULT '2_STEP_ITM_ONLY',
+        expiry_afternoon_strike_mode TEXT NOT NULL DEFAULT 'NEXT_WEEK_EXPIRY',
         updated_by TEXT NOT NULL DEFAULT 'system',
         updated_at TEXT NOT NULL
       );
@@ -945,6 +1186,48 @@ class PrecisionTradingEngine {
         ON Precision_Engine_Trades (status);
     `);
 
+    // Idempotent schema extensions for fine-tuned trading rules
+    const configCols = [
+      `account_capital_inr REAL NOT NULL DEFAULT 100000`,
+      `risk_per_trade_pct REAL NOT NULL DEFAULT 1.0`,
+      `daily_profit_lock_trigger_pct REAL NOT NULL DEFAULT 3.0`,
+      `daily_profit_lock_protect_pct REAL NOT NULL DEFAULT 50`,
+      `cooldown_after_2_losses_min INTEGER NOT NULL DEFAULT 60`,
+      `breakout_body_atr_multiplier REAL NOT NULL DEFAULT 1.2`,
+      `require_candle_close_confirmation INTEGER NOT NULL DEFAULT 1`,
+      `require_vwap_alignment INTEGER NOT NULL DEFAULT 1`,
+      `max_bid_ask_spread_pct REAL NOT NULL DEFAULT 1.5`,
+      `target_delta_min REAL NOT NULL DEFAULT 0.5`,
+      `target_delta_max REAL NOT NULL DEFAULT 0.6`,
+      `expiry_rollover_time_ist TEXT NOT NULL DEFAULT '13:00'`,
+      `expiry_rollover_to_next_week INTEGER NOT NULL DEFAULT 1`,
+      `order_execution_type TEXT NOT NULL DEFAULT 'LIMIT_WITH_CHASE'`,
+      `limit_chase_tick_offset INTEGER NOT NULL DEFAULT 1`,
+      `limit_chase_max_pct REAL NOT NULL DEFAULT 0.5`,
+      `limit_chase_timeout_sec INTEGER NOT NULL DEFAULT 2`,
+      `chandelier_atr_multiplier REAL NOT NULL DEFAULT 1.0`,
+      `time_exit_enabled INTEGER NOT NULL DEFAULT 1`,
+      `time_exit_candles INTEGER NOT NULL DEFAULT 8`,
+      `time_exit_min_rr REAL NOT NULL DEFAULT 0.5`,
+      `nse_last_entry_time_ist TEXT NOT NULL DEFAULT '14:45'`,
+      `mcx_last_entry_time_ist TEXT NOT NULL DEFAULT '22:45'`,
+    ];
+    for (const col of configCols) {
+      this.safeAddColumn('Precision_Engine_Config', col);
+    }
+
+    const tradeCols = [
+      `chandelier_stop_price REAL`,
+      `candles_elapsed INTEGER NOT NULL DEFAULT 0`,
+      `reached_half_r INTEGER NOT NULL DEFAULT 0`,
+      `execution_method TEXT NOT NULL DEFAULT 'LIMIT_WITH_CHASE'`,
+    ];
+    for (const col of tradeCols) {
+      this.safeAddColumn('Precision_Engine_Trades', col);
+    }
+
+    this.safeAddColumn('Precision_Engine_Daily_State', `portfolio_cooldown_until TEXT`);
+
     const existing = db
       .prepare('SELECT id FROM Precision_Engine_Config WHERE id = 1')
       .get() as { id: number } | undefined;
@@ -1015,6 +1298,19 @@ class PrecisionTradingEngine {
     const db = getDb();
     const r = db.prepare('SELECT * FROM Precision_Engine_Config WHERE id = 1').get() as any;
     if (!r) return { ...DEFAULT_PRECISION_CONFIG, updatedAt: new Date().toISOString() };
+
+    const accountCapital = Number(
+      r.account_capital_inr ?? DEFAULT_PRECISION_CONFIG.account_capital_inr
+    );
+    const triggerPct = Number(
+      r.daily_profit_lock_trigger_pct ?? DEFAULT_PRECISION_CONFIG.daily_profit_lock_trigger_pct
+    );
+    const protectPct = Number(
+      r.daily_profit_lock_protect_pct ?? DEFAULT_PRECISION_CONFIG.daily_profit_lock_protect_pct
+    );
+    const triggerInr = Math.round((accountCapital * triggerPct) / 100);
+    const floorInr = Math.round((triggerInr * protectPct) / 100);
+
     return {
       trading_mode: r.trading_mode === 'LIVE' ? 'LIVE' : 'PAPER_FIRST_5_DAYS',
       auto_trading_enabled: Boolean(r.auto_trading_enabled),
@@ -1025,18 +1321,32 @@ class PrecisionTradingEngine {
       max_risk_per_trade_inr: Number(
         r.max_risk_per_trade_inr ?? DEFAULT_PRECISION_CONFIG.max_risk_per_trade_inr
       ),
+      account_capital_inr: accountCapital,
+      risk_per_trade_pct: Number(
+        r.risk_per_trade_pct ?? DEFAULT_PRECISION_CONFIG.risk_per_trade_pct
+      ),
       daily_max_loss_inr: Number(r.daily_max_loss_inr ?? DEFAULT_PRECISION_CONFIG.daily_max_loss_inr),
-      daily_profit_lock_trigger_inr: Number(
-        r.daily_profit_lock_trigger_inr ?? DEFAULT_PRECISION_CONFIG.daily_profit_lock_trigger_inr
-      ),
-      daily_profit_floor_inr: Number(
-        r.daily_profit_floor_inr ?? DEFAULT_PRECISION_CONFIG.daily_profit_floor_inr
-      ),
+      daily_profit_lock_trigger_inr: triggerInr,
+      daily_profit_floor_inr: floorInr,
+      daily_profit_lock_trigger_pct: triggerPct,
+      daily_profit_lock_protect_pct: protectPct,
       cooldown_minutes_after_sl: Number(
         r.cooldown_minutes_after_sl ?? DEFAULT_PRECISION_CONFIG.cooldown_minutes_after_sl
       ),
+      cooldown_after_2_losses_min: Number(
+        r.cooldown_after_2_losses_min ?? DEFAULT_PRECISION_CONFIG.cooldown_after_2_losses_min
+      ),
       min_signal_score: Number(r.min_signal_score ?? DEFAULT_PRECISION_CONFIG.min_signal_score),
       adx_min_threshold: Number(r.adx_min_threshold ?? DEFAULT_PRECISION_CONFIG.adx_min_threshold),
+      breakout_body_atr_multiplier: Number(
+        r.breakout_body_atr_multiplier ?? DEFAULT_PRECISION_CONFIG.breakout_body_atr_multiplier
+      ),
+      require_candle_close_confirmation:
+        r.require_candle_close_confirmation !== undefined
+          ? Boolean(r.require_candle_close_confirmation)
+          : true,
+      require_vwap_alignment:
+        r.require_vwap_alignment !== undefined ? Boolean(r.require_vwap_alignment) : true,
       rsi_bullish_min: Number(r.rsi_bullish_min ?? DEFAULT_PRECISION_CONFIG.rsi_bullish_min),
       rsi_bullish_max: Number(r.rsi_bullish_max ?? DEFAULT_PRECISION_CONFIG.rsi_bullish_max),
       rsi_bearish_min: Number(r.rsi_bearish_min ?? DEFAULT_PRECISION_CONFIG.rsi_bearish_min),
@@ -1045,12 +1355,42 @@ class PrecisionTradingEngine {
         r.volume_surge_multiplier ?? DEFAULT_PRECISION_CONFIG.volume_surge_multiplier
       ),
       max_bid_ask_spread: Number(r.max_bid_ask_spread ?? DEFAULT_PRECISION_CONFIG.max_bid_ask_spread),
+      max_bid_ask_spread_pct: Number(
+        r.max_bid_ask_spread_pct ?? DEFAULT_PRECISION_CONFIG.max_bid_ask_spread_pct
+      ),
+      target_delta_min: Number(r.target_delta_min ?? DEFAULT_PRECISION_CONFIG.target_delta_min),
+      target_delta_max: Number(r.target_delta_max ?? DEFAULT_PRECISION_CONFIG.target_delta_max),
+      expiry_rollover_time_ist: String(
+        r.expiry_rollover_time_ist || DEFAULT_PRECISION_CONFIG.expiry_rollover_time_ist
+      ),
+      expiry_rollover_to_next_week:
+        r.expiry_rollover_to_next_week !== undefined
+          ? Boolean(r.expiry_rollover_to_next_week)
+          : true,
+      order_execution_type: r.order_execution_type === 'MARKET' ? 'MARKET' : 'LIMIT_WITH_CHASE',
+      limit_chase_tick_offset: Number(
+        r.limit_chase_tick_offset ?? DEFAULT_PRECISION_CONFIG.limit_chase_tick_offset
+      ),
+      limit_chase_max_pct: Number(
+        r.limit_chase_max_pct ?? DEFAULT_PRECISION_CONFIG.limit_chase_max_pct
+      ),
+      limit_chase_timeout_sec: Number(
+        r.limit_chase_timeout_sec ?? DEFAULT_PRECISION_CONFIG.limit_chase_timeout_sec
+      ),
       sl_atr_multiplier: Number(r.sl_atr_multiplier ?? DEFAULT_PRECISION_CONFIG.sl_atr_multiplier),
       breakeven_plus_inr: Number(r.breakeven_plus_inr ?? DEFAULT_PRECISION_CONFIG.breakeven_plus_inr),
       partial_book_50pct_at_rr: Number(
         r.partial_book_50pct_at_rr ?? DEFAULT_PRECISION_CONFIG.partial_book_50pct_at_rr
       ),
-      trail_remaining_with: '5m_EMA_9',
+      trail_remaining_with:
+        r.trail_remaining_with === '5m_EMA_9' ? '5m_EMA_9' : 'EMA9_OR_CHANDELIER_1ATR',
+      chandelier_atr_multiplier: Number(
+        r.chandelier_atr_multiplier ?? DEFAULT_PRECISION_CONFIG.chandelier_atr_multiplier
+      ),
+      time_exit_enabled:
+        r.time_exit_enabled !== undefined ? Boolean(r.time_exit_enabled) : true,
+      time_exit_candles: Number(r.time_exit_candles ?? DEFAULT_PRECISION_CONFIG.time_exit_candles),
+      time_exit_min_rr: Number(r.time_exit_min_rr ?? DEFAULT_PRECISION_CONFIG.time_exit_min_rr),
       morning_session_start: String(
         r.morning_session_start || DEFAULT_PRECISION_CONFIG.morning_session_start
       ),
@@ -1063,10 +1403,19 @@ class PrecisionTradingEngine {
       afternoon_session_end: String(
         r.afternoon_session_end || DEFAULT_PRECISION_CONFIG.afternoon_session_end
       ),
+      nse_last_entry_time_ist: String(
+        r.nse_last_entry_time_ist || DEFAULT_PRECISION_CONFIG.nse_last_entry_time_ist
+      ),
+      mcx_last_entry_time_ist: String(
+        r.mcx_last_entry_time_ist || DEFAULT_PRECISION_CONFIG.mcx_last_entry_time_ist
+      ),
       auto_square_off_time: String(
         r.auto_square_off_time || DEFAULT_PRECISION_CONFIG.auto_square_off_time
       ),
-      expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY',
+      expiry_afternoon_strike_mode:
+        r.expiry_afternoon_strike_mode === '2_STEP_ITM_ONLY'
+          ? '2_STEP_ITM_ONLY'
+          : 'NEXT_WEEK_EXPIRY',
       updatedBy: String(r.updated_by || 'system'),
       updatedAt: String(r.updated_at || new Date().toISOString()),
     };
@@ -1084,6 +1433,119 @@ class PrecisionTradingEngine {
        SET trading_mode = ?, updated_by = ?, updated_at = ?
        WHERE id = 1`
     ).run(mappedMode, String(updatedBy || 'system').slice(0, 120), new Date().toISOString());
+    return this.getConfig();
+  }
+
+  /**
+   * Synchronizes all parameters from the centralized persistent `system_trading_config` table.
+   */
+  public applySystemTradingConfig(
+    sysCfg: SystemTradingConfig,
+    updatedBy: string
+  ): PrecisionTradingConfig {
+    this.ensureSchema();
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const triggerInr = Math.round(
+      (sysCfg.account_capital_inr * sysCfg.daily_profit_lock_trigger_pct) / 100
+    );
+    const floorInr = Math.round((triggerInr * sysCfg.daily_profit_lock_protect_pct) / 100);
+
+    db.prepare(
+      `UPDATE Precision_Engine_Config SET
+        auto_trading_enabled = ?,
+        max_trades_per_day = ?,
+        max_consecutive_losses = ?,
+        max_risk_per_trade_inr = ?,
+        account_capital_inr = ?,
+        risk_per_trade_pct = ?,
+        daily_max_loss_inr = ?,
+        daily_profit_lock_trigger_inr = ?,
+        daily_profit_floor_inr = ?,
+        daily_profit_lock_trigger_pct = ?,
+        daily_profit_lock_protect_pct = ?,
+        cooldown_after_2_losses_min = ?,
+        min_signal_score = ?,
+        adx_min_threshold = ?,
+        breakout_body_atr_multiplier = ?,
+        require_candle_close_confirmation = ?,
+        require_vwap_alignment = ?,
+        rsi_bullish_min = ?,
+        rsi_bullish_max = ?,
+        rsi_bearish_min = ?,
+        rsi_bearish_max = ?,
+        volume_surge_multiplier = ?,
+        max_bid_ask_spread_pct = ?,
+        target_delta_min = ?,
+        target_delta_max = ?,
+        expiry_rollover_time_ist = ?,
+        expiry_rollover_to_next_week = ?,
+        order_execution_type = ?,
+        limit_chase_tick_offset = ?,
+        limit_chase_max_pct = ?,
+        limit_chase_timeout_sec = ?,
+        sl_atr_multiplier = ?,
+        breakeven_plus_inr = ?,
+        partial_book_50pct_at_rr = ?,
+        trail_remaining_with = ?,
+        chandelier_atr_multiplier = ?,
+        time_exit_enabled = ?,
+        time_exit_candles = ?,
+        time_exit_min_rr = ?,
+        morning_session_start = ?,
+        nse_last_entry_time_ist = ?,
+        mcx_last_entry_time_ist = ?,
+        auto_square_off_time = ?,
+        updated_by = ?,
+        updated_at = ?
+       WHERE id = 1`
+    ).run(
+      sysCfg.auto_trading_enabled ? 1 : 0,
+      sysCfg.max_trades_per_day,
+      sysCfg.max_consecutive_losses,
+      sysCfg.max_risk_per_trade_inr,
+      sysCfg.account_capital_inr,
+      sysCfg.risk_per_trade_pct,
+      sysCfg.daily_max_loss_inr,
+      triggerInr,
+      floorInr,
+      sysCfg.daily_profit_lock_trigger_pct,
+      sysCfg.daily_profit_lock_protect_pct,
+      sysCfg.cooldown_after_2_losses_min,
+      sysCfg.min_signal_score,
+      sysCfg.adx_min_threshold,
+      sysCfg.breakout_body_atr_multiplier,
+      sysCfg.require_candle_close_confirmation ? 1 : 0,
+      sysCfg.require_vwap_alignment ? 1 : 0,
+      sysCfg.rsi_bullish_min,
+      sysCfg.rsi_bullish_max,
+      sysCfg.rsi_bearish_min,
+      sysCfg.rsi_bearish_max,
+      sysCfg.volume_surge_multiplier,
+      sysCfg.max_bid_ask_spread_pct,
+      sysCfg.target_delta_min,
+      sysCfg.target_delta_max,
+      sysCfg.expiry_rollover_time_ist,
+      sysCfg.expiry_rollover_to_next_week ? 1 : 0,
+      sysCfg.order_execution_type,
+      sysCfg.limit_chase_tick_offset,
+      sysCfg.limit_chase_max_pct,
+      sysCfg.limit_chase_timeout_sec,
+      sysCfg.initial_sl_atr_multiplier,
+      sysCfg.breakeven_brokerage_buffer_inr,
+      sysCfg.partial_book_rr,
+      sysCfg.runner_trail_mode,
+      sysCfg.chandelier_atr_multiplier,
+      sysCfg.time_exit_enabled ? 1 : 0,
+      sysCfg.time_exit_candles,
+      sysCfg.time_exit_min_rr,
+      sysCfg.block_opening_end_ist,
+      sysCfg.nse_last_entry_time_ist,
+      sysCfg.mcx_last_entry_time_ist,
+      sysCfg.auto_square_off_time_ist,
+      String(updatedBy || 'system').slice(0, 120),
+      nowIso
+    );
     return this.getConfig();
   }
 
@@ -1106,29 +1568,14 @@ class PrecisionTradingEngine {
       return roundInt ? Math.round(clamped) : Number(clamped.toFixed(2));
     };
 
-    const nextProfitTrigger = clampNum(
-      patch.daily_profit_lock_trigger_inr,
-      500,
-      100000,
-      cur.daily_profit_lock_trigger_inr
-    );
-    const rawProfitFloor = clampNum(
-      patch.daily_profit_floor_inr,
-      200,
-      95000,
-      cur.daily_profit_floor_inr
-    );
-    const nextProfitFloor = Math.min(rawProfitFloor, Math.max(100, nextProfitTrigger - 100));
-
     const next: PrecisionTradingConfig = {
       ...cur,
-      // trading_mode is synced exclusively via Master Trading Mode toggle (do not allow bypassing Master LIVE guardrails here)
       trading_mode: cur.trading_mode,
       auto_trading_enabled:
         typeof patch.auto_trading_enabled === 'boolean'
           ? patch.auto_trading_enabled
           : cur.auto_trading_enabled,
-      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 10, cur.max_trades_per_day, true),
+      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 15, cur.max_trades_per_day, true),
       max_consecutive_losses: clampNum(
         patch.max_consecutive_losses,
         1,
@@ -1139,40 +1586,68 @@ class PrecisionTradingEngine {
       max_risk_per_trade_inr: clampNum(
         patch.max_risk_per_trade_inr,
         200,
-        25000,
+        100000,
         cur.max_risk_per_trade_inr
       ),
-      daily_max_loss_inr: clampNum(patch.daily_max_loss_inr, 300, 50000, cur.daily_max_loss_inr),
-      daily_profit_lock_trigger_inr: nextProfitTrigger,
-      daily_profit_floor_inr: nextProfitFloor,
-      cooldown_minutes_after_sl: clampNum(
-        patch.cooldown_minutes_after_sl,
-        5,
-        180,
-        cur.cooldown_minutes_after_sl,
+      account_capital_inr: clampNum(
+        patch.account_capital_inr,
+        10000,
+        100000000,
+        cur.account_capital_inr,
         true
       ),
-      min_signal_score: clampNum(patch.min_signal_score, 60, 100, cur.min_signal_score, true),
-      adx_min_threshold: clampNum(patch.adx_min_threshold, 15, 45, cur.adx_min_threshold),
-      rsi_bullish_min: clampNum(patch.rsi_bullish_min, 50, 65, cur.rsi_bullish_min),
-      rsi_bullish_max: clampNum(patch.rsi_bullish_max, 62, 80, cur.rsi_bullish_max),
-      rsi_bearish_min: clampNum(patch.rsi_bearish_min, 20, 38, cur.rsi_bearish_min),
-      rsi_bearish_max: clampNum(patch.rsi_bearish_max, 35, 50, cur.rsi_bearish_max),
-      volume_surge_multiplier: clampNum(
-        patch.volume_surge_multiplier,
-        1.1,
-        5.0,
-        cur.volume_surge_multiplier
+      risk_per_trade_pct: clampNum(patch.risk_per_trade_pct, 0.25, 5.0, cur.risk_per_trade_pct),
+      daily_max_loss_inr: clampNum(patch.daily_max_loss_inr, 300, 500000, cur.daily_max_loss_inr),
+      daily_profit_lock_trigger_pct: clampNum(
+        patch.daily_profit_lock_trigger_pct,
+        0.5,
+        20.0,
+        cur.daily_profit_lock_trigger_pct
       ),
-      max_bid_ask_spread: clampNum(patch.max_bid_ask_spread, 0.25, 10.0, cur.max_bid_ask_spread),
-      sl_atr_multiplier: clampNum(patch.sl_atr_multiplier, 0.5, 3.0, cur.sl_atr_multiplier),
-      breakeven_plus_inr: clampNum(patch.breakeven_plus_inr, 0.5, 10, cur.breakeven_plus_inr),
+      daily_profit_lock_protect_pct: clampNum(
+        patch.daily_profit_lock_protect_pct,
+        20,
+        90,
+        cur.daily_profit_lock_protect_pct,
+        true
+      ),
+      cooldown_after_2_losses_min: clampNum(
+        patch.cooldown_after_2_losses_min,
+        5,
+        240,
+        cur.cooldown_after_2_losses_min,
+        true
+      ),
+      min_signal_score: clampNum(patch.min_signal_score, 50, 100, cur.min_signal_score, true),
+      adx_min_threshold: clampNum(patch.adx_min_threshold, 10, 45, cur.adx_min_threshold),
+      breakout_body_atr_multiplier: clampNum(
+        patch.breakout_body_atr_multiplier,
+        0.5,
+        3.0,
+        cur.breakout_body_atr_multiplier
+      ),
+      max_bid_ask_spread_pct: clampNum(
+        patch.max_bid_ask_spread_pct,
+        0.2,
+        10.0,
+        cur.max_bid_ask_spread_pct
+      ),
+      sl_atr_multiplier: clampNum(patch.sl_atr_multiplier, 0.5, 3.5, cur.sl_atr_multiplier),
+      breakeven_plus_inr: clampNum(patch.breakeven_plus_inr, 0.5, 15, cur.breakeven_plus_inr),
       partial_book_50pct_at_rr: clampNum(
         patch.partial_book_50pct_at_rr,
-        1.5,
+        1.0,
         4.0,
         cur.partial_book_50pct_at_rr
       ),
+      chandelier_atr_multiplier: clampNum(
+        patch.chandelier_atr_multiplier,
+        0.5,
+        3.0,
+        cur.chandelier_atr_multiplier
+      ),
+      time_exit_candles: clampNum(patch.time_exit_candles, 3, 25, cur.time_exit_candles, true),
+      time_exit_min_rr: clampNum(patch.time_exit_min_rr, 0.2, 1.5, cur.time_exit_min_rr),
       updatedBy: String(updatedBy || 'admin').slice(0, 120),
       updatedAt: new Date().toISOString(),
     };
@@ -1184,21 +1659,22 @@ class PrecisionTradingEngine {
         max_trades_per_day = ?,
         max_consecutive_losses = ?,
         max_risk_per_trade_inr = ?,
+        account_capital_inr = ?,
+        risk_per_trade_pct = ?,
         daily_max_loss_inr = ?,
-        daily_profit_lock_trigger_inr = ?,
-        daily_profit_floor_inr = ?,
-        cooldown_minutes_after_sl = ?,
+        daily_profit_lock_trigger_pct = ?,
+        daily_profit_lock_protect_pct = ?,
+        cooldown_after_2_losses_min = ?,
         min_signal_score = ?,
         adx_min_threshold = ?,
-        rsi_bullish_min = ?,
-        rsi_bullish_max = ?,
-        rsi_bearish_min = ?,
-        rsi_bearish_max = ?,
-        volume_surge_multiplier = ?,
-        max_bid_ask_spread = ?,
+        breakout_body_atr_multiplier = ?,
+        max_bid_ask_spread_pct = ?,
         sl_atr_multiplier = ?,
         breakeven_plus_inr = ?,
         partial_book_50pct_at_rr = ?,
+        chandelier_atr_multiplier = ?,
+        time_exit_candles = ?,
+        time_exit_min_rr = ?,
         updated_by = ?,
         updated_at = ?
        WHERE id = 1`
@@ -1207,33 +1683,27 @@ class PrecisionTradingEngine {
       next.max_trades_per_day,
       next.max_consecutive_losses,
       next.max_risk_per_trade_inr,
+      next.account_capital_inr,
+      next.risk_per_trade_pct,
       next.daily_max_loss_inr,
-      next.daily_profit_lock_trigger_inr,
-      next.daily_profit_floor_inr,
-      next.cooldown_minutes_after_sl,
+      next.daily_profit_lock_trigger_pct,
+      next.daily_profit_lock_protect_pct,
+      next.cooldown_after_2_losses_min,
       next.min_signal_score,
       next.adx_min_threshold,
-      next.rsi_bullish_min,
-      next.rsi_bullish_max,
-      next.rsi_bearish_min,
-      next.rsi_bearish_max,
-      next.volume_surge_multiplier,
-      next.max_bid_ask_spread,
+      next.breakout_body_atr_multiplier,
+      next.max_bid_ask_spread_pct,
       next.sl_atr_multiplier,
       next.breakeven_plus_inr,
       next.partial_book_50pct_at_rr,
+      next.chandelier_atr_multiplier,
+      next.time_exit_candles,
+      next.time_exit_min_rr,
       next.updatedBy,
       next.updatedAt
     );
 
-    this.logAlert(
-      'INFO',
-      'GUARDRAIL',
-      `Precision ruleset updated by ${next.updatedBy}.`,
-      `MaxTrades=${next.max_trades_per_day}, MaxConsecSL=${next.max_consecutive_losses}, MaxRisk=₹${next.max_risk_per_trade_inr}, DailyMaxLoss=-₹${next.daily_max_loss_inr}, ProfitLock=₹${next.daily_profit_lock_trigger_inr}->₹${next.daily_profit_floor_inr}, MinScore=${next.min_signal_score}`
-    );
-
-    return next;
+    return this.getConfig();
   }
 
   public logAlert(
@@ -1255,7 +1725,6 @@ class PrecisionTradingEngine {
       message.slice(0, 260),
       details ? details.slice(0, 500) : null
     );
-    // Prune older than 120 rows
     db.prepare(
       `DELETE FROM Precision_Engine_Alerts
        WHERE id NOT IN (
@@ -1281,8 +1750,8 @@ class PrecisionTradingEngine {
           subscriber_id, trade_date, trades_completed, consecutive_losses,
           auto_trading_locked, lock_reason, daily_realized_pnl,
           profit_lock_armed, profit_lock_peak_pnl, profit_lock_triggered,
-          cooldowns_json, updated_at
-        ) VALUES (?, ?, 0, 0, 0, NULL, 0, 0, 0, 0, '{}', ?)`
+          cooldowns_json, portfolio_cooldown_until, updated_at
+        ) VALUES (?, ?, 0, 0, 0, NULL, 0, 0, 0, 0, '{}', NULL, ?)`
       ).run(subscriberId, tradeDate, nowIso);
       row = db
         .prepare(
@@ -1294,7 +1763,10 @@ class PrecisionTradingEngine {
     return row;
   }
 
-  private parseCooldowns(cooldownsJson: string | null | undefined, nowMs = Date.now()): {
+  private parseCooldowns(
+    cooldownsJson: string | null | undefined,
+    nowMs = Date.now()
+  ): {
     rawMap: Record<string, { triggeredAt: string; expiresAt: string }>;
     active: PrecisionCooldownItem[];
   } {
@@ -1315,7 +1787,7 @@ class PrecisionTradingEngine {
             active.push({
               key,
               symbol: symbol || key,
-              direction: dir === 'PE' ? 'PE' : 'CE',
+              direction: dir === 'PE' ? 'PE' : dir === 'ALL' ? 'ALL' : 'CE',
               triggeredAt: rawMap[key].triggeredAt,
               expiresAt: rawMap[key].expiresAt,
               remainingMinutes: Math.max(1, Math.ceil((expiresMs - nowMs) / 60000)),
@@ -1331,7 +1803,8 @@ class PrecisionTradingEngine {
 
   public getDailyGuardrailState(
     subscriberId: string,
-    tradeDate = getIstDateMeta().dateStr
+    tradeDate = getIstDateMeta().dateStr,
+    nowMs = Date.now()
   ): PrecisionDailyGuardrailState {
     const cfg = this.getConfig();
     const row = this.ensureDailyStateRow(subscriberId, tradeDate);
@@ -1356,14 +1829,36 @@ class PrecisionTradingEngine {
     const unrealized = openRows.reduce((s, r) => s + Number(r.unrealized_pnl || 0), 0);
     const dailyRealized = Number((realizedFromClosed + realizedFromPartial).toFixed(2));
     const dailyMtm = Number((dailyRealized + unrealized).toFixed(2));
+    const dailyMtmPct =
+      cfg.account_capital_inr > 0
+        ? Number(((dailyMtm / cfg.account_capital_inr) * 100).toFixed(2))
+        : 0;
 
-    const { active } = this.parseCooldowns(row.cooldowns_json);
+    const { active } = this.parseCooldowns(row.cooldowns_json, nowMs);
     const tradesCompleted = Number(row.trades_completed || 0);
     const consecutiveLosses = Number(row.consecutive_losses || 0);
     const tradeCapReached = tradesCompleted >= cfg.max_trades_per_day;
-    const consecutiveLossLocked = consecutiveLosses >= cfg.max_consecutive_losses;
+
+    // 60-min portfolio cooldown after 2 consecutive losses
+    const portCdIso = row.portfolio_cooldown_until ? String(row.portfolio_cooldown_until) : null;
+    const portCdMs = portCdIso ? Date.parse(portCdIso) : 0;
+    const portfolioCooldownActive = Number.isFinite(portCdMs) && portCdMs > nowMs;
+    const portfolioCooldownRemainingMin = portfolioCooldownActive
+      ? Math.max(1, Math.ceil((portCdMs - nowMs) / 60000))
+      : 0;
+    const consecutiveLossLocked = portfolioCooldownActive;
+
     const dailyLossLocked = dailyMtm <= -Math.abs(cfg.daily_max_loss_inr);
-    const profitLockArmed = Boolean(row.profit_lock_armed) || dailyMtm >= cfg.daily_profit_lock_trigger_inr;
+
+    // Trailing daily profit lock: arm when daily P&L exceeds +3% of capital; protect 50% of peak intraday profit
+    const triggerInr = Math.round(
+      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
+    );
+    const peakPnl = Number(Math.max(Number(row.profit_lock_peak_pnl || 0), dailyMtm).toFixed(2));
+    const profitLockArmed = Boolean(row.profit_lock_armed) || dailyMtm >= triggerInr;
+    const dynamicFloorInr = profitLockArmed
+      ? Number(((peakPnl * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2))
+      : Number(((triggerInr * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2));
     const profitLockTriggered = Boolean(row.profit_lock_triggered);
 
     let autoTradingLocked = Boolean(row.auto_trading_locked);
@@ -1372,15 +1867,14 @@ class PrecisionTradingEngine {
     if (!autoTradingLocked) {
       if (dailyLossLocked) {
         autoTradingLocked = true;
-        lockReason = `Daily Max Loss limit (-₹${cfg.daily_max_loss_inr}) reached (MTM: ₹${dailyMtm.toFixed(0)}).`;
-      } else if (consecutiveLossLocked) {
-        autoTradingLocked = true;
-        lockReason = `${cfg.max_consecutive_losses} consecutive Stop-Loss hits reached — auto-trading locked for today.`;
+        lockReason = `Hard Daily Loss Cap (-₹${cfg.daily_max_loss_inr}) reached (MTM: ₹${dailyMtm.toFixed(0)}).`;
       } else if (profitLockTriggered) {
         autoTradingLocked = true;
-        lockReason = `Daily Trailing Profit Lock floor (₹${cfg.daily_profit_floor_inr}) hit after crossing ₹${cfg.daily_profit_lock_trigger_inr}.`;
+        lockReason = `Trailing Daily Profit Lock (${cfg.daily_profit_lock_protect_pct}% of ₹${peakPnl.toFixed(0)} peak = ₹${dynamicFloorInr.toFixed(0)}) triggered.`;
+      } else if (portfolioCooldownActive) {
+        lockReason = `${cfg.cooldown_after_2_losses_min}-min cooldown active after ${cfg.max_consecutive_losses} consecutive losses (${portfolioCooldownRemainingMin}m left).`;
       } else if (tradeCapReached) {
-        lockReason = `Daily hard trade cap reached (${tradesCompleted}/${cfg.max_trades_per_day} completed).`;
+        lockReason = `Daily trade cap reached (${tradesCompleted}/${cfg.max_trades_per_day}).`;
       }
     }
 
@@ -1392,15 +1886,21 @@ class PrecisionTradingEngine {
       consecutiveLosses,
       maxConsecutiveLosses: cfg.max_consecutive_losses,
       consecutiveLossLocked,
+      portfolioCooldownUntil: portfolioCooldownActive ? portCdIso : null,
+      portfolioCooldownRemainingMin,
       dailyRealizedPnl: dailyRealized,
       dailyUnrealizedPnl: Number(unrealized.toFixed(2)),
       dailyMtmPnl: dailyMtm,
+      dailyMtmPct,
+      accountCapitalInr: cfg.account_capital_inr,
       dailyMaxLossInr: cfg.daily_max_loss_inr,
       dailyLossLocked,
-      profitLockTriggerInr: cfg.daily_profit_lock_trigger_inr,
-      profitLockFloorInr: cfg.daily_profit_floor_inr,
+      profitLockTriggerInr: triggerInr,
+      profitLockFloorInr: dynamicFloorInr,
+      profitLockTriggerPct: cfg.daily_profit_lock_trigger_pct,
+      profitLockProtectPct: cfg.daily_profit_lock_protect_pct,
       profitLockArmed,
-      profitLockPeakPnl: Number(Math.max(Number(row.profit_lock_peak_pnl || 0), dailyMtm).toFixed(2)),
+      profitLockPeakPnl: peakPnl,
       profitLockTriggered,
       autoTradingLocked,
       lockReason,
@@ -1419,13 +1919,14 @@ class PrecisionTradingEngine {
            consecutive_losses = 0,
            profit_lock_triggered = 0,
            cooldowns_json = '{}',
+           portfolio_cooldown_until = NULL,
            updated_at = ?
        WHERE subscriber_id = ? AND trade_date = ?`
     ).run(new Date().toISOString(), subscriberId, tradeDate);
     this.logAlert(
       'WARNING',
       'GUARDRAIL',
-      `Daily circuit breaker lock manually reset by ${actorEmail}.`,
+      `Daily circuit breaker lock & 60-min cooldown manually reset by ${actorEmail}.`,
       `Subscriber=${subscriberId}, Date=${tradeDate}`
     );
     return this.getDailyGuardrailState(subscriberId, tradeDate);
@@ -1464,7 +1965,7 @@ class PrecisionTradingEngine {
   }
 
   // ============================================================================
-  // MULTI-TIMEFRAME SIGNAL EVALUATOR (PURE + LIVE FETCHER)
+  // FINE-TUNED MULTI-TIMEFRAME SIGNAL EVALUATOR
   // ============================================================================
 
   public evaluateSymbolSetup(params: {
@@ -1478,12 +1979,12 @@ class PrecisionTradingEngine {
     cfg?: PrecisionTradingConfig;
     now?: Date;
     activeCooldowns?: PrecisionCooldownItem[];
-    forceExpiryAfternoon?: boolean;
+    forceExpiryRollover?: boolean;
   }): PrecisionSignalEvaluation {
     const cfg = params.cfg || this.getConfig();
     const now = params.now || new Date();
     const ist = getIstDateMeta(now);
-    const sessionWindow = getPrecisionSessionWindow(cfg, now);
+    const sessionWindow = getPrecisionSessionWindow(cfg, now, 'NSE');
     const { item, spotPrice, spotChangePercent, candles5m, optionChain, dataSource } = params;
     const candles15m =
       params.candles15m.length >= 22
@@ -1498,6 +1999,11 @@ class PrecisionTradingEngine {
       vwap_15m: 0,
       trend15m: 'NEUTRAL',
       close5m: 0,
+      open5m: 0,
+      candleBody5m: 0,
+      candleBodyAtrRatio: 0,
+      candleCloseConfirmed: false,
+      spotVsVwapAligned: false,
       ema9_5m: 0,
       ema21_5m: 0,
       ema50_5m: 0,
@@ -1545,7 +2051,7 @@ class PrecisionTradingEngine {
       };
     }
 
-    // 1. Compute 15m Higher Timeframe Indicators (15m EMA 21 + 15m VWAP)
+    // 1. 15m Trend (EMA 21 + VWAP) & Intraday 5m VWAP
     const closes15m = candles15m.map((c) => c.close);
     const ema21Series15m = computeEmaSeries(closes15m, 21);
     const close15m = Number(closes15m[closes15m.length - 1].toFixed(2));
@@ -1560,13 +2066,16 @@ class PrecisionTradingEngine {
       ? 'BEARISH'
       : 'NEUTRAL';
 
-    // 2. Compute 5m Execution Timeframe Indicators (EMA 9/21/50 + Supertrend(10, 2) + ADX(14) + RSI(14) + ATR(14) + Vol 10)
+    // 2. 5m Execution Timeframe (Closed breakout candle, EMA 9/21/50, Supertrend, ADX(14), RSI(14), ATR(14), Vol)
     const closes5m = candles5m.map((c) => c.close);
+    const lastClosed5m = candles5m[candles5m.length - 1];
     const ema9Series5m = computeEmaSeries(closes5m, 9);
     const ema21Series5m = computeEmaSeries(closes5m, 21);
     const ema50Series5m = computeEmaSeries(closes5m, 50);
 
-    const close5m = Number(closes5m[closes5m.length - 1].toFixed(2));
+    const close5m = Number(lastClosed5m.close.toFixed(2));
+    const open5m = Number(lastClosed5m.open.toFixed(2));
+    const candleBody5m = Number(Math.abs(close5m - open5m).toFixed(2));
     const ema9_5m = Number(ema9Series5m[ema9Series5m.length - 1].toFixed(2));
     const ema21_5m = Number(ema21Series5m[ema21Series5m.length - 1].toFixed(2));
     const ema50_5m = Number(ema50Series5m[ema50Series5m.length - 1].toFixed(2));
@@ -1584,7 +2093,27 @@ class PrecisionTradingEngine {
     const rsi14_5m = computeRsi14(closes5m, 14);
     const atrSeries = computeAtrSeries(candles5m, 14);
     const atr14_5m = Number((atrSeries[atrSeries.length - 1] || 0).toFixed(2));
+    const candleBodyAtrRatio =
+      atr14_5m > 0 ? Number((candleBody5m / atr14_5m).toFixed(2)) : 0;
     const volInfo = computeVolumeRatio10(candles5m);
+
+    const candidateOptionType: 'CE' | 'PE' =
+      trend15m === 'BULLISH'
+        ? 'CE'
+        : trend15m === 'BEARISH'
+        ? 'PE'
+        : emaStack5m === 'BEARISH' || supertrend.trend === 'RED'
+        ? 'PE'
+        : 'CE';
+    const isBull = candidateOptionType === 'CE';
+
+    // Fine-tuned Entry Filters:
+    // 1. Candle-close confirmation: closed 5m candle matches trade direction
+    const candleCloseConfirmed = isBull ? close5m > open5m : close5m < open5m;
+    // 2. Spot > VWAP for Calls / Spot < VWAP for Puts
+    const spotVsVwapAligned = isBull ? spotPrice > vwap_15m : spotPrice < vwap_15m;
+    // 3. Breakout candle body >= 1.2x ATR(14)
+    const bodyAtrPass = candleBodyAtrRatio >= cfg.breakout_body_atr_multiplier;
 
     const indicators: PrecisionIndicatorSnapshot = {
       spotPrice: Number(spotPrice.toFixed(2)),
@@ -1594,6 +2123,11 @@ class PrecisionTradingEngine {
       vwap_15m,
       trend15m,
       close5m,
+      open5m,
+      candleBody5m,
+      candleBodyAtrRatio,
+      candleCloseConfirmed,
+      spotVsVwapAligned,
       ema9_5m,
       ema21_5m,
       ema50_5m,
@@ -1612,144 +2146,117 @@ class PrecisionTradingEngine {
       candleCount15m: candles15m.length,
     };
 
-    // Determine candidate direction from 15m bias (fallback to 5m stack for diagnostics)
-    const candidateOptionType: 'CE' | 'PE' =
-      trend15m === 'BULLISH'
-        ? 'CE'
-        : trend15m === 'BEARISH'
-        ? 'PE'
-        : emaStack5m === 'BEARISH' || supertrend.trend === 'RED'
-        ? 'PE'
-        : 'CE';
-    const isBull = candidateOptionType === 'CE';
-
-    // Select option strike (ATM / 1-step ITM normal; 2-step ITM only on Expiry Day afternoon)
+    // Strike selection (ATM or 1-strike ITM with Delta 0.50–0.60; next-week expiry after 13:00 IST on expiry days)
     const selectedStrike = selectPrecisionOptionStrike({
       item,
       spotPrice,
       optionType: candidateOptionType,
       optionChain,
       istDateStr: ist.dateStr,
-      isAfternoonSession: sessionWindow.isAfternoonSession,
+      isExpiryRolloverWindow: sessionWindow.isExpiryRolloverWindow,
       atr14_5m,
       cfg,
-      forceExpiryAfternoon: params.forceExpiryAfternoon,
+      forceExpiryRollover: params.forceExpiryRollover,
     });
 
-    // Check 30-min SL cooldown for this index + direction
     const cooldownKey = `${item.symbol}:${candidateOptionType}`;
-    const matchingCooldown = (params.activeCooldowns || []).find((c) => c.key === cooldownKey);
+    const matchingCooldown = (params.activeCooldowns || []).find(
+      (c) => c.key === cooldownKey || c.direction === 'ALL'
+    );
 
-    // Build all mandatory qualification gates (total weight = 100)
-    const check15mPass = isBull ? bull15m : bear15m;
-    const check5mStackPass = isBull ? bullEmaStack5m : bearEmaStack5m;
-    const checkSupertrendPass = isBull
-      ? supertrend.trend === 'GREEN'
-      : supertrend.trend === 'RED';
+    const checkCandleClosePass = !cfg.require_candle_close_confirmation || candleCloseConfirmed;
+    const checkVwapPass = !cfg.require_vwap_alignment || spotVsVwapAligned;
     const checkAdxPass = adxInfo.adx > cfg.adx_min_threshold;
-    const checkRsiPass = isBull
-      ? rsi14_5m >= cfg.rsi_bullish_min && rsi14_5m <= cfg.rsi_bullish_max
-      : rsi14_5m >= cfg.rsi_bearish_min && rsi14_5m <= cfg.rsi_bearish_max;
-    const checkVolPass = volInfo.ratio >= cfg.volume_surge_multiplier;
-    const checkOiPass = Boolean(selectedStrike && selectedStrike.oiConfirmed);
-    const checkSpreadPass = Boolean(
-      selectedStrike && selectedStrike.bidAskSpreadInr <= cfg.max_bid_ask_spread
+    const checkBodyAtrPass = bodyAtrPass;
+    const check5mTrendPass =
+      (isBull ? bullEmaStack5m : bearEmaStack5m) &&
+      (isBull ? supertrend.trend === 'GREEN' : supertrend.trend === 'RED');
+    const checkRsiVolPass =
+      (isBull
+        ? rsi14_5m >= cfg.rsi_bullish_min && rsi14_5m <= cfg.rsi_bullish_max
+        : rsi14_5m >= cfg.rsi_bearish_min && rsi14_5m <= cfg.rsi_bearish_max) &&
+      volInfo.ratio >= cfg.volume_surge_multiplier;
+    const checkDeltaPass = Boolean(selectedStrike && selectedStrike.deltaInRange);
+    const checkSpreadPctPass = Boolean(
+      selectedStrike && selectedStrike.bidAskSpreadPct <= cfg.max_bid_ask_spread_pct
     );
 
     const ruleChecks: PrecisionRuleCheckItem[] = [
       {
-        key: 'htf_15m_trend',
-        label: '15m Trend (EMA 21 + VWAP)',
-        passed: check15mPass,
-        weight: 20,
-        scoreEarned: check15mPass ? 20 : 0,
-        detail: isBull
-          ? `15m Close ${close15m} ${bull15m ? '>' : '≤'} EMA21 (${ema21_15m}) & VWAP (${vwap_15m})`
-          : `15m Close ${close15m} ${bear15m ? '<' : '≥'} EMA21 (${ema21_15m}) & VWAP (${vwap_15m})`,
+        key: 'candle_close_vwap',
+        label: 'Candle-Close + Spot vs VWAP',
+        passed: checkCandleClosePass && checkVwapPass,
+        weight: 18,
+        scoreEarned: checkCandleClosePass && checkVwapPass ? 18 : 0,
+        detail: `Close ${close5m} vs Open ${open5m} (${candleCloseConfirmed ? 'Confirmed' : 'Unconfirmed'}) · Spot ${spotPrice} ${
+          isBull ? '>' : '<'
+        } VWAP ${vwap_15m} (${spotVsVwapAligned ? 'Aligned' : 'Misaligned'})`,
       },
       {
-        key: 'exec_5m_ema_stack',
-        label: '5m EMA Alignment (9/21/50)',
-        passed: check5mStackPass,
-        weight: 15,
-        scoreEarned: check5mStackPass ? 15 : 0,
-        detail: `EMA9 ${ema9_5m} | EMA21 ${ema21_5m} | EMA50 ${ema50_5m} (${emaStack5m})`,
-      },
-      {
-        key: 'supertrend_10_2',
-        label: '5m Supertrend (10, 2)',
-        passed: checkSupertrendPass,
-        weight: 12,
-        scoreEarned: checkSupertrendPass ? 12 : 0,
-        detail: `Supertrend ${supertrend.trend} @ ${supertrend.value}`,
-      },
-      {
-        key: 'adx_14_filter',
+        key: 'adx_14_gt_20',
         label: `ADX (14) > ${cfg.adx_min_threshold}`,
         passed: checkAdxPass,
         weight: 15,
         scoreEarned: checkAdxPass ? 15 : 0,
-        detail: `5m ADX(14) = ${adxInfo.adx} (+DI ${adxInfo.plusDi} / -DI ${adxInfo.minusDi}) ${
-          checkAdxPass ? '(Trending)' : '(Sideways — Blocked)'
-        }`,
+        detail: `5m ADX(14) = ${adxInfo.adx} (+DI ${adxInfo.plusDi} / -DI ${adxInfo.minusDi})`,
       },
       {
-        key: 'rsi_14_band',
-        label: isBull
-          ? `RSI (14) Band [${cfg.rsi_bullish_min}–${cfg.rsi_bullish_max}]`
-          : `RSI (14) Band [${cfg.rsi_bearish_min}–${cfg.rsi_bearish_max}]`,
-        passed: checkRsiPass,
+        key: 'breakout_body_atr',
+        label: `Breakout Body ≥ ${cfg.breakout_body_atr_multiplier}x ATR(14)`,
+        passed: checkBodyAtrPass,
+        weight: 17,
+        scoreEarned: checkBodyAtrPass ? 17 : 0,
+        detail: `Body ${candleBody5m} pts = ${candleBodyAtrRatio}x ATR(14) (${atr14_5m} pts)`,
+      },
+      {
+        key: 'mtf_trend_stack',
+        label: '5m EMA 9/21/50 + Supertrend(10,2)',
+        passed: check5mTrendPass,
+        weight: 15,
+        scoreEarned: check5mTrendPass ? 15 : 0,
+        detail: `Stack ${emaStack5m} · Supertrend ${supertrend.trend} @ ${supertrend.value}`,
+      },
+      {
+        key: 'rsi_volume',
+        label: `RSI Band & Vol ≥ ${cfg.volume_surge_multiplier}x`,
+        passed: checkRsiVolPass,
         weight: 13,
-        scoreEarned: checkRsiPass ? 13 : 0,
-        detail: `5m RSI(14) = ${rsi14_5m} ${
-          checkRsiPass
-            ? '(Ideal Momentum)'
-            : rsi14_5m > cfg.rsi_bullish_max
-            ? '(Overbought > 68 — Blocked)'
-            : rsi14_5m < cfg.rsi_bearish_min
-            ? '(Oversold < 32 — Blocked)'
-            : '(Out of Band)'
-        }`,
+        scoreEarned: checkRsiVolPass ? 13 : 0,
+        detail: `RSI(14)=${rsi14_5m} · Vol=${volInfo.ratio}x Avg(10)`,
       },
       {
-        key: 'volume_1_5x',
-        label: `5m Volume ≥ ${cfg.volume_surge_multiplier}x Avg(10)`,
-        passed: checkVolPass,
+        key: 'strike_delta_band',
+        label: `Strike Δ [${cfg.target_delta_min}–${cfg.target_delta_max}] & Expiry`,
+        passed: checkDeltaPass,
+        weight: 12,
+        scoreEarned: checkDeltaPass ? 12 : 0,
+        detail: selectedStrike
+          ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} (${selectedStrike.moneyness}) · Δ ${selectedStrike.estimatedDelta}${
+              selectedStrike.rolledToNextWeekExpiry ? ' · Next-Week Roll' : ''
+            }`
+          : 'Option chain unavailable',
+      },
+      {
+        key: 'bid_ask_spread_pct',
+        label: `Bid-Ask Spread ≤ ${cfg.max_bid_ask_spread_pct}%`,
+        passed: checkSpreadPctPass,
         weight: 10,
-        scoreEarned: checkVolPass ? 10 : 0,
-        detail: `Vol Ratio = ${volInfo.ratio}x (${volInfo.currentVolume.toLocaleString('en-IN')} vs Avg ${volInfo.avg10Volume.toLocaleString('en-IN')})`,
-      },
-      {
-        key: 'oi_confirmation',
-        label: 'Option OI Trend Confirmation',
-        passed: checkOiPass,
-        weight: 8,
-        scoreEarned: checkOiPass ? 8 : 0,
+        scoreEarned: checkSpreadPctPass ? 10 : 0,
         detail: selectedStrike
-          ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} OI ${selectedStrike.openInterest.toLocaleString('en-IN')} (${selectedStrike.oiChangePercent >= 0 ? '+' : ''}${selectedStrike.oiChangePercent}%)`
-          : 'Live option chain OI unavailable',
-      },
-      {
-        key: 'bid_ask_spread',
-        label: `Bid-Ask Spread ≤ ₹${cfg.max_bid_ask_spread.toFixed(2)}`,
-        passed: checkSpreadPass,
-        weight: 7,
-        scoreEarned: checkSpreadPass ? 7 : 0,
-        detail: selectedStrike
-          ? `Spread ₹${selectedStrike.bidAskSpreadInr.toFixed(2)} (Bid ₹${selectedStrike.bidPrice} / Ask ₹${selectedStrike.askPrice})`
-          : 'Option strike quote unavailable',
+          ? `Spread ${selectedStrike.bidAskSpreadPct}% (₹${selectedStrike.bidAskSpreadInr}) · Limit ₹${selectedStrike.limitEntryPrice} (Max chase ₹${selectedStrike.limitChaseMaxPrice})`
+          : 'Quote unavailable',
       },
     ];
 
-    const signalScore = ruleChecks.reduce((sum, itemCheck) => sum + itemCheck.scoreEarned, 0);
+    const signalScore = ruleChecks.reduce((sum, c) => sum + c.scoreEarned, 0);
     const allMandatoryPassed = ruleChecks.every((c) => c.passed);
-    const rejectionReasons: string[] = ruleChecks
+    const rejectionReasons = ruleChecks
       .filter((c) => !c.passed)
       .map((c) => `${c.label}: ${c.detail}`);
 
     if (matchingCooldown) {
       rejectionReasons.push(
-        `30-min SL Cooldown active for ${item.symbol} ${candidateOptionType} (${matchingCooldown.remainingMinutes}m left).`
+        `Cooldown active (${matchingCooldown.remainingMinutes}m remaining).`
       );
     }
 
@@ -1871,7 +2378,7 @@ class PrecisionTradingEngine {
         clearTimeout(timer);
       }
     } catch {
-      // Fallback to cached liveMarketFetcher spot
+      // Fallback cleanly
     }
 
     const live = liveMarketFetcher.getCachedData();
@@ -1967,7 +2474,7 @@ class PrecisionTradingEngine {
   }
 
   // ============================================================================
-  // TRADE EXECUTION WITH FULL GUARDRAIL ENFORCEMENT
+  // TRADE EXECUTION WITH LIMIT-WITH-CHASE (BEST BID + 1 TICK, MAX 0.5% FOR 2s)
   // ============================================================================
 
   public async executeQualifiedSignal(params: {
@@ -1988,28 +2495,25 @@ class PrecisionTradingEngine {
 
     this.inFlightExecutions.add(dedupeKey);
     try {
-      const sessionWindow = getPrecisionSessionWindow(cfg);
+      const sessionWindow = getPrecisionSessionWindow(cfg, new Date(), 'NSE');
       if (!sessionWindow.entriesAllowed && !params.bypassSessionCheckForPaperSim) {
         throw new Error(`Entry blocked by IST Time-of-Day Guardrail: ${sessionWindow.reason}`);
       }
 
       const guardrails = this.getDailyGuardrailState(params.actor.subscriberId, ist.dateStr);
       if (guardrails.autoTradingLocked) {
-        throw new Error(`Auto-trading is locked for today: ${guardrails.lockReason || 'Daily guardrail active.'}`);
-      }
-      if (guardrails.tradeCapReached) {
         throw new Error(
-          `Hard daily trade cap reached (${guardrails.tradesCompleted}/${cfg.max_trades_per_day}). Scanning stopped for today.`
+          `Auto-trading is locked for today: ${guardrails.lockReason || 'Daily guardrail active.'}`
         );
       }
-      if (guardrails.consecutiveLossLocked) {
+      if (guardrails.consecutiveLossLocked && !params.bypassSessionCheckForPaperSim) {
         throw new Error(
-          `Consecutive Stop-Loss circuit breaker active (${guardrails.consecutiveLosses}/${cfg.max_consecutive_losses}).`
+          `${cfg.cooldown_after_2_losses_min}-min cooldown active after ${cfg.max_consecutive_losses} consecutive losses (${guardrails.portfolioCooldownRemainingMin}m remaining).`
         );
       }
-      if (guardrails.dailyLossLocked) {
+      if (guardrails.tradeCapReached && !params.bypassSessionCheckForPaperSim) {
         throw new Error(
-          `Daily max loss limit (-₹${cfg.daily_max_loss_inr}) hit. New entries are blocked.`
+          `Hard daily trade cap reached (${guardrails.tradesCompleted}/${cfg.max_trades_per_day}).`
         );
       }
 
@@ -2018,34 +2522,52 @@ class PrecisionTradingEngine {
       if (!evaluation || !evaluation.qualified || !evaluation.selectedStrike) {
         const reason =
           evaluation?.rejectionReasons?.slice(0, 3).join(' | ') ||
-          `Signal score below ${cfg.min_signal_score} or mandatory alignment rules failed.`;
+          `Signal score below ${cfg.min_signal_score} or entry filters failed.`;
         throw new Error(`${symbolUpper} is NOT qualified for entry: ${reason}`);
       }
 
       const strike = evaluation.selectedStrike;
 
-      // Enforce 30-min SL cooldown on index + direction
-      const cooldownKey = `${symbolUpper}:${strike.optionType}`;
-      const activeCd = guardrails.activeCooldowns.find((c) => c.key === cooldownKey);
-      if (activeCd) {
+      // Reject order if Bid-Ask spread > 1.5%
+      if (strike.bidAskSpreadPct > cfg.max_bid_ask_spread_pct) {
         throw new Error(
-          `30-minute re-entry cooldown active for ${symbolUpper} ${strike.optionType} (${activeCd.remainingMinutes} min remaining).`
+          `Order rejected: Bid-Ask spread ${strike.bidAskSpreadPct}% exceeds maximum allowed ${cfg.max_bid_ask_spread_pct}%.`
         );
       }
 
-      // Check existing open position in same symbol for this subscriber
       const db = getDb();
-      const existingOpen = db
-        .prepare(
-          `SELECT id FROM Precision_Engine_Trades
-           WHERE subscriber_id = ? AND symbol = ? AND status = 'OPEN' AND is_simulation = 0 LIMIT 1`
-        )
-        .get(params.actor.subscriberId, symbolUpper) as { id: string } | undefined;
-      if (existingOpen) {
-        throw new Error(`An open Precision position already exists for ${symbolUpper}.`);
+      if (!params.bypassSessionCheckForPaperSim) {
+        const existingOpen = db
+          .prepare(
+            `SELECT id FROM Precision_Engine_Trades
+             WHERE subscriber_id = ? AND symbol = ? AND status = 'OPEN' AND is_simulation = 0 LIMIT 1`
+          )
+          .get(params.actor.subscriberId, symbolUpper) as { id: string } | undefined;
+        if (existingOpen) {
+          throw new Error(`An open Precision position already exists for ${symbolUpper}.`);
+        }
       }
 
-      let entryPrice = strike.ltp;
+      // Compute Limit-with-Chase price (Best Bid + 1 tick, max 0.5% chase for 2s)
+      const chaseQuote = computeLimitWithChaseQuote({
+        bidPrice: strike.bidPrice,
+        askPrice: strike.askPrice,
+        ltp: strike.ltp,
+        tickOffset: cfg.limit_chase_tick_offset,
+        maxChasePct: cfg.limit_chase_max_pct,
+      });
+
+      let entryPrice =
+        cfg.order_execution_type === 'LIMIT_WITH_CHASE'
+          ? chaseQuote.expectedFillPrice
+          : strike.ltp;
+      let executionMethod: PrecisionTradePosition['executionMethod'] =
+        cfg.order_execution_type === 'LIMIT_WITH_CHASE'
+          ? params.bypassSessionCheckForPaperSim || cfg.trading_mode !== 'LIVE'
+            ? 'PAPER_LIMIT_CHASE'
+            : 'LIMIT_WITH_CHASE'
+          : 'MARKET';
+
       let resolvedTradingsymbol = strike.tradingsymbol;
       let resolvedToken = strike.symboltoken;
       let brokerOrderId: string | null = null;
@@ -2053,13 +2575,11 @@ class PrecisionTradingEngine {
       const lotSize = strike.lotSize;
       const quantity = lots * lotSize;
 
-      // MASTER LIVE SAFETY ENFORCEMENT — strictly block live broker API orders unless Static IP & SmartAPI verified
+      // MASTER LIVE SAFETY ENFORCEMENT
       if (cfg.trading_mode === 'LIVE' && !params.bypassSessionCheckForPaperSim) {
         const liveSafety = this.evaluateLiveSafety();
         if (!liveSafety.liveOrderExecutionAllowed) {
-          throw new Error(
-            `LIVE ORDER BLOCKED: ${liveSafety.blockingReasons.join(' ')}`
-          );
+          throw new Error(`LIVE ORDER BLOCKED: ${liveSafety.blockingReasons.join(' ')}`);
         }
 
         const brokerCtx: AngelBrokerSessionContext = {
@@ -2087,11 +2607,14 @@ class PrecisionTradingEngine {
             symboltoken: resolvedToken,
             side: 'BUY',
             quantity: lots * (resolved.lotsize || lotSize),
-            ordertype: 'MARKET',
+            ordertype: cfg.order_execution_type === 'LIMIT_WITH_CHASE' ? 'LIMIT' : 'MARKET',
             producttype: 'INTRADAY',
             variety: 'NORMAL',
             duration: 'DAY',
-            price: entryPrice,
+            price:
+              cfg.order_execution_type === 'LIMIT_WITH_CHASE'
+                ? chaseQuote.maxChasePrice
+                : entryPrice,
             orderPurpose: 'ENTRY',
             idempotencyKey: `PREC-BUY-${params.actor.subscriberId}-${resolvedTradingsymbol}-${ist.dateStr}-${Date.now()}`,
           },
@@ -2107,18 +2630,18 @@ class PrecisionTradingEngine {
           entryPrice = roundToTick(orderRes.executionPrice);
         }
       } else {
-        brokerOrderId = `PAPER-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+        brokerOrderId = `PAPER-LMT-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
       }
 
       const initialRiskPerUnit = Math.max(
         0.5,
         Number((entryPrice - strike.initialSlPremium).toFixed(2))
       );
-      const initialStopLoss = roundToTick(Math.max(0.05, entryPrice - initialRiskPerUnit));
-      const stage1TriggerPrice = roundToTick(entryPrice + initialRiskPerUnit);
+      const initialStopLoss = roundToTick(Math.max(TICK_SIZE, entryPrice - initialRiskPerUnit));
+      const stage1TriggerPrice = roundToTick(entryPrice + initialRiskPerUnit); // 1:1 R:R
       const stage2TriggerPrice = roundToTick(
         entryPrice + initialRiskPerUnit * cfg.partial_book_50pct_at_rr
-      );
+      ); // 1:1.5 R:R
 
       const trade: PrecisionTradePosition = {
         id: `PRC-${crypto.randomUUID().slice(0, 10).toUpperCase()}`,
@@ -2148,9 +2671,13 @@ class PrecisionTradingEngine {
         initialStopLoss,
         initialRiskPerUnit,
         activeStopLoss: initialStopLoss,
+        chandelierStopPrice: null,
         stage1TriggerPrice,
         stage2TriggerPrice,
         exitStage: 'INITIAL_ATR_SL',
+        candlesElapsed: 0,
+        reachedHalfR: false,
+        executionMethod,
         partialBookedAt: null,
         partialBookedPrice: null,
         realizedPartialPnl: 0,
@@ -2179,8 +2706,9 @@ class PrecisionTradingEngine {
           initial_lots, initial_quantity, remaining_lots, remaining_quantity,
           booked_partial_lots, booked_partial_quantity,
           entry_price, current_premium, highest_premium, atr14_at_entry,
-          initial_stop_loss, initial_risk_per_unit, active_stop_loss,
+          initial_stop_loss, initial_risk_per_unit, active_stop_loss, chandelier_stop_price,
           stage1_trigger_price, stage2_trigger_price, exit_stage,
+          candles_elapsed, reached_half_r, execution_method,
           partial_booked_at, partial_booked_price, realized_partial_pnl,
           current_ema9_5m, last_closed_5m_close, signal_score,
           unrealized_pnl, total_pnl, pnl_percent, status,
@@ -2192,6 +2720,7 @@ class PrecisionTradingEngine {
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
@@ -2229,9 +2758,13 @@ class PrecisionTradingEngine {
         trade.initialStopLoss,
         trade.initialRiskPerUnit,
         trade.activeStopLoss,
+        trade.chandelierStopPrice,
         trade.stage1TriggerPrice,
         trade.stage2TriggerPrice,
         trade.exitStage,
+        trade.candlesElapsed,
+        trade.reachedHalfR ? 1 : 0,
+        trade.executionMethod,
         trade.partialBookedAt,
         trade.partialBookedPrice,
         trade.realizedPartialPnl,
@@ -2259,7 +2792,8 @@ class PrecisionTradingEngine {
   }
 
   // ============================================================================
-  // 3-STAGE DYNAMIC STOP-LOSS, PARTIAL BOOKING & 5m EMA 9 TRAILING EXIT MANAGER
+  // DYNAMIC EXITS: 1.5x ATR SL, 1:1 BE+CHARGES, 1:1.5 50% BOOK,
+  // 9-EMA OR 1.0x ATR CHANDELIER TRAIL, & 8-CANDLE +0.5R TIME EXIT
   // ============================================================================
 
   public async processPositionTick(params: {
@@ -2267,6 +2801,8 @@ class PrecisionTradingEngine {
     currentPremium: number;
     currentEma9_5m?: number | null;
     closed5mCandleClose?: number | null;
+    currentAtr14_5m?: number | null;
+    candlesElapsedOverride?: number;
     forceCloseStatus?: PrecisionTradePosition['status'];
     forceCloseReason?: string;
   }): Promise<{
@@ -2274,7 +2810,6 @@ class PrecisionTradingEngine {
     events: string[];
   }> {
     this.ensureSchema();
-    const db = getDb();
     const cfg = this.getConfig();
     const nowIso = new Date().toISOString();
     const events: string[] = [];
@@ -2285,6 +2820,25 @@ class PrecisionTradingEngine {
     const ltp = roundToTick(params.currentPremium);
     trade.currentPremium = ltp;
     trade.highestPremium = Math.max(trade.highestPremium, ltp);
+
+    // Track candles elapsed since entry (1 candle = 5 minutes)
+    const computedCandles = Math.max(
+      trade.candlesElapsed,
+      Math.floor((Date.now() - Date.parse(trade.entryTime)) / (5 * 60 * 1000))
+    );
+    trade.candlesElapsed =
+      typeof params.candlesElapsedOverride === 'number'
+        ? Math.max(0, Math.floor(params.candlesElapsedOverride))
+        : computedCandles;
+
+    // Check whether trade ever reached +0.5R
+    const halfRTrigger = roundToTick(
+      trade.entryPrice + trade.initialRiskPerUnit * cfg.time_exit_min_rr
+    );
+    if (trade.highestPremium >= halfRTrigger) {
+      trade.reachedHalfR = true;
+    }
+
     if (typeof params.currentEma9_5m === 'number' && params.currentEma9_5m > 0) {
       trade.currentEma9_5m = Number(params.currentEma9_5m.toFixed(2));
     }
@@ -2326,7 +2880,7 @@ class PrecisionTradingEngine {
       return res?.orderId || null;
     };
 
-    // Force close override (Daily Max Loss, Profit Lock Floor, 15:15 Auto Square-Off, Emergency Stop, Manual Exit)
+    // Force close override
     if (params.forceCloseStatus) {
       const exitOrderId = await placeBrokerSellIfLive(trade.remainingQuantity, 'EXIT');
       const finalRemainingPnl = (ltp - trade.entryPrice) * trade.remainingQuantity;
@@ -2349,23 +2903,35 @@ class PrecisionTradingEngine {
       return { trade, events };
     }
 
-    // STAGE 1: Breakeven Shift at 1:1 R:R -> Move SL to Entry Price + ₹2
+    // STAGE 1: Breakeven Shift (+ brokerage/taxes) at 1:1 R:R
     if (trade.exitStage === 'INITIAL_ATR_SL' && ltp >= trade.stage1TriggerPrice) {
-      const breakevenSl = roundToTick(trade.entryPrice + cfg.breakeven_plus_inr);
+      const beBuffer = estimateBrokerageBufferPerUnit(
+        trade.entryPrice,
+        trade.initialQuantity,
+        cfg.breakeven_plus_inr
+      );
+      const breakevenSl = roundToTick(trade.entryPrice + beBuffer);
       trade.activeStopLoss = Math.max(trade.activeStopLoss, breakevenSl);
       trade.exitStage = 'STAGE_1_BREAKEVEN_PLUS_2';
-      const msg = `Stage 1 (1:1 R:R hit @ ₹${ltp}): Stop-Loss moved to Breakeven +₹${cfg.breakeven_plus_inr} (₹${trade.activeStopLoss}).`;
+      const msg = `Stage 1 (1:1 R:R hit @ ₹${ltp}): Stop-Loss moved to Breakeven + brokerage/taxes (₹${trade.activeStopLoss}).`;
       events.push(msg);
       this.logAlert('INFO', 'EXIT_STAGE', `${trade.tradingsymbol} — ${msg}`, `TradeId=${trade.id}`);
     }
 
-    // STAGE 2: Partial Profit Booking (50% Qty in exact lot multiples) at 1:2 R:R -> Move remaining SL to 1:1 profit level
+    // STAGE 2: Partial Booking 50% at 1:1.5 R:R + Activate Runner Trail (9-EMA or 1.0x ATR Chandelier)
     if (
       (trade.exitStage === 'INITIAL_ATR_SL' || trade.exitStage === 'STAGE_1_BREAKEVEN_PLUS_2') &&
       ltp >= trade.stage2TriggerPrice
     ) {
       const split = computePartialBookingLots(trade.remainingLots, trade.lotSize);
-      const oneToOneProfitSl = roundToTick(trade.entryPrice + trade.initialRiskPerUnit);
+      const beBuffer = estimateBrokerageBufferPerUnit(
+        trade.entryPrice,
+        trade.initialQuantity,
+        cfg.breakeven_plus_inr
+      );
+      const protectedSl = roundToTick(
+        Math.max(trade.entryPrice + beBuffer, trade.entryPrice + trade.initialRiskPerUnit * 0.5)
+      );
 
       if (split.partialQuantity > 0) {
         const partialOrderId = await placeBrokerSellIfLive(split.partialQuantity, 'PARTIAL');
@@ -2378,62 +2944,100 @@ class PrecisionTradingEngine {
         trade.partialBookedPrice = ltp;
         trade.partialBrokerOrderId = partialOrderId;
         trade.realizedPartialPnl = Number((trade.realizedPartialPnl + bookedPnl).toFixed(2));
-        trade.activeStopLoss = Math.max(trade.activeStopLoss, oneToOneProfitSl);
+        trade.activeStopLoss = Math.max(trade.activeStopLoss, protectedSl);
         trade.exitStage = 'STAGE_3_5M_EMA9_RUNNER';
 
-        const msg = `Stage 2 (1:2 R:R hit @ ₹${ltp}): Booked 50% (${split.partialLots} lots / ${split.partialQuantity} qty, Realized +₹${bookedPnl.toFixed(0)}). Remaining ${split.afterLots} lots SL moved to 1:1 level (₹${trade.activeStopLoss}) & trailing on 5m EMA 9.`;
+        const msg = `Stage 2 (1:${cfg.partial_book_50pct_at_rr} R:R hit @ ₹${ltp}): Booked 50% (${split.partialLots} lots / ${split.partialQuantity} qty, +₹${bookedPnl.toFixed(0)}). Remaining 50% trailing via 9-EMA / ${cfg.chandelier_atr_multiplier}x ATR Chandelier.`;
         events.push(msg);
         this.logAlert('INFO', 'EXIT_STAGE', `${trade.tradingsymbol} — ${msg}`, `TradeId=${trade.id}`);
       } else {
-        // 1-lot minimum position: cannot split fractional lots; lock SL strictly at 1:1 profit level & trail runner on 5m EMA 9
-        trade.activeStopLoss = Math.max(trade.activeStopLoss, oneToOneProfitSl);
+        trade.activeStopLoss = Math.max(trade.activeStopLoss, protectedSl);
         trade.partialBookedAt = nowIso;
         trade.partialBookedPrice = ltp;
         trade.exitStage = 'STAGE_3_5M_EMA9_RUNNER';
-        const msg = `Stage 2 (1:2 R:R hit @ ₹${ltp}): 1-lot min position kept whole (no fractional lots); SL locked at 1:1 profit level (₹${trade.activeStopLoss}) & Stage 3 5m EMA 9 runner active.`;
+        const msg = `Stage 2 (1:${cfg.partial_book_50pct_at_rr} R:R hit @ ₹${ltp}): 1-lot min retained; SL locked at ₹${trade.activeStopLoss} & runner trailing on 9-EMA / ${cfg.chandelier_atr_multiplier}x ATR Chandelier.`;
         events.push(msg);
         this.logAlert('INFO', 'EXIT_STAGE', `${trade.tradingsymbol} — ${msg}`, `TradeId=${trade.id}`);
       }
     }
 
-    // STAGE 3: Trend Runner Trailing (> 1:2 R:R) — Exit remaining qty immediately if 5m candle closes across 5m EMA 9
+    // Update 1.0x ATR Chandelier Stop when in Stage 3 Runner
+    if (trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
+      const atrUnderlying =
+        typeof params.currentAtr14_5m === 'number' && params.currentAtr14_5m > 0
+          ? params.currentAtr14_5m
+          : trade.atr14AtEntry;
+      // Translate 1.0x ATR(14) into option premium distance via ~0.55 delta
+      const chandelierDist =
+        atrUnderlying > 0
+          ? roundToTick(atrUnderlying * cfg.chandelier_atr_multiplier * 0.55)
+          : roundToTick(trade.initialRiskPerUnit / Math.max(1, cfg.sl_atr_multiplier));
+      const candidateChandelier = roundToTick(Math.max(TICK_SIZE, trade.highestPremium - chandelierDist));
+      trade.chandelierStopPrice = Math.max(
+        trade.chandelierStopPrice || 0,
+        candidateChandelier,
+        trade.activeStopLoss
+      );
+    }
+
+    // Evaluate exit triggers
     let shouldExit = false;
     let exitStatus: PrecisionTradePosition['status'] = 'SL_EXIT';
     let exitReason = '';
 
+    // 1. Time-Based Exit: if trade does not reach +0.5R within 8 candles
     if (
-      trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER' &&
-      trade.currentEma9_5m &&
-      trade.lastClosed5mClose
+      cfg.time_exit_enabled &&
+      !trade.reachedHalfR &&
+      trade.candlesElapsed >= cfg.time_exit_candles
     ) {
-      const ema9Broken =
-        trade.optionType === 'CE'
-          ? trade.lastClosed5mClose < trade.currentEma9_5m
-          : trade.lastClosed5mClose > trade.currentEma9_5m;
-      if (ema9Broken) {
+      shouldExit = true;
+      exitStatus = 'TIME_EXIT_8_CANDLES';
+      exitReason = `Time-Based Exit: Trade did not reach +${cfg.time_exit_min_rr}R (₹${halfRTrigger}) within ${cfg.time_exit_candles} candles (peak ₹${trade.highestPremium}).`;
+    }
+
+    // 2. Stage 3 Runner Exit: 9-EMA candle-close OR 1.0x ATR Chandelier Stop
+    if (!shouldExit && trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
+      if (trade.currentEma9_5m && trade.lastClosed5mClose) {
+        const ema9Broken =
+          trade.optionType === 'CE'
+            ? trade.lastClosed5mClose < trade.currentEma9_5m
+            : trade.lastClosed5mClose > trade.currentEma9_5m;
+        if (ema9Broken) {
+          shouldExit = true;
+          exitStatus = 'STAGE_3_EMA9_EXIT';
+          exitReason = `Stage 3 Runner Exit: 5m candle closed ${
+            trade.optionType === 'CE' ? 'below' : 'above'
+          } 9-EMA (${trade.lastClosed5mClose} vs EMA9 ${trade.currentEma9_5m}).`;
+        }
+      }
+      if (
+        !shouldExit &&
+        cfg.trail_remaining_with === 'EMA9_OR_CHANDELIER_1ATR' &&
+        trade.chandelierStopPrice &&
+        ltp <= trade.chandelierStopPrice
+      ) {
         shouldExit = true;
-        exitStatus = 'STAGE_3_EMA9_EXIT';
-        exitReason = `Stage 3 Runner Exit: 5m candle closed ${
-          trade.optionType === 'CE' ? 'below' : 'above'
-        } 5m EMA 9 (${trade.lastClosed5mClose} vs EMA9 ${trade.currentEma9_5m}).`;
+        exitStatus = 'STAGE_3_CHANDELIER_EXIT';
+        exitReason = `Stage 3 Runner Exit: ${cfg.chandelier_atr_multiplier}x ATR Chandelier stop hit @ ₹${ltp} (Chandelier SL ₹${trade.chandelierStopPrice}).`;
       }
     }
 
-    // Stop-Loss check (applies across all 3 stages)
+    // 3. Hard / Breakeven / Protected Stop-Loss check
     if (!shouldExit && ltp <= trade.activeStopLoss) {
       shouldExit = true;
       if (trade.exitStage === 'STAGE_1_BREAKEVEN_PLUS_2') {
         exitStatus = 'STAGE_1_BE_EXIT';
-        exitReason = `Stage 1 Breakeven (+₹${cfg.breakeven_plus_inr}) SL triggered @ ₹${ltp} (SL ₹${trade.activeStopLoss}).`;
+        exitReason = `Stage 1 Breakeven (+brokerage/taxes) SL triggered @ ₹${ltp} (SL ₹${trade.activeStopLoss}).`;
       } else if (
         trade.exitStage === 'STAGE_2_PARTIAL_50PCT_BOOKED' ||
         trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER'
       ) {
         exitStatus = 'STAGE_2_1R_SL_EXIT';
-        exitReason = `Stage 2/3 Protected 1:1 Profit SL triggered @ ₹${ltp} (SL ₹${trade.activeStopLoss}).`;
+        exitReason = `Protected Trailing SL triggered @ ₹${ltp} (SL ₹${trade.activeStopLoss}).`;
       } else {
         exitStatus = 'SL_EXIT';
-        exitReason = `Initial 1.2x ATR Stop-Loss hit @ ₹${ltp} (SL ₹${trade.activeStopLoss}). 30-min cooldown started.`;
+        exitReason = `Initial ${cfg.sl_atr_multiplier}x ATR Stop-Loss hit @ ₹${ltp} (SL ₹${trade.activeStopLoss}).`;
       }
     }
 
@@ -2465,7 +3069,6 @@ class PrecisionTradingEngine {
       return { trade, events };
     }
 
-    // Still OPEN — update unrealized & total PnL
     trade.unrealizedPnl = Number(((ltp - trade.entryPrice) * trade.remainingQuantity).toFixed(2));
     trade.totalPnl = Number((trade.realizedPartialPnl + trade.unrealizedPnl).toFixed(2));
     trade.pnlPercent = Number(((trade.totalPnl / initialNotional) * 100).toFixed(2));
@@ -2480,7 +3083,9 @@ class PrecisionTradingEngine {
         remaining_lots = ?, remaining_quantity = ?,
         booked_partial_lots = ?, booked_partial_quantity = ?,
         current_premium = ?, highest_premium = ?, active_stop_loss = ?,
-        exit_stage = ?, partial_booked_at = ?, partial_booked_price = ?,
+        chandelier_stop_price = ?, exit_stage = ?,
+        candles_elapsed = ?, reached_half_r = ?,
+        partial_booked_at = ?, partial_booked_price = ?,
         realized_partial_pnl = ?, current_ema9_5m = ?, last_closed_5m_close = ?,
         unrealized_pnl = ?, total_pnl = ?, pnl_percent = ?,
         status = ?, partial_broker_order_id = ?, exit_broker_order_id = ?,
@@ -2494,7 +3099,10 @@ class PrecisionTradingEngine {
       trade.currentPremium,
       trade.highestPremium,
       trade.activeStopLoss,
+      trade.chandelierStopPrice,
       trade.exitStage,
+      trade.candlesElapsed,
+      trade.reachedHalfR ? 1 : 0,
       trade.partialBookedAt,
       trade.partialBookedPrice,
       trade.realizedPartialPnl,
@@ -2520,49 +3128,44 @@ class PrecisionTradingEngine {
     const nowIso = new Date().toISOString();
 
     const nextTradesCompleted = Number(row.trades_completed || 0) + 1;
-    const isSlLoss = trade.status === 'SL_EXIT' || trade.totalPnl < 0;
-    const nextConsecLosses = isSlLoss ? Number(row.consecutive_losses || 0) + 1 : 0;
+    const isLoss = trade.status === 'SL_EXIT' || trade.totalPnl < 0;
+    const nextConsecLosses = isLoss ? Number(row.consecutive_losses || 0) + 1 : 0;
 
-    // Update 30-min SL cooldown map if SL hit
     const { rawMap } = this.parseCooldowns(row.cooldowns_json);
-    if (trade.status === 'SL_EXIT') {
-      const cdKey = `${trade.symbol}:${trade.optionType}`;
-      const expiresAt = new Date(
-        Date.now() + cfg.cooldown_minutes_after_sl * 60 * 1000
+    let portfolioCooldownUntil: string | null = row.portfolio_cooldown_until
+      ? String(row.portfolio_cooldown_until)
+      : null;
+
+    // Fine-tuned Portfolio Protection: 60-min cooldown after 2 consecutive losses
+    if (nextConsecLosses >= cfg.max_consecutive_losses) {
+      portfolioCooldownUntil = new Date(
+        Date.now() + cfg.cooldown_after_2_losses_min * 60 * 1000
       ).toISOString();
-      rawMap[cdKey] = { triggeredAt: nowIso, expiresAt };
+      rawMap['PORTFOLIO:ALL'] = {
+        triggeredAt: nowIso,
+        expiresAt: portfolioCooldownUntil,
+      };
       this.logAlert(
-        'WARNING',
+        'CRITICAL',
         'COOLDOWN',
-        `30-min SL Cooldown activated for ${trade.symbol} ${trade.optionType}.`,
-        `Expires at ${expiresAt}`
+        `${cfg.cooldown_after_2_losses_min}-min Portfolio Cooldown activated after ${nextConsecLosses} consecutive losses.`,
+        `Subscriber=${trade.subscriberId}, CooldownUntil=${portfolioCooldownUntil}`
       );
-    }
-
-    let autoLocked = Boolean(row.auto_trading_locked);
-    let lockReason: string | null = row.lock_reason ? String(row.lock_reason) : null;
-
-    if (nextConsecLosses >= cfg.max_consecutive_losses && !autoLocked) {
-      autoLocked = true;
-      lockReason = `${cfg.max_consecutive_losses} consecutive Stop-Loss hits reached — auto-trading automatically disabled for the rest of today.`;
-      this.logAlert('CRITICAL', 'CIRCUIT_BREAKER', lockReason, `Subscriber=${trade.subscriberId}`);
     }
 
     db.prepare(
       `UPDATE Precision_Engine_Daily_State SET
         trades_completed = ?,
         consecutive_losses = ?,
-        auto_trading_locked = ?,
-        lock_reason = ?,
         cooldowns_json = ?,
+        portfolio_cooldown_until = ?,
         updated_at = ?
        WHERE subscriber_id = ? AND trade_date = ?`
     ).run(
       nextTradesCompleted,
       nextConsecLosses,
-      autoLocked ? 1 : 0,
-      lockReason,
       JSON.stringify(rawMap),
+      portfolioCooldownUntil,
       nowIso,
       trade.subscriberId,
       trade.tradeDate
@@ -2570,8 +3173,10 @@ class PrecisionTradingEngine {
   }
 
   /**
-   * Evaluates portfolio-level circuit breakers (Daily Max Loss -₹1,500, Daily Trailing Profit Lock ₹2,500 -> ₹1,800,
-   * and 15:15 IST Auto Square-Off) for every subscriber with active positions today.
+   * Portfolio Protection Enforcement:
+   * - Hard Daily Loss Cap (-daily_max_loss_inr)
+   * - Trailing Daily Profit Lock (once daily P&L > +3% of capital, protect 50% of peak intraday profit)
+   * - 15:15 IST Auto Square-Off
    */
   public async enforcePortfolioGuardrails(
     subscriberId: string,
@@ -2579,26 +3184,32 @@ class PrecisionTradingEngine {
   ): Promise<{ squaredOffCount: number; reason: string | null }> {
     const cfg = this.getConfig();
     const ist = getIstDateMeta();
-    const sessionWindow = getPrecisionSessionWindow(cfg);
+    const sessionWindow = getPrecisionSessionWindow(cfg, new Date(), 'NSE');
     const db = getDb();
 
     const openTrades = this.getTradesForSubscriber(subscriberId, ist.dateStr, 'OPEN', false);
     const state = this.getDailyGuardrailState(subscriberId, ist.dateStr);
     const row = this.ensureDailyStateRow(subscriberId, ist.dateStr);
 
-    // Track peak MTM & arm Trailing Profit Lock when crossing ₹2,500
+    const triggerInr = Math.round(
+      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
+    );
     let profitLockArmed = Boolean(row.profit_lock_armed);
-    let peakPnl = Math.max(Number(row.profit_lock_peak_pnl || 0), state.dailyMtmPnl);
+    const peakPnl = Math.max(Number(row.profit_lock_peak_pnl || 0), state.dailyMtmPnl);
 
-    if (!profitLockArmed && state.dailyMtmPnl >= cfg.daily_profit_lock_trigger_inr) {
+    if (!profitLockArmed && state.dailyMtmPnl >= triggerInr) {
       profitLockArmed = true;
       this.logAlert(
         'INFO',
         'PROFIT_LOCK',
-        `Daily Trailing Profit Lock ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (Trigger ₹${cfg.daily_profit_lock_trigger_inr}, Floor ₹${cfg.daily_profit_floor_inr}).`,
+        `Trailing Daily Profit Lock ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (> +${cfg.daily_profit_lock_trigger_pct}% of capital). Protecting ${cfg.daily_profit_lock_protect_pct}% of peak intraday profit.`,
         `Subscriber=${subscriberId}`
       );
     }
+
+    const dynamicProfitFloor = Number(
+      ((peakPnl * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2)
+    );
 
     db.prepare(
       `UPDATE Precision_Engine_Daily_State
@@ -2620,11 +3231,11 @@ class PrecisionTradingEngine {
 
     if (state.dailyMtmPnl <= -Math.abs(cfg.daily_max_loss_inr)) {
       triggerStatus = 'DAILY_LOSS_LOCK_EXIT';
-      triggerReason = `Daily Max Loss limit (-₹${cfg.daily_max_loss_inr}) breached (MTM ₹${state.dailyMtmPnl.toFixed(0)}). All open positions squared off and auto-trading locked.`;
+      triggerReason = `Hard Daily Loss Cap (-₹${cfg.daily_max_loss_inr}) breached (MTM ₹${state.dailyMtmPnl.toFixed(0)}). All open positions squared off and trading locked.`;
       lockForDay = true;
-    } else if (profitLockArmed && state.dailyMtmPnl <= cfg.daily_profit_floor_inr) {
+    } else if (profitLockArmed && state.dailyMtmPnl <= dynamicProfitFloor) {
       triggerStatus = 'PROFIT_LOCK_FLOOR_EXIT';
-      triggerReason = `Daily Trailing Profit Lock Floor (₹${cfg.daily_profit_floor_inr}) hit after peaking at ₹${peakPnl.toFixed(0)}. All open positions exited and auto-trading locked for today.`;
+      triggerReason = `Trailing Daily Profit Lock Floor (₹${dynamicProfitFloor.toFixed(0)} = ${cfg.daily_profit_lock_protect_pct}% of ₹${peakPnl.toFixed(0)} peak) hit. All positions exited and day locked.`;
       lockForDay = true;
       markProfitLockTriggered = true;
     } else if (sessionWindow.shouldSquareOff && openTrades.length > 0) {
@@ -2734,9 +3345,8 @@ class PrecisionTradingEngine {
       const cfg = this.getConfig();
       const ist = getIstDateMeta();
       const livePremiumMap = new Map<string, number>();
-      const ema9Map = new Map<string, { ema9: number; close5m: number }>();
+      const ema9Map = new Map<string, { ema9: number; close5m: number; atr14: number }>();
 
-      // Evaluate all universe indices
       const evaluations = await Promise.all(
         PRECISION_UNIVERSE.map(async (item) => {
           const candleData = await this.fetchMultiTfCandles(item);
@@ -2767,6 +3377,7 @@ class PrecisionTradingEngine {
             ema9Map.set(item.symbol, {
               ema9: evalResult.indicators.ema9_5m,
               close5m: evalResult.indicators.close5m,
+              atr14: evalResult.indicators.atr14_5m,
             });
           }
           this.latestEvaluations.set(item.symbol, evalResult);
@@ -2774,7 +3385,6 @@ class PrecisionTradingEngine {
         })
       );
 
-      // Update all OPEN positions across subscribers with live premiums & 5m EMA 9
       const db = getDb();
       const openRows = db
         .prepare(`SELECT * FROM Precision_Engine_Trades WHERE status = 'OPEN' AND is_simulation = 0`)
@@ -2794,10 +3404,10 @@ class PrecisionTradingEngine {
           currentPremium: ltp,
           currentEma9_5m: emaInfo?.ema9 ?? null,
           closed5mCandleClose: emaInfo?.close5m ?? null,
+          currentAtr14_5m: emaInfo?.atr14 ?? null,
         });
       }
 
-      // Enforce daily circuit breakers, profit lock & 15:15 auto square-off for each active subscriber
       for (const subId of touchedSubscribers) {
         await this.enforcePortfolioGuardrails(subId, livePremiumMap);
       }
@@ -2814,7 +3424,7 @@ class PrecisionTradingEngine {
     const cfg = this.getConfig();
     if (!cfg.auto_trading_enabled) return { placed: 0, symbols: [] };
 
-    const sessionWindow = getPrecisionSessionWindow(cfg);
+    const sessionWindow = getPrecisionSessionWindow(cfg, new Date(), 'NSE');
     if (!sessionWindow.entriesAllowed) return { placed: 0, symbols: [] };
 
     if (cfg.trading_mode === 'LIVE') {
@@ -2830,7 +3440,7 @@ class PrecisionTradingEngine {
     };
 
     const guardrails = this.getDailyGuardrailState(adminActor.subscriberId);
-    if (guardrails.autoTradingLocked || guardrails.tradeCapReached) {
+    if (guardrails.autoTradingLocked || guardrails.consecutiveLossLocked || guardrails.tradeCapReached) {
       return { placed: 0, symbols: [] };
     }
 
@@ -2843,7 +3453,9 @@ class PrecisionTradingEngine {
 
     for (const candidate of qualified) {
       const freshGuard = this.getDailyGuardrailState(adminActor.subscriberId);
-      if (freshGuard.autoTradingLocked || freshGuard.tradeCapReached) break;
+      if (freshGuard.autoTradingLocked || freshGuard.consecutiveLossLocked || freshGuard.tradeCapReached) {
+        break;
+      }
       try {
         await this.executeQualifiedSignal({
           symbol: candidate.symbol,
@@ -2852,9 +3464,9 @@ class PrecisionTradingEngine {
         });
         placed += 1;
         symbols.push(candidate.symbol);
-        break; // Highest-scored single setup per cycle to stay disciplined
+        break;
       } catch {
-        // Blocked by cooldown/existing position — move to next
+        // Move to next
       }
     }
 
@@ -2862,16 +3474,18 @@ class PrecisionTradingEngine {
   }
 
   /**
-   * Full Paper-Mode 3-Stage Exit Simulator (strictly PAPER_FIRST_5_DAYS — never sends live orders).
-   * Demonstrates & validates:
-   *  - Initial 1.2x ATR SL & ₹1,000 max risk sizing (2 lots x 25 = 50 qty, ₹10/unit SL = ₹500 risk)
-   *  - Stage 1 (1:1 R:R): Move SL to Entry + ₹2
-   *  - Stage 2 (1:2 R:R): Book 50% (1 lot / 25 qty exact multiple) + move SL of remaining 1 lot to 1:1 level
-   *  - Stage 3 (>1:2 R:R): Exit remaining 1 lot when 5m candle closes below 5m EMA 9
+   * Full Paper-Mode 3-Stage Exit Simulator (strictly PAPER — never sends live orders).
+   * Validates Limit-with-Chase entry -> 1.5x ATR SL -> 1:1 BE+charges -> 1:1.5 50% partial -> 9-EMA / 1.0x ATR Chandelier exit.
    */
   public async runPaperThreeStageSimulation(actor: PrecisionActor): Promise<{
     trade: PrecisionTradePosition;
-    stageTimeline: Array<{ step: string; premium: number; activeStopLoss: number; exitStage: string; events: string[] }>;
+    stageTimeline: Array<{
+      step: string;
+      premium: number;
+      activeStopLoss: number;
+      exitStage: string;
+      events: string[];
+    }>;
   }> {
     this.ensureSchema();
     const cfg = this.getConfig();
@@ -2880,7 +3494,7 @@ class PrecisionTradingEngine {
     const entryPrice = 120;
     const riskPerUnit = 10;
     const lotSize = 25;
-    const lots = 2; // 2 lots * 25 = 50 qty -> Max Risk = 50 * ₹10 = ₹500 <= ₹1,000
+    const lots = 2; // 2 lots * 25 = 50 qty -> Max Risk = ₹500 <= ₹1,000
 
     const mockEval: PrecisionSignalEvaluation = {
       signalId: `SIM-${Date.now()}`,
@@ -2888,7 +3502,7 @@ class PrecisionTradingEngine {
       exchange: 'NFO',
       direction: 'BUY_CE',
       qualified: true,
-      signalScore: 95,
+      signalScore: 96,
       minScoreRequired: cfg.min_signal_score,
       statusLabel: 'QUALIFIED',
       indicators: {
@@ -2899,13 +3513,18 @@ class PrecisionTradingEngine {
         vwap_15m: 24455,
         trend15m: 'BULLISH',
         close5m: 24500,
+        open5m: 24476,
+        candleBody5m: 24,
+        candleBodyAtrRatio: 1.5,
+        candleCloseConfirmed: true,
+        spotVsVwapAligned: true,
         ema9_5m: 24488,
         ema21_5m: 24462,
         ema50_5m: 24420,
         emaStack5m: 'BULLISH',
         supertrend10_2: 'GREEN',
         supertrendValue: 24450,
-        adx14_5m: 31.4,
+        adx14_5m: 28.4,
         plusDi14: 34.2,
         minusDi14: 14.8,
         rsi14_5m: 63.5,
@@ -2927,11 +3546,17 @@ class PrecisionTradingEngine {
         expiryDate: ist.dateStr,
         isExpiryDay: false,
         isExpiryAfternoonRuleApplied: false,
+        rolledToNextWeekExpiry: false,
+        estimatedDelta: 0.54,
+        deltaInRange: true,
         lotSize,
         ltp: entryPrice,
-        bidPrice: 119.5,
-        askPrice: 120.5,
-        bidAskSpreadInr: 1.0,
+        bidPrice: 119.95,
+        askPrice: 120.0,
+        bidAskSpreadInr: 0.05,
+        bidAskSpreadPct: 0.04,
+        limitEntryPrice: 120.0,
+        limitChaseMaxPrice: 120.6,
         volume: 420000,
         openInterest: 1850000,
         oiChangePercent: 14.2,
@@ -2944,7 +3569,7 @@ class PrecisionTradingEngine {
         stage1BreakevenTrigger: entryPrice + riskPerUnit,
         stage1BreakevenSl: entryPrice + cfg.breakeven_plus_inr,
         stage2PartialTrigger: entryPrice + riskPerUnit * cfg.partial_book_50pct_at_rr,
-        stage2SlLevel: entryPrice + riskPerUnit,
+        stage2SlLevel: entryPrice + riskPerUnit * 0.5,
       },
       ruleChecks: [],
       rejectionReasons: [],
@@ -2968,72 +3593,78 @@ class PrecisionTradingEngine {
       events: string[];
     }> = [
       {
-        step: 'Entry (1.2x ATR SL)',
+        step: `Entry (Limit+Chase · ${cfg.sl_atr_multiplier}x ATR SL)`,
         premium: opened.entryPrice,
         activeStopLoss: opened.activeStopLoss,
         exitStage: opened.exitStage,
         events: [
-          `Entered ${opened.initialLots} lots (${opened.initialQuantity} qty) @ ₹${opened.entryPrice} | Initial SL ₹${opened.initialStopLoss} (Max Risk ₹${(opened.initialRiskPerUnit * opened.initialQuantity).toFixed(0)})`,
+          `Filled ${opened.initialLots} lots (${opened.initialQuantity} qty) @ ₹${opened.entryPrice} via Limit-with-Chase | Initial SL ₹${opened.initialStopLoss}`,
         ],
       },
     ];
 
-    // Tick 1: Hit 1:1 R:R (₹130) -> Stage 1 Breakeven + ₹2 (₹122)
+    // Tick 1: Hit 1:1 R:R (₹130) -> Breakeven + brokerage/taxes
     const t1 = await this.processPositionTick({
       trade: opened,
       currentPremium: entryPrice + riskPerUnit,
       currentEma9_5m: 24510,
       closed5mCandleClose: 24525,
+      candlesElapsedOverride: 2,
     });
     timeline.push({
-      step: 'Stage 1 (1:1 R:R -> BE + ₹2)',
+      step: 'Stage 1 (1:1 R:R -> BE + Charges)',
       premium: t1.trade.currentPremium,
       activeStopLoss: t1.trade.activeStopLoss,
       exitStage: t1.trade.exitStage,
       events: t1.events,
     });
 
-    // Tick 2: Hit 1:2 R:R (₹140) -> Stage 2 Book 50% (1 lot / 25 qty) + Move SL to 1:1 (₹130)
+    // Tick 2: Hit 1:1.5 R:R (₹135) -> Book 50% (1 lot / 25 qty) + Trail Remaining 50%
     const t2 = await this.processPositionTick({
       trade: t1.trade,
-      currentPremium: entryPrice + riskPerUnit * cfg.partial_book_50pct_at_rr,
+      currentPremium: roundToTick(entryPrice + riskPerUnit * cfg.partial_book_50pct_at_rr),
       currentEma9_5m: 24535,
       closed5mCandleClose: 24555,
+      candlesElapsedOverride: 4,
     });
     timeline.push({
-      step: 'Stage 2 (1:2 R:R -> 50% Booked & SL @ 1:1)',
+      step: `Stage 2 (1:${cfg.partial_book_50pct_at_rr} R:R -> 50% Booked)`,
       premium: t2.trade.currentPremium,
       activeStopLoss: t2.trade.activeStopLoss,
       exitStage: t2.trade.exitStage,
       events: t2.events,
     });
 
-    // Tick 3: Runner rallies to ₹152 while 5m candle stays above 5m EMA 9
+    // Tick 3: Runner rallies to ₹148 above 9-EMA & 1.0x ATR Chandelier
     const t3 = await this.processPositionTick({
       trade: t2.trade,
-      currentPremium: 152,
+      currentPremium: 148,
       currentEma9_5m: 24565,
       closed5mCandleClose: 24580,
+      candlesElapsedOverride: 6,
     });
     timeline.push({
-      step: 'Stage 3 Runner Holding Above 5m EMA 9',
+      step: 'Stage 3 Runner Trailing (9-EMA / 1.0x ATR Chandelier)',
       premium: t3.trade.currentPremium,
-      activeStopLoss: t3.trade.activeStopLoss,
+      activeStopLoss: t3.trade.chandelierStopPrice || t3.trade.activeStopLoss,
       exitStage: t3.trade.exitStage,
-      events: ['Remaining 1 lot (25 qty) riding trend above 5m EMA 9 (24580 > 24565).'],
+      events: [
+        `Remaining 50% (1 lot) holding above 9-EMA (24580 > 24565) & Chandelier SL ₹${t3.trade.chandelierStopPrice}.`,
+      ],
     });
 
-    // Tick 4: 5m candle closes below 5m EMA 9 (24558 < 24568) -> Immediate Stage 3 Runner Exit @ ₹147
+    // Tick 4: 5m candle closes below 9-EMA -> Immediate Runner Exit @ ₹144
     const t4 = await this.processPositionTick({
       trade: t3.trade,
-      currentPremium: 147,
+      currentPremium: 144,
       currentEma9_5m: 24568,
       closed5mCandleClose: 24558,
+      candlesElapsedOverride: 7,
     });
     timeline.push({
-      step: 'Stage 3 Exit (5m Candle Closed Below 5m EMA 9)',
+      step: 'Stage 3 Exit (5m Candle Closed Below 9-EMA)',
       premium: t4.trade.currentPremium,
-      activeStopLoss: t4.trade.activeStopLoss,
+      activeStopLoss: t4.trade.chandelierStopPrice || t4.trade.activeStopLoss,
       exitStage: t4.trade.exitStage,
       events: t4.events,
     });
@@ -3092,9 +3723,21 @@ class PrecisionTradingEngine {
       initialStopLoss: Number(r.initial_stop_loss || 0),
       initialRiskPerUnit: Number(r.initial_risk_per_unit || 0),
       activeStopLoss: Number(r.active_stop_loss || 0),
+      chandelierStopPrice:
+        r.chandelier_stop_price !== null && r.chandelier_stop_price !== undefined
+          ? Number(r.chandelier_stop_price)
+          : null,
       stage1TriggerPrice: Number(r.stage1_trigger_price || 0),
       stage2TriggerPrice: Number(r.stage2_trigger_price || 0),
       exitStage: (r.exit_stage as PrecisionExitStage) || 'INITIAL_ATR_SL',
+      candlesElapsed: Number(r.candles_elapsed || 0),
+      reachedHalfR: Boolean(r.reached_half_r),
+      executionMethod:
+        r.execution_method === 'MARKET'
+          ? 'MARKET'
+          : r.execution_method === 'PAPER_LIMIT_CHASE'
+          ? 'PAPER_LIMIT_CHASE'
+          : 'LIMIT_WITH_CHASE',
       partialBookedAt: r.partial_booked_at ? String(r.partial_booked_at) : null,
       partialBookedPrice: r.partial_booked_price !== null ? Number(r.partial_booked_price) : null,
       realizedPartialPnl: Number(r.realized_partial_pnl || 0),
@@ -3143,7 +3786,9 @@ class PrecisionTradingEngine {
     this.ensureSchema();
     const db = getDb();
     const row = db
-      .prepare(`SELECT COUNT(*) as c FROM Precision_Engine_Trades WHERE status = 'OPEN' AND is_simulation = 0`)
+      .prepare(
+        `SELECT COUNT(*) as c FROM Precision_Engine_Trades WHERE status = 'OPEN' AND is_simulation = 0`
+      )
       .get() as { c: number } | undefined;
     return Number(row?.c || 0);
   }
@@ -3159,7 +3804,7 @@ class PrecisionTradingEngine {
 
     const cfg = this.getConfig();
     const ist = getIstDateMeta();
-    const sessionWindow = getPrecisionSessionWindow(cfg);
+    const sessionWindow = getPrecisionSessionWindow(cfg, new Date(), 'NSE');
     const guardrails = this.getDailyGuardrailState(actor.subscriberId, ist.dateStr);
     const liveSafety = this.evaluateLiveSafety();
     const openPositions = this.getTradesForSubscriber(actor.subscriberId, ist.dateStr, 'OPEN', true);
@@ -3179,10 +3824,11 @@ class PrecisionTradingEngine {
       details: a.details ? String(a.details) : null,
     }));
 
-    // Re-attach subscriber-specific cooldown status onto evaluations
     const evaluations = Array.from(this.latestEvaluations.values()).map((ev) => {
       const cd = guardrails.activeCooldowns.find(
-        (c) => c.symbol === ev.symbol && (!ev.selectedStrike || c.direction === ev.selectedStrike.optionType)
+        (c) =>
+          c.direction === 'ALL' ||
+          (c.symbol === ev.symbol && (!ev.selectedStrike || c.direction === ev.selectedStrike.optionType))
       );
       if (cd && !ev.cooldownActiveUntil) {
         return {
@@ -3192,7 +3838,7 @@ class PrecisionTradingEngine {
           cooldownActiveUntil: cd.expiresAt,
           rejectionReasons: [
             ...ev.rejectionReasons,
-            `30-min SL Cooldown active (${cd.remainingMinutes}m remaining).`,
+            `Cooldown active (${cd.remainingMinutes}m remaining).`,
           ],
         };
       }

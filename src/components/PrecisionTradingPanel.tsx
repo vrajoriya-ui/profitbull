@@ -34,6 +34,7 @@ interface PrecisionTradingPanelProps {
   compact?: boolean;
   onNotify?: (type: 'success' | 'error', text: string) => void;
   onOpenFullSection?: () => void;
+  onOpenMasterControl?: () => void;
   onTradeChanged?: () => void;
 }
 
@@ -67,14 +68,14 @@ function stageIndex(stage: PrecisionExitStage): number {
 function stageLabel(stage: PrecisionExitStage): string {
   switch (stage) {
     case 'STAGE_1_BREAKEVEN_PLUS_2':
-      return 'Stage 1 · Breakeven +₹2 (1:1)';
+      return 'Stage 1 · Breakeven + Charges (1:1)';
     case 'STAGE_2_PARTIAL_50PCT_BOOKED':
-      return 'Stage 2 · 50% Booked (1:2)';
+      return 'Stage 2 · 50% Booked (1:1.5)';
     case 'STAGE_3_5M_EMA9_RUNNER':
-      return 'Stage 3 · 5m EMA 9 Trail Runner';
+      return 'Stage 3 · 9-EMA / 1.0× ATR Chandelier';
     case 'INITIAL_ATR_SL':
     default:
-      return 'Initial · 1.2x ATR SL';
+      return 'Initial · 1.5× ATR(14) SL';
   }
 }
 
@@ -83,6 +84,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
   compact = false,
   onNotify,
   onOpenFullSection,
+  onOpenMasterControl,
   onTradeChanged,
 }) => {
   const [data, setData] = useState<PrecisionDashboardData | null>(null);
@@ -320,7 +322,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              15m EMA21/VWAP · 5m EMA 9/21/50 + Supertrend(10,2) · ADX&gt;{config.adx_min_threshold} · RSI [{config.rsi_bullish_min}–{config.rsi_bullish_max} / {config.rsi_bearish_min}–{config.rsi_bearish_max}] · Score ≥{config.min_signal_score} · 3-Stage Exit
+              Candle Close · Spot vs VWAP · ADX&gt;{config.adx_min_threshold} · Body≥{config.breakout_body_atr_multiplier ?? 1.2}×ATR · Δ {config.target_delta_min ?? 0.50}–{config.target_delta_max ?? 0.60} · Spread≤{config.max_bid_ask_spread_pct ?? 1.5}% · {config.sl_atr_multiplier}×ATR SL · 1:{config.partial_book_50pct_at_rr} 50% Book · 9-EMA/Chandelier · {config.time_exit_candles ?? 8}-Candle Time Exit
             </p>
           </div>
         </div>
@@ -348,14 +350,20 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
             </button>
           )}
 
-          {isAdmin && !compact && (
+          {isAdmin && (
             <button
               type="button"
-              onClick={() => setShowConfigEditor((v) => !v)}
-              className="px-2.5 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/35 text-xs font-semibold text-orange-300 inline-flex items-center gap-1.5 cursor-pointer"
+              onClick={() => {
+                if (onOpenMasterControl) {
+                  onOpenMasterControl();
+                } else {
+                  setShowConfigEditor((v) => !v);
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/35 text-xs font-semibold text-orange-300 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Sliders size={12} />
-              <span>{showConfigEditor ? 'Hide Rules Config' : 'Edit Rules'}</span>
+              <span>{onOpenMasterControl ? 'Master Control Panel' : showConfigEditor ? 'Hide Rules Config' : 'Edit Rules'}</span>
             </button>
           )}
 
@@ -449,7 +457,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               {guardrails.consecutiveLosses} / {config.max_consecutive_losses}
             </span>
             <span className="text-[10px] text-slate-400">
-              {config.cooldown_minutes_after_sl}m CD
+              {config.cooldown_after_2_losses_min ?? 60}m Pause
             </span>
           </div>
         </div>
@@ -471,7 +479,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               {fmtInr(guardrails.dailyMtmPnl, true)}
             </span>
             <span className="text-[10px] text-slate-400">
-              Risk ≤₹{config.max_risk_per_trade_inr}
+              {config.risk_per_trade_pct ?? 1}% / ≤₹{config.max_risk_per_trade_inr}
             </span>
           </div>
         </div>
@@ -479,17 +487,17 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
         <div className="rounded-lg bg-[#0D1526] border border-slate-800/90 p-3">
           <div className="text-[10px] uppercase tracking-wider text-slate-400 flex items-center gap-1">
             <Lock size={10} className="text-emerald-400" />
-            <span>Profit Lock</span>
+            <span>Peak Profit Lock</span>
           </div>
           <div className="mt-1 font-mono text-xs font-bold text-white tabular-nums">
-            ₹{config.daily_profit_lock_trigger_inr} → ₹{config.daily_profit_floor_inr}
+            +{config.daily_profit_lock_trigger_pct ?? 3}% → Protect {config.daily_profit_lock_protect_pct ?? 50}%
           </div>
           <div className="text-[10px] mt-0.5 text-slate-400">
             {guardrails.profitLockTriggered
-              ? 'Floor Hit · Day Locked'
+              ? 'Peak Floor Hit · Locked'
               : guardrails.profitLockArmed
-              ? `ARMED (Peak ₹${guardrails.profitLockPeakPnl.toFixed(0)})`
-              : 'Standby'}
+              ? `ARMED (Floor ₹${(guardrails.profitLockFloorInr || config.daily_profit_floor_inr).toFixed(0)})`
+              : `Arms ≥₹${config.daily_profit_lock_trigger_inr}`}
           </div>
         </div>
 
@@ -714,7 +722,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                         {ind.adx14_5m.toFixed(1)}
                       </span>
                       <div className="text-[10px] text-slate-500">
-                        {adxOk ? 'Trend' : 'Chop ≤25'}
+                        {adxOk ? 'Trend' : `Chop ≤${config.adx_min_threshold}`}
                       </div>
                     </td>
 
@@ -724,9 +732,9 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                       </span>
                       <div className="text-[10px] text-slate-500">
                         {ind.rsi14_5m > config.rsi_bullish_max
-                          ? 'OB >68'
+                          ? `OB >${config.rsi_bullish_max}`
                           : ind.rsi14_5m < config.rsi_bearish_min
-                          ? 'OS <32'
+                          ? `OS <${config.rsi_bearish_min}`
                           : rsiOk
                           ? 'In Band'
                           : 'Neutral'}
@@ -743,7 +751,9 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                       >
                         {ind.volumeRatio10.toFixed(2)}x
                       </span>
-                      <div className="text-[10px] text-slate-500">≥{config.volume_surge_multiplier}x</div>
+                      <div className="text-[10px] text-slate-500">
+                        Body {(ind.candleBodyAtrRatio ?? 0).toFixed(2)}×ATR
+                      </div>
                     </td>
 
                     <td className="py-2.5 px-3">
@@ -752,20 +762,21 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                           <div className="font-mono font-semibold text-white">
                             {ev.selectedStrike.strikePrice} {ev.selectedStrike.optionType}{' '}
                             <span className="text-[10px] text-sky-400">
-                              ({ev.selectedStrike.moneyness.replace(/_/g, ' ')})
+                              (Δ {(ev.selectedStrike.estimatedDelta ?? 0.52).toFixed(2)})
                             </span>
                           </div>
                           <div className="text-[10px] font-mono text-slate-400">
                             LTP ₹{ev.selectedStrike.ltp} · Sprd{' '}
                             <span
                               className={
-                                ev.selectedStrike.bidAskSpreadInr <= config.max_bid_ask_spread
+                                (ev.selectedStrike.bidAskSpreadPct ?? 0) <= (config.max_bid_ask_spread_pct ?? 1.5)
                                   ? 'text-emerald-400'
                                   : 'text-rose-400'
                               }
                             >
-                              ₹{ev.selectedStrike.bidAskSpreadInr.toFixed(2)}
+                              {(ev.selectedStrike.bidAskSpreadPct ?? 0).toFixed(2)}%
                             </span>
+                            {ev.selectedStrike.rolledToNextWeekExpiry ? ' · Next-Wk' : ''}
                           </div>
                         </div>
                       ) : (
@@ -864,7 +875,7 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               </span>
             </div>
             <span className="text-[11px] text-slate-400">
-              1:1 → BE +₹{config.breakeven_plus_inr} · 1:2 → Book 50% &amp; SL @ 1:1 · &gt;1:2 → Trail 5m EMA 9
+              1:1 → BE + charges · 1:{config.partial_book_50pct_at_rr} → Book 50% · Runner → 9-EMA / {config.chandelier_atr_multiplier ?? 1}×ATR Chandelier · {config.time_exit_candles ?? 8}-Candle Time Exit
             </span>
           </div>
 
@@ -930,21 +941,21 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                     {/* 3-Stage Progress Stepper */}
                     <div className="grid grid-cols-4 gap-1.5 text-[10px]">
                       {[
-                        { idx: 0, title: 'Init 1.2x ATR SL', sub: `SL ₹${pos.initialStopLoss}` },
+                        { idx: 0, title: `Init ${config.sl_atr_multiplier}× ATR SL`, sub: `SL ₹${pos.initialStopLoss}` },
                         {
                           idx: 1,
                           title: 'Stage 1 (1:1)',
-                          sub: `≥₹${pos.stage1TriggerPrice} → BE +₹${config.breakeven_plus_inr}`,
+                          sub: `≥₹${pos.stage1TriggerPrice} → BE + Charges`,
                         },
                         {
                           idx: 2,
-                          title: 'Stage 2 (1:2)',
+                          title: `Stage 2 (1:${config.partial_book_50pct_at_rr})`,
                           sub: `≥₹${pos.stage2TriggerPrice} → 50% Book`,
                         },
                         {
                           idx: 3,
                           title: 'Stage 3 Runner',
-                          sub: `Trail 5m EMA 9`,
+                          sub: `9-EMA / ${config.chandelier_atr_multiplier ?? 1}×ATR`,
                         },
                       ].map((s) => (
                         <div

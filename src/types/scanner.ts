@@ -2336,28 +2336,51 @@ export interface PrecisionTradingConfig {
   max_trades_per_day: number;
   max_consecutive_losses: number;
   max_risk_per_trade_inr: number;
+  account_capital_inr: number;
+  risk_per_trade_pct: number;
   daily_max_loss_inr: number;
   daily_profit_lock_trigger_inr: number;
   daily_profit_floor_inr: number;
+  daily_profit_lock_trigger_pct: number;
+  daily_profit_lock_protect_pct: number;
   cooldown_minutes_after_sl: number;
+  cooldown_after_2_losses_min: number;
   min_signal_score: number;
   adx_min_threshold: number;
+  breakout_body_atr_multiplier: number;
+  require_candle_close_confirmation: boolean;
+  require_vwap_alignment: boolean;
   rsi_bullish_min: number;
   rsi_bullish_max: number;
   rsi_bearish_min: number;
   rsi_bearish_max: number;
   volume_surge_multiplier: number;
   max_bid_ask_spread: number;
+  max_bid_ask_spread_pct: number;
+  target_delta_min: number;
+  target_delta_max: number;
+  expiry_rollover_time_ist: string;
+  expiry_rollover_to_next_week: boolean;
+  order_execution_type: 'LIMIT_WITH_CHASE' | 'MARKET';
+  limit_chase_tick_offset: number;
+  limit_chase_max_pct: number;
+  limit_chase_timeout_sec: number;
   sl_atr_multiplier: number;
   breakeven_plus_inr: number;
   partial_book_50pct_at_rr: number;
-  trail_remaining_with: '5m_EMA_9';
+  trail_remaining_with: '5m_EMA_9' | 'EMA9_OR_CHANDELIER_1ATR';
+  chandelier_atr_multiplier: number;
+  time_exit_enabled: boolean;
+  time_exit_candles: number;
+  time_exit_min_rr: number;
   morning_session_start: string;
   morning_session_end: string;
   afternoon_session_start: string;
   afternoon_session_end: string;
+  nse_last_entry_time_ist: string;
+  mcx_last_entry_time_ist: string;
   auto_square_off_time: string;
-  expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY';
+  expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY' | 'NEXT_WEEK_EXPIRY';
   updatedBy: string;
   updatedAt: string;
 }
@@ -2368,6 +2391,8 @@ export interface PrecisionSessionWindowStatus {
   entriesAllowed: boolean;
   shouldSquareOff: boolean;
   isAfternoonSession: boolean;
+  isExpiryRolloverWindow: boolean;
+  mcxEntriesAllowed: boolean;
   istTime: string;
   istDate: string;
   activeWindowLabel: string;
@@ -2383,6 +2408,11 @@ export interface PrecisionIndicatorSnapshot {
   vwap_15m: number;
   trend15m: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   close5m: number;
+  open5m: number;
+  candleBody5m: number;
+  candleBodyAtrRatio: number;
+  candleCloseConfirmed: boolean;
+  spotVsVwapAligned: boolean;
   ema9_5m: number;
   ema21_5m: number;
   ema50_5m: number;
@@ -2412,11 +2442,17 @@ export interface PrecisionStrikeCandidate {
   expiryDate: string;
   isExpiryDay: boolean;
   isExpiryAfternoonRuleApplied: boolean;
+  rolledToNextWeekExpiry: boolean;
+  estimatedDelta: number;
+  deltaInRange: boolean;
   lotSize: number;
   ltp: number;
   bidPrice: number;
   askPrice: number;
   bidAskSpreadInr: number;
+  bidAskSpreadPct: number;
+  limitEntryPrice: number;
+  limitChaseMaxPrice: number;
   volume: number;
   openInterest: number;
   oiChangePercent: number;
@@ -2487,9 +2523,13 @@ export interface PrecisionTradePosition {
   initialStopLoss: number;
   initialRiskPerUnit: number;
   activeStopLoss: number;
+  chandelierStopPrice: number | null;
   stage1TriggerPrice: number;
   stage2TriggerPrice: number;
   exitStage: PrecisionExitStage;
+  candlesElapsed: number;
+  reachedHalfR: boolean;
+  executionMethod: 'LIMIT_WITH_CHASE' | 'MARKET' | 'PAPER_LIMIT_CHASE';
   partialBookedAt: string | null;
   partialBookedPrice: number | null;
   realizedPartialPnl: number;
@@ -2505,6 +2545,8 @@ export interface PrecisionTradePosition {
     | 'STAGE_1_BE_EXIT'
     | 'STAGE_2_1R_SL_EXIT'
     | 'STAGE_3_EMA9_EXIT'
+    | 'STAGE_3_CHANDELIER_EXIT'
+    | 'TIME_EXIT_8_CANDLES'
     | 'DAILY_LOSS_LOCK_EXIT'
     | 'PROFIT_LOCK_FLOOR_EXIT'
     | 'AUTO_SQUARE_OFF_1515'
@@ -2522,7 +2564,7 @@ export interface PrecisionTradePosition {
 export interface PrecisionCooldownItem {
   key: string;
   symbol: string;
-  direction: 'CE' | 'PE';
+  direction: 'CE' | 'PE' | 'ALL';
   triggeredAt: string;
   expiresAt: string;
   remainingMinutes: number;
@@ -2536,13 +2578,19 @@ export interface PrecisionDailyGuardrailState {
   consecutiveLosses: number;
   maxConsecutiveLosses: number;
   consecutiveLossLocked: boolean;
+  portfolioCooldownUntil: string | null;
+  portfolioCooldownRemainingMin: number;
   dailyRealizedPnl: number;
   dailyUnrealizedPnl: number;
   dailyMtmPnl: number;
+  dailyMtmPct: number;
+  accountCapitalInr: number;
   dailyMaxLossInr: number;
   dailyLossLocked: boolean;
   profitLockTriggerInr: number;
   profitLockFloorInr: number;
+  profitLockTriggerPct: number;
+  profitLockProtectPct: number;
   profitLockArmed: boolean;
   profitLockPeakPnl: number;
   profitLockTriggered: boolean;
@@ -2591,4 +2639,86 @@ export interface PrecisionDashboardData {
     totalDailyPnl: number;
   };
 }
+
+// ============================================================================
+// UNIFIED PERSISTENT MASTER TRADING CONTROL PANEL (system_trading_config)
+// ============================================================================
+
+export interface SystemTradingConfig {
+  // 1. Entry & Filters
+  require_candle_close_confirmation: boolean;
+  require_vwap_alignment: boolean;
+  adx_period: number;
+  adx_min_threshold: number;
+  breakout_body_atr_multiplier: number;
+  min_signal_score: number;
+  volume_surge_multiplier: number;
+  rsi_bullish_min: number;
+  rsi_bullish_max: number;
+  rsi_bearish_min: number;
+  rsi_bearish_max: number;
+  block_opening_start_ist: string;
+  block_opening_end_ist: string;
+  nse_last_entry_time_ist: string;
+  mcx_last_entry_time_ist: string;
+  auto_square_off_time_ist: string;
+  mcx_square_off_time_ist: string;
+  enabled_segments: {
+    NIFTY: boolean;
+    BANKNIFTY: boolean;
+    SENSEX: boolean;
+    FINNIFTY: boolean;
+    FO_STOCKS: boolean;
+    MCX_COMMODITY: boolean;
+  };
+
+  // 2. Strike & Execution
+  strike_selection_mode: 'ATM_OR_1_ITM';
+  target_delta_min: number;
+  target_delta_max: number;
+  expiry_rollover_to_next_week: boolean;
+  expiry_rollover_time_ist: string;
+  max_bid_ask_spread_pct: number;
+  order_execution_type: 'LIMIT_WITH_CHASE' | 'MARKET';
+  limit_chase_tick_offset: number;
+  limit_chase_max_pct: number;
+  limit_chase_timeout_sec: number;
+  auto_trading_enabled: boolean;
+  scanner_enabled: boolean;
+
+  // 3. Exits & Trailing
+  initial_sl_atr_multiplier: number;
+  breakeven_trigger_rr: number;
+  breakeven_brokerage_buffer_inr: number;
+  partial_book_pct: number;
+  partial_book_rr: number;
+  runner_trail_mode: 'EMA9_OR_CHANDELIER_1ATR' | '5m_EMA_9';
+  chandelier_atr_multiplier: number;
+  time_exit_enabled: boolean;
+  time_exit_candles: number;
+  time_exit_min_rr: number;
+  trailing_sl_enabled: boolean;
+
+  // 4. Risk & Capital
+  account_capital_inr: number;
+  risk_per_trade_pct: number;
+  max_risk_per_trade_inr: number;
+  max_trades_per_day: number;
+  max_open_positions: number;
+  max_consecutive_losses: number;
+  cooldown_after_2_losses_min: number;
+  daily_max_loss_inr: number;
+  daily_profit_lock_trigger_pct: number;
+  daily_profit_lock_protect_pct: number;
+  no_recovery_averaging: boolean;
+  drawdown_mode_enabled: boolean;
+  drawdown_trade_count: number;
+  drawdown_lot_size: number;
+
+  // Audit metadata (persisted in backend DB — survives admin logout)
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
 

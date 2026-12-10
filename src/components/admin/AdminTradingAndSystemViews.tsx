@@ -53,7 +53,7 @@ import {
   formatInr,
   formatInrCompact,
 } from './AdminConsoleShared';
-import { AdminDrawdownTradeSettingsCard } from './AdminDrawdownTradeSettingsCard';
+import { MasterTradingControlPanel } from './MasterTradingControlPanel';
 
 interface AdminTradingAndSystemViewsProps {
   section:
@@ -2375,433 +2375,32 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }
 
   // =========================================================================
-  // 11. SYSTEM SETTINGS
+  // 11. SYSTEM SETTINGS — UNIFIED MASTER TRADING CONTROL PANEL
   // =========================================================================
-  const activeDailyTargetInr = cfg?.dailyProfitTargetInr ?? 2000;
-  const liveReadiness = globalModeStatus?.liveReadiness;
-  const angelReady = Boolean(liveReadiness?.angelConnected && liveReadiness?.angelAuthenticated);
-  const ipReady = Boolean(liveReadiness?.staticIpVerified);
-
   return (
     <div className="space-y-5 pb-fade-in">
-      {/* Single Centralized Trading Mode Control */}
-      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <IconBadge
-              icon={activeGlobalMode === 'LIVE' ? ShieldCheck : Settings}
-              tone={activeGlobalMode === 'LIVE' ? 'green' : 'orange'}
-              size="md"
-              className="mt-0.5"
-            />
-            <div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h2 className="font-display text-base font-bold text-white">
-                  Auto Trading Settings — Master Trading Mode
-                </h2>
-                <TradingModeBadge mode={activeGlobalMode} compact />
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Single master trading mode switch for the entire Profit Bull platform. Automatically synchronizes NIFTY CE/PE, BANK NIFTY CE/PE, SENSEX CE/PE, Stock F&amp;O Options, Directional Momentum, High Volume + OI, Single Best Qualified Trade, all subscribers, and 24/7 autonomous trading services.
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => loadGlobalTradingMode(true)}
-            disabled={loadingGlobalMode || switchingGlobalMode}
-            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 self-start whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
-          >
-            <RefreshCw size={12} className={loadingGlobalMode ? 'animate-spin text-orange-400' : 'text-slate-300'} />
-            <span>Verify API &amp; IP</span>
-          </button>
-        </div>
-
-        {/* Two Mutually Exclusive Master Options */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5" role="radiogroup" aria-label="Master Auto Trading Mode">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={activeGlobalMode === 'PAPER'}
-            disabled={switchingGlobalMode}
-            onClick={() => handleRequestGlobalTradingModeChange('PAPER')}
-            className={`text-left rounded-xl p-4 border transition-all cursor-pointer disabled:opacity-60 ${
-              activeGlobalMode === 'PAPER'
-                ? 'border-amber-400/70 bg-amber-500/10 ring-1 ring-amber-400/30'
-                : 'border-slate-800 bg-[#070D19] hover:border-slate-700'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <span
-                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
-                    activeGlobalMode === 'PAPER' ? 'border-amber-400' : 'border-slate-600'
-                  }`}
-                >
-                  {activeGlobalMode === 'PAPER' && (
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
-                  )}
-                </span>
-                <span className="text-sm font-bold text-white">
-                  {activeGlobalMode === 'PAPER' ? 'PAPER TRADING – ON' : 'PAPER TRADING'}
-                </span>
-              </div>
-              <span
-                className={`text-[10px] font-bold uppercase tracking-wider ${
-                  activeGlobalMode === 'PAPER' ? 'text-amber-300' : 'text-slate-500'
-                }`}
-              >
-                {activeGlobalMode === 'PAPER' ? 'ON' : 'OFF'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-2 pl-6 leading-relaxed">
-              Executes simulated orders only using live market data for entry, exit, SL, target, trailing SL, and P&amp;L. Real orders are never sent to Angel One.
-            </p>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={activeGlobalMode === 'LIVE'}
-            disabled={switchingGlobalMode}
-            onClick={() => handleRequestGlobalTradingModeChange('LIVE')}
-            className={`text-left rounded-xl p-4 border transition-all cursor-pointer disabled:opacity-60 ${
-              activeGlobalMode === 'LIVE'
-                ? 'border-emerald-400/70 bg-emerald-500/10 ring-1 ring-emerald-400/30'
-                : 'border-slate-800 bg-[#070D19] hover:border-slate-700'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <span
-                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
-                    activeGlobalMode === 'LIVE' ? 'border-emerald-400' : 'border-slate-600'
-                  }`}
-                >
-                  {activeGlobalMode === 'LIVE' && (
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                  )}
-                </span>
-                <span className="text-sm font-bold text-white">
-                  {activeGlobalMode === 'LIVE' ? 'LIVE TRADING – ON' : 'LIVE TRADING'}
-                </span>
-              </div>
-              <span
-                className={`text-[10px] font-bold uppercase tracking-wider ${
-                  activeGlobalMode === 'LIVE' ? 'text-emerald-300' : 'text-slate-500'
-                }`}
-              >
-                {activeGlobalMode === 'LIVE' ? 'ON' : 'OFF'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-2 pl-6 leading-relaxed">
-              Executes real orders through Angel One SmartAPI following all configured rules. Requires Admin confirmation, authenticated Angel One API, and verified permanent Static Outbound IP.
-            </p>
-          </button>
-        </div>
-
-        {/* Live Trading Verification Checklist */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-          <div className="rounded-lg border border-slate-800/90 bg-[#070D19] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-slate-300">
-              <Link2 size={14} className={angelReady ? 'text-emerald-400' : 'text-rose-400'} />
-              <span>Angel One SmartAPI</span>
-            </div>
-            <span className={`font-semibold ${angelReady ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {liveReadiness ? (angelReady ? 'Connected' : 'Not Connected') : 'Checking...'}
-            </span>
-          </div>
-
-          <div className="rounded-lg border border-slate-800/90 bg-[#070D19] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-slate-300">
-              <Network size={14} className={ipReady ? 'text-emerald-400' : 'text-rose-400'} />
-              <span>Approved Static Outbound IP</span>
-            </div>
-            <span className={`font-semibold ${ipReady ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {liveReadiness
-                ? ipReady
-                  ? `Verified (${liveReadiness.actualOutgoingIp || 'OK'})`
-                  : 'Verification Required'
-                : 'Checking...'}
-            </span>
-          </div>
-        </div>
-
-        {/* Blocking Verification Error */}
-        {globalModeError && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200 flex items-start gap-2.5"
-          >
-            <ShieldAlert size={16} className="text-rose-400 shrink-0 mt-0.5" />
-            <div className="leading-relaxed">
-              <div className="font-semibold text-rose-100">Live Trading Blocked</div>
-              <div className="mt-0.5">{globalModeError}</div>
-            </div>
-          </div>
-        )}
-
-        {globalModeStatus?.updatedAt && (
-          <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
-            <span>
-              Last updated by <strong className="text-slate-300">{globalModeStatus.updatedBy}</strong> ·{' '}
-              {formatDateTimeShort(globalModeStatus.updatedAt)}
-            </span>
-            <span>Synced across all modules</span>
-          </div>
-        )}
-      </div>
-
-      {/* Drawdown Trade Settings */}
-      <AdminDrawdownTradeSettingsCard
+      <MasterTradingControlPanel
+        globalModeStatus={globalModeStatus}
+        activeGlobalMode={activeGlobalMode}
+        switchingGlobalMode={switchingGlobalMode}
+        loadingGlobalMode={loadingGlobalMode}
+        globalModeError={globalModeError}
+        onVerifyApiAndIp={() => loadGlobalTradingMode(true)}
+        onRequestGlobalModeChange={handleRequestGlobalTradingModeChange}
+        sessionMode={sessionMode}
+        onSetSessionMode={onSetSessionMode}
         onNotify={onNotify}
-        onFoOverviewUpdated={onFoOverviewUpdated}
+        onSaved={() => {
+          onRefreshAll(true);
+        }}
       />
 
-      <form onSubmit={handleSaveSystemSettings} className="space-y-5">
-      {/* Section A: Trading Execution & Schedule */}
-      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4">
-        <div className="flex items-start gap-3">
-          <IconBadge icon={Settings} tone="navy" size="md" className="mt-0.5" />
-          <div>
-            <h2 className="font-display text-base font-bold text-white">Trading Schedule &amp; Automation</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Configure automatic intraday square-off time, market data feed, and scanner automation.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Auto Square-Off Time (IST)
-            </label>
-            <input
-              type="time"
-              value={cfgSquareOffTime}
-              onChange={(e) => setCfgSquareOffTime(e.target.value)}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Market Data Mode
-            </label>
-            <select
-              value={sessionMode}
-              onChange={(e) => onSetSessionMode(e.target.value as 'LIVE' | 'REPLAY')}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white focus:outline-none focus:border-orange-500"
-            >
-              <option value="LIVE">Live NSE Market Feed</option>
-              <option value="REPLAY">Simulation Replay Mode</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-slate-800/90">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold text-slate-100">Auto Trading</div>
-              <div className="text-[11px] text-slate-400">Automatic signal execution</div>
-            </div>
-            <ToggleSwitch
-              checked={cfgAutoEnabled}
-              onChange={setCfgAutoEnabled}
-              label="Auto Trading"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold text-slate-100">Options Scanner</div>
-              <div className="text-[11px] text-slate-400">Scan NSE F&amp;O contracts</div>
-            </div>
-            <ToggleSwitch
-              checked={cfgScannerEnabled}
-              onChange={setCfgScannerEnabled}
-              label="Options Scanner"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold text-slate-100">Trailing Stop-Loss</div>
-              <div className="text-[11px] text-slate-400">Lock gains on trend moves</div>
-            </div>
-            <ToggleSwitch
-              checked={cfgTrailingSl}
-              onChange={setCfgTrailingSl}
-              label="Trailing Stop-Loss"
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* Section B: Risk & Position Limits */}
-      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-4">
-        <div className="flex items-start gap-3">
-          <IconBadge icon={ShieldAlert} tone="red" size="md" className="mt-0.5" />
-          <div>
-            <h3 className="font-display text-sm font-bold text-white">Risk &amp; Trade Management Rules</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Set strict daily trade caps, risk per trade, and protective stop-loss limits.
-            </p>
-          </div>
-        </div>
-
-        {/* Active Daily Profit Target Banner */}
-        <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-start gap-2.5">
-            <IconBadge icon={Target} tone="green" size="sm" className="mt-0.5" />
-            <div>
-              <div className="font-semibold text-emerald-300">
-                Active Daily Net Profit Target: ₹{activeDailyTargetInr.toLocaleString('en-IN')} · Daily Profit Protection Mode (10-Pt Max Trailing SL)
-              </div>
-              <div className="text-[11px] text-emerald-200/80 mt-0.5">
-                At ≥ ₹{activeDailyTargetInr.toLocaleString('en-IN')} net daily profit (after brokerage &amp; taxes), Daily Profit Protection Mode activates a 10-point max trailing Stop-Loss (never moving backward, protecting ≥ ₹{activeDailyTargetInr.toLocaleString('en-IN')}) across all open positions and blocks new entries. When trailing SL triggers, all remaining open positions square off and trading stops until next trading day.
-              </div>
-            </div>
-          </div>
-          <span className="font-mono font-bold text-emerald-300 whitespace-nowrap">
-            ₹{activeDailyTargetInr.toLocaleString('en-IN')} · MAX 10 PTS
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Risk Per Trade (₹)
-            </label>
-            <input
-              type="number"
-              min={500}
-              step={250}
-              value={cfgRiskPerTrade}
-              onChange={(e) => setCfgRiskPerTrade(Number(e.target.value) || 0)}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Maximum Daily Loss (₹)
-            </label>
-            <input
-              type="number"
-              min={500}
-              step={500}
-              value={cfgDailyLossLimit}
-              onChange={(e) => setCfgDailyLossLimit(Number(e.target.value) || 0)}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Max Trades Per Day
-            </label>
-            <select
-              value={cfgMaxTrades}
-              onChange={(e) => setCfgMaxTrades(Number(e.target.value))}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
-            >
-              {[1, 2, 3, 4, 5].map((n) => (
-                <option key={n} value={n}>
-                  {n} trade{n === 1 ? '' : 's'} / day
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Max Open Positions
-            </label>
-            <select
-              value={cfgMaxOpen}
-              onChange={(e) => setCfgMaxOpen(Number(e.target.value))}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
-            >
-              {[1, 2, 3, 4].map((n) => (
-                <option key={n} value={n}>
-                  {n} open position{n === 1 ? '' : 's'}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Stop-Loss (%)
-            </label>
-            <input
-              type="number"
-              min={5}
-              max={50}
-              value={cfgSlPct}
-              onChange={(e) => setCfgSlPct(Number(e.target.value) || 15)}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Risk-Reward Ratio
-            </label>
-            <select
-              value={cfgRiskReward}
-              onChange={(e) => setCfgRiskReward(Number(e.target.value))}
-              className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
-            >
-              <option value={2}>1:2 (Target {(cfgSlPct * 2).toFixed(0)}%)</option>
-              <option value={2.5}>1:2.5 (Target {(cfgSlPct * 2.5).toFixed(0)}%)</option>
-              <option value={3}>1:3 (Target {(cfgSlPct * 3).toFixed(0)}%)</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="pt-3 border-t border-slate-800/90 flex items-center justify-between gap-4">
-          <div>
-            <div className="text-xs font-semibold text-slate-100">
-              No Averaging or Loss Recovery Trades
-            </div>
-            <div className="text-[11px] text-slate-400">
-              Strictly enforces daily trade cap without automatic recovery entries.
-            </div>
-          </div>
-          <ToggleSwitch
-            checked={cfgNoRecovery}
-            onChange={setCfgNoRecovery}
-            label="No recovery averaging"
-          />
-        </div>
-      </div>
-
-      {/* Section C: Active Market Segments & Alerts */}
+      {/* Admin Device Alert Preferences & Platform Maintenance */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-3">
           <div className="flex items-center gap-2.5">
-            <IconBadge icon={ChartCandlestick} tone="blue" size="sm" />
-            <h3 className="font-display text-sm font-bold text-white">Enabled Market Segments</h3>
-          </div>
-          <div className="space-y-3 pt-1">
-            {[
-              ['NIFTY 50 Options', cfgNifty, setCfgNifty],
-              ['BANK NIFTY Options', cfgBankNifty, setCfgBankNifty],
-              ['NSE F&O Stock Options', cfgFoStocks, setCfgFoStocks],
-              ['MCX Commodity F&O', cfgCommodity, setCfgCommodity],
-            ].map(([label, val, setter]) => (
-              <div key={String(label)} className="flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-200">{String(label)}</span>
-                <ToggleSwitch
-                  checked={Boolean(val)}
-                  onChange={setter as (v: boolean) => void}
-                  label={String(label)}
-                />
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-3">
-          <div className="flex items-center gap-2.5">
             <IconBadge icon={Bell} tone="orange" size="sm" />
-            <h3 className="font-display text-sm font-bold text-white">Admin Alert Preferences</h3>
+            <h3 className="font-display text-sm font-bold text-white">Admin Device Alerts</h3>
           </div>
           <div className="space-y-3 pt-1">
             <div className="flex items-center justify-between text-xs">
@@ -2830,39 +2429,38 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
             </div>
           </div>
         </div>
-      </div>
 
-      {/* Save Settings + Maintenance Actions */}
-      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={runningChecks}
-            onClick={handleRunVerificationSuite}
-            className="min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-semibold text-slate-100 cursor-pointer disabled:opacity-50 transition-colors"
-          >
-            {runningChecks ? 'Running Checks...' : 'Run Pre-Live Checks'}
-          </button>
-          <button
-            type="button"
-            disabled={busyActionId === 'logout-all'}
-            onClick={handleForceLogoutAllSubscribers}
-            className="min-h-[38px] px-3.5 py-2 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-          >
-            <LogOut size={13} />
-            <span>Force Logout All Subscribers</span>
-          </button>
+        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 flex flex-col justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <IconBadge icon={ShieldCheck} tone="navy" size="sm" />
+              <h3 className="font-display text-sm font-bold text-white">Pre-Live Diagnostics &amp; Session Security</h3>
+            </div>
+            <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+              Run pre-live readiness checks or terminate active subscriber sessions. Your Master Trading Control Panel settings stay active 24/7 in the server database even when you log out.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={runningChecks}
+              onClick={handleRunVerificationSuite}
+              className="min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-semibold text-slate-100 cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              {runningChecks ? 'Running Checks...' : 'Run Pre-Live Checks'}
+            </button>
+            <button
+              type="button"
+              disabled={busyActionId === 'logout-all'}
+              onClick={handleForceLogoutAllSubscribers}
+              className="min-h-[38px] px-3.5 py-2 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              <LogOut size={13} />
+              <span>Force Logout All Subscribers</span>
+            </button>
+          </div>
         </div>
-
-        <button
-          type="submit"
-          disabled={savingSettings}
-          className="min-h-[40px] px-5 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors"
-        >
-          {savingSettings ? 'Saving...' : 'Save System Settings'}
-        </button>
       </div>
-      </form>
     </div>
   );
 };
