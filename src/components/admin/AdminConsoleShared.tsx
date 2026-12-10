@@ -8,6 +8,7 @@ export type AdminNavSection =
   | 'approvals'
   | 'plans'
   | 'live-trading'
+  | 'precision-engine'
   | 'qualified'
   | 'directional-momentum'
   | 'high-volume-options'

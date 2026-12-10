@@ -23,6 +23,7 @@ import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
+import { precisionTradingEngine } from './server/precisionTradingEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
@@ -1464,6 +1465,7 @@ async function startServer() {
       '/api/sensex',
       '/api/high-volume-options',
       '/api/directional-momentum',
+      '/api/precision-engine',
       '/api/trading-mode',
     ],
     requireActiveSubscriptionOrAdmin
@@ -3289,6 +3291,100 @@ async function startServer() {
       res.status(err?.statusCode || 400).json({
         success: false,
         error: err?.message || 'Failed to close Directional Momentum position.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // UPGRADED PRECISION AUTO-TRADING ENGINE & 3-STAGE EXIT MANAGER (/api/precision-engine/*)
+  // ============================================================================
+  app.get('/api/precision-engine/dashboard', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+      const dashboard = await precisionTradingEngine.getDashboardData(actor, { forceRefresh });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to fetch Precision Auto-Trading dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/precision-engine/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const dashboard = await precisionTradingEngine.getDashboardData(actor, { forceRefresh: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to refresh Precision scanner.',
+      });
+    }
+  });
+
+  app.post('/api/precision-engine/execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+      if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
+        return res.status(400).json({ success: false, error: 'Valid index symbol is required.' });
+      }
+      const position = await precisionTradingEngine.executeQualifiedSignal({ symbol, actor });
+      const dashboard = await precisionTradingEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Precision signal order rejected.',
+      });
+    }
+  });
+
+  app.post('/api/precision-engine/close', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId || tradeId.length > 64) {
+        return res.status(400).json({ success: false, error: 'Valid tradeId is required.' });
+      }
+      const position = await precisionTradingEngine.closePositionById(
+        tradeId,
+        actor,
+        'Manual exit via Precision Dashboard'
+      );
+      const dashboard = await precisionTradingEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        error: err?.message || 'Failed to close Precision position.',
+      });
+    }
+  });
+
+  app.post('/api/precision-engine/simulate-paper-stages', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actor = buildSensexActor(session);
+      const result = await precisionTradingEngine.runPaperThreeStageSimulation(actor);
+      const dashboard = await precisionTradingEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, simulation: result, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Paper 3-Stage Exit simulation failed.',
       });
     }
   });
@@ -5122,6 +5218,126 @@ async function startServer() {
   });
 
   // ============================================================================
+  // Admin Console Upgraded Precision Auto-Trading Ruleset Config (/api/admin/precision-engine/*)
+  // ============================================================================
+  app.get('/api/admin/precision-engine/config', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const actor = buildSensexActor(admin);
+      const dashboard = await precisionTradingEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: dashboard.config, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Precision Engine configuration.',
+      });
+    }
+  });
+
+  app.post('/api/admin/precision-engine/config', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const body = req.body || {};
+      const patch: Record<string, any> = {};
+      if (typeof body.auto_trading_enabled === 'boolean') {
+        patch.auto_trading_enabled = body.auto_trading_enabled;
+      }
+      const numericFields = [
+        'max_trades_per_day',
+        'max_consecutive_losses',
+        'max_risk_per_trade_inr',
+        'daily_max_loss_inr',
+        'daily_profit_lock_trigger_inr',
+        'daily_profit_floor_inr',
+        'cooldown_minutes_after_sl',
+        'min_signal_score',
+        'adx_min_threshold',
+        'rsi_bullish_min',
+        'rsi_bullish_max',
+        'rsi_bearish_min',
+        'rsi_bearish_max',
+        'volume_surge_multiplier',
+        'max_bid_ask_spread',
+        'sl_atr_multiplier',
+        'breakeven_plus_inr',
+        'partial_book_50pct_at_rr',
+      ] as const;
+      for (const field of numericFields) {
+        if (body[field] !== undefined) {
+          const val = Number(body[field]);
+          if (!Number.isFinite(val)) {
+            return res.status(400).json({
+              success: false,
+              error: `Invalid numeric value for ${field}.`,
+            });
+          }
+          patch[field] = val;
+        }
+      }
+
+      const updatedConfig = precisionTradingEngine.updateConfig(patch, admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'PRECISION_ENGINE_CONFIG_UPDATED',
+        entityType: 'Precision_Engine_Config',
+        entityId: 'global',
+        details: {
+          auto_trading_enabled: updatedConfig.auto_trading_enabled,
+          max_trades_per_day: updatedConfig.max_trades_per_day,
+          max_consecutive_losses: updatedConfig.max_consecutive_losses,
+          max_risk_per_trade_inr: updatedConfig.max_risk_per_trade_inr,
+          daily_max_loss_inr: updatedConfig.daily_max_loss_inr,
+          daily_profit_lock_trigger_inr: updatedConfig.daily_profit_lock_trigger_inr,
+          daily_profit_floor_inr: updatedConfig.daily_profit_floor_inr,
+          min_signal_score: updatedConfig.min_signal_score,
+        },
+        ipAddress: req.ip,
+      });
+
+      const actor = buildSensexActor(admin);
+      const dashboard = await precisionTradingEngine.getDashboardData(actor, { forceRefresh: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config: updatedConfig, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update Precision Engine configuration.',
+      });
+    }
+  });
+
+  app.post('/api/admin/precision-engine/reset-daily-lock', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const actor = buildSensexActor(admin);
+      const targetSubId =
+        typeof req.body?.subscriberId === 'string' && req.body.subscriberId.trim()
+          ? req.body.subscriberId.trim().slice(0, 64)
+          : actor.subscriberId;
+      const guardrails = precisionTradingEngine.resetDailyLock(targetSubId, admin.email);
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'PRECISION_ENGINE_DAILY_LOCK_RESET',
+        entityType: 'Precision_Engine_Daily_State',
+        entityId: targetSubId,
+        details: { subscriberId: targetSubId },
+        ipAddress: req.ip,
+      });
+      const dashboard = await precisionTradingEngine.getDashboardData(actor);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, guardrails, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to reset daily circuit breaker lock.',
+      });
+    }
+  });
+
+  // ============================================================================
   // Admin Console 24/7 Login-Independent Autonomous Trading Controls
   // (/api/admin/autonomous-trading/*)
   // ============================================================================
@@ -5517,6 +5733,7 @@ async function startServer() {
     drawdownTradeSettingsService.ensureSchema();
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
+    precisionTradingEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers

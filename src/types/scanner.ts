@@ -2309,3 +2309,286 @@ export interface DrawdownTradeSettingsStatus {
   updatedBy: string;
   updatedAt: string;
 }
+
+// ============================================================================
+// UPGRADED PRECISION AUTO-TRADING ENGINE, SIGNAL SCANNER & 3-STAGE EXIT TYPES
+// ============================================================================
+
+export type PrecisionTradingMode = 'PAPER_FIRST_5_DAYS' | 'LIVE';
+
+export type PrecisionExitStage =
+  | 'INITIAL_ATR_SL'
+  | 'STAGE_1_BREAKEVEN_PLUS_2'
+  | 'STAGE_2_PARTIAL_50PCT_BOOKED'
+  | 'STAGE_3_5M_EMA9_RUNNER';
+
+export type PrecisionSessionWindowCode =
+  | 'MORNING_ACTIVE'
+  | 'AFTERNOON_ACTIVE'
+  | 'OPENING_VOLATILITY_BLOCKED'
+  | 'MIDDAY_THETA_BLOCKED'
+  | 'SQUARE_OFF_CUTOFF'
+  | 'MARKET_CLOSED';
+
+export interface PrecisionTradingConfig {
+  trading_mode: PrecisionTradingMode;
+  auto_trading_enabled: boolean;
+  max_trades_per_day: number;
+  max_consecutive_losses: number;
+  max_risk_per_trade_inr: number;
+  daily_max_loss_inr: number;
+  daily_profit_lock_trigger_inr: number;
+  daily_profit_floor_inr: number;
+  cooldown_minutes_after_sl: number;
+  min_signal_score: number;
+  adx_min_threshold: number;
+  rsi_bullish_min: number;
+  rsi_bullish_max: number;
+  rsi_bearish_min: number;
+  rsi_bearish_max: number;
+  volume_surge_multiplier: number;
+  max_bid_ask_spread: number;
+  sl_atr_multiplier: number;
+  breakeven_plus_inr: number;
+  partial_book_50pct_at_rr: number;
+  trail_remaining_with: '5m_EMA_9';
+  morning_session_start: string;
+  morning_session_end: string;
+  afternoon_session_start: string;
+  afternoon_session_end: string;
+  auto_square_off_time: string;
+  expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY';
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface PrecisionSessionWindowStatus {
+  code: PrecisionSessionWindowCode;
+  label: string;
+  entriesAllowed: boolean;
+  shouldSquareOff: boolean;
+  isAfternoonSession: boolean;
+  istTime: string;
+  istDate: string;
+  activeWindowLabel: string;
+  strikeRuleLabel: string;
+  reason: string;
+}
+
+export interface PrecisionIndicatorSnapshot {
+  spotPrice: number;
+  spotChangePercent: number;
+  close15m: number;
+  ema21_15m: number;
+  vwap_15m: number;
+  trend15m: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  close5m: number;
+  ema9_5m: number;
+  ema21_5m: number;
+  ema50_5m: number;
+  emaStack5m: 'BULLISH' | 'BEARISH' | 'MIXED';
+  supertrend10_2: 'GREEN' | 'RED' | 'NEUTRAL';
+  supertrendValue: number;
+  adx14_5m: number;
+  plusDi14: number;
+  minusDi14: number;
+  rsi14_5m: number;
+  atr14_5m: number;
+  volumeRatio10: number;
+  current5mVolume: number;
+  avg10Volume: number;
+  candleCount5m: number;
+  candleCount15m: number;
+}
+
+export interface PrecisionStrikeCandidate {
+  symbol: string;
+  exchange: 'NFO' | 'BFO';
+  tradingsymbol: string;
+  symboltoken: string | null;
+  optionType: 'CE' | 'PE';
+  strikePrice: number;
+  moneyness: 'ATM' | '1_STEP_ITM' | '2_STEP_ITM';
+  expiryDate: string;
+  isExpiryDay: boolean;
+  isExpiryAfternoonRuleApplied: boolean;
+  lotSize: number;
+  ltp: number;
+  bidPrice: number;
+  askPrice: number;
+  bidAskSpreadInr: number;
+  volume: number;
+  openInterest: number;
+  oiChangePercent: number;
+  oiConfirmed: boolean;
+  suggestedLots: number;
+  suggestedQuantity: number;
+  initialSlPremium: number;
+  initialRiskPerUnit: number;
+  maxRiskInr: number;
+  stage1BreakevenTrigger: number;
+  stage1BreakevenSl: number;
+  stage2PartialTrigger: number;
+  stage2SlLevel: number;
+}
+
+export interface PrecisionRuleCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  weight: number;
+  scoreEarned: number;
+  detail: string;
+}
+
+export interface PrecisionSignalEvaluation {
+  signalId: string;
+  symbol: string;
+  exchange: 'NFO' | 'BFO';
+  direction: 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
+  qualified: boolean;
+  signalScore: number;
+  minScoreRequired: number;
+  statusLabel: 'QUALIFIED' | 'BLOCKED' | 'NO_TRADE';
+  indicators: PrecisionIndicatorSnapshot;
+  selectedStrike: PrecisionStrikeCandidate | null;
+  ruleChecks: PrecisionRuleCheckItem[];
+  rejectionReasons: string[];
+  cooldownActiveUntil: string | null;
+  dataSource: string;
+  scannedAt: string;
+}
+
+export interface PrecisionTradePosition {
+  id: string;
+  subscriberId: string;
+  subscriberEmail: string;
+  tradeDate: string;
+  tradingMode: PrecisionTradingMode;
+  symbol: string;
+  exchange: 'NFO' | 'BFO';
+  tradingsymbol: string;
+  symboltoken: string | null;
+  optionType: 'CE' | 'PE';
+  strikePrice: number;
+  moneyness: 'ATM' | '1_STEP_ITM' | '2_STEP_ITM';
+  expiryDate: string;
+  lotSize: number;
+  initialLots: number;
+  initialQuantity: number;
+  remainingLots: number;
+  remainingQuantity: number;
+  bookedPartialLots: number;
+  bookedPartialQuantity: number;
+  entryPrice: number;
+  currentPremium: number;
+  highestPremium: number;
+  atr14AtEntry: number;
+  initialStopLoss: number;
+  initialRiskPerUnit: number;
+  activeStopLoss: number;
+  stage1TriggerPrice: number;
+  stage2TriggerPrice: number;
+  exitStage: PrecisionExitStage;
+  partialBookedAt: string | null;
+  partialBookedPrice: number | null;
+  realizedPartialPnl: number;
+  currentEma9_5m: number | null;
+  lastClosed5mClose: number | null;
+  signalScore: number;
+  unrealizedPnl: number;
+  totalPnl: number;
+  pnlPercent: number;
+  status:
+    | 'OPEN'
+    | 'SL_EXIT'
+    | 'STAGE_1_BE_EXIT'
+    | 'STAGE_2_1R_SL_EXIT'
+    | 'STAGE_3_EMA9_EXIT'
+    | 'DAILY_LOSS_LOCK_EXIT'
+    | 'PROFIT_LOCK_FLOOR_EXIT'
+    | 'AUTO_SQUARE_OFF_1515'
+    | 'MANUAL_EXIT';
+  brokerOrderId: string | null;
+  partialBrokerOrderId: string | null;
+  exitBrokerOrderId: string | null;
+  entryTime: string;
+  exitTime: string | null;
+  exitPrice: number | null;
+  exitReason: string | null;
+  isSimulation?: boolean;
+}
+
+export interface PrecisionCooldownItem {
+  key: string;
+  symbol: string;
+  direction: 'CE' | 'PE';
+  triggeredAt: string;
+  expiresAt: string;
+  remainingMinutes: number;
+}
+
+export interface PrecisionDailyGuardrailState {
+  tradeDate: string;
+  tradesCompleted: number;
+  maxTradesPerDay: number;
+  tradeCapReached: boolean;
+  consecutiveLosses: number;
+  maxConsecutiveLosses: number;
+  consecutiveLossLocked: boolean;
+  dailyRealizedPnl: number;
+  dailyUnrealizedPnl: number;
+  dailyMtmPnl: number;
+  dailyMaxLossInr: number;
+  dailyLossLocked: boolean;
+  profitLockTriggerInr: number;
+  profitLockFloorInr: number;
+  profitLockArmed: boolean;
+  profitLockPeakPnl: number;
+  profitLockTriggered: boolean;
+  autoTradingLocked: boolean;
+  lockReason: string | null;
+  activeCooldowns: PrecisionCooldownItem[];
+}
+
+export interface PrecisionAlertEntry {
+  id: string;
+  timestamp: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  category:
+    | 'CIRCUIT_BREAKER'
+    | 'PROFIT_LOCK'
+    | 'COOLDOWN'
+    | 'EXIT_STAGE'
+    | 'GUARDRAIL'
+    | 'SIMULATION';
+  message: string;
+  details: string | null;
+}
+
+export interface PrecisionDashboardData {
+  istTime: string;
+  lastRefreshedAt: string | null;
+  config: PrecisionTradingConfig;
+  sessionWindow: PrecisionSessionWindowStatus;
+  guardrails: PrecisionDailyGuardrailState;
+  liveSafety: {
+    masterMode: GlobalTradingMode;
+    staticIpVerified: boolean;
+    smartApiAuthenticated: boolean;
+    liveOrderExecutionAllowed: boolean;
+    blockingReasons: string[];
+  };
+  evaluations: PrecisionSignalEvaluation[];
+  openPositions: PrecisionTradePosition[];
+  closedToday: PrecisionTradePosition[];
+  recentAlerts: PrecisionAlertEntry[];
+  summary: {
+    scannedCount: number;
+    qualifiedCount: number;
+    openPositionsCount: number;
+    closedTodayCount: number;
+    totalDailyPnl: number;
+  };
+}
+

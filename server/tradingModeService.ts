@@ -5,6 +5,7 @@ import { foTradingEngine } from './foTradingEngine';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
+import { precisionTradingEngine } from './precisionTradingEngine';
 import { autonomousTradingDaemon } from './autonomousTradingDaemon';
 import type { GlobalTradingMode, GlobalTradingModeStatus } from '../src/types/scanner';
 
@@ -145,6 +146,11 @@ class TradingModeService {
     }
     try {
       directionalMomentumEngine.applyGlobalExecutionMode(simpleMode, actorEmail);
+    } catch {
+      // Non-fatal
+    }
+    try {
+      precisionTradingEngine.applyGlobalExecutionMode(simpleMode, actorEmail);
     } catch {
       // Non-fatal
     }

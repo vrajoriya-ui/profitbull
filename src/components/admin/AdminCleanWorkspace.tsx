@@ -95,6 +95,11 @@ const DirectionalMomentumPanel = lazy(() =>
     default: m.DirectionalMomentumPanel,
   }))
 );
+const PrecisionTradingPanel = lazy(() =>
+  import('../PrecisionTradingPanel').then((m) => ({
+    default: m.PrecisionTradingPanel,
+  }))
+);
 const AdminAutonomousTradingPanel = lazy(() =>
   import('./AdminAutonomousTradingPanel').then((m) => ({
     default: m.AdminAutonomousTradingPanel,
@@ -135,6 +140,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'approvals', label: 'Subscription Approval', icon: ClipboardCheck },
   { key: 'plans', label: 'Subscription Plans', icon: CreditCard },
   { key: 'live-trading', label: 'Live Trading Monitor', icon: BriefcaseBusiness },
+  { key: 'precision-engine', label: 'Precision Rules Engine', icon: Target },
   { key: 'qualified', label: 'Qualified Stocks / Options', icon: Radar },
   { key: 'directional-momentum', label: 'Directional Momentum', icon: Compass },
   { key: 'high-volume-options', label: 'High Vol Options & Trail SL', icon: Activity },
@@ -1720,6 +1726,16 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Upgraded Precision Auto-Trading Rules Engine Live Summary */}
+              <Suspense fallback={<AdminSectionFallback />}>
+                <PrecisionTradingPanel
+                  isAdmin
+                  compact
+                  onNotify={notify}
+                  onOpenFullSection={() => handleNavigate('precision-engine')}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -1785,6 +1801,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           {activeSection === 'autonomous-trading' && (
             <Suspense fallback={<AdminSectionFallback />}>
               <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
+            </Suspense>
+          )}
+          {activeSection === 'precision-engine' && (
+            <Suspense fallback={<AdminSectionFallback />}>
+              <PrecisionTradingPanel isAdmin onNotify={notify} />
             </Suspense>
           )}
           {activeSection === 'directional-momentum' && (

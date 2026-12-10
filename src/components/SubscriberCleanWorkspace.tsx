@@ -58,6 +58,9 @@ const HighVolumeOptionsPanel = lazy(() =>
 const DirectionalMomentumPanel = lazy(() =>
   import('./DirectionalMomentumPanel').then((m) => ({ default: m.DirectionalMomentumPanel }))
 );
+const PrecisionTradingPanel = lazy(() =>
+  import('./PrecisionTradingPanel').then((m) => ({ default: m.PrecisionTradingPanel }))
+);
 
 const PanelLoadingFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
@@ -157,7 +160,9 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   );
 
   // Interactive states for Signals & Positions
-  const [signalSource, setSignalSource] = useState<'OPTIONS' | 'DIRECTIONAL' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'>('OPTIONS');
+  const [signalSource, setSignalSource] = useState<
+    'OPTIONS' | 'PRECISION' | 'DIRECTIONAL' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'
+  >('OPTIONS');
   const [categoryFilter, setCategoryFilter] = useState<
     'ALL' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'FO_STOCK' | 'COMMODITY'
   >('ALL');
@@ -1533,6 +1538,18 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             {/* Active Positions */}
             {renderPositionsSection(true)}
 
+            {/* Upgraded Precision Auto-Trading Rules Engine Live Dashboard Summary */}
+            <Suspense fallback={<PanelLoadingFallback />}>
+              <PrecisionTradingPanel
+                compact
+                onTradeChanged={onRefreshPerformance}
+                onOpenFullSection={() => {
+                  setSignalSource('PRECISION');
+                  navigateTo('signals');
+                }}
+              />
+            </Suspense>
+
             {/* Qualified Stocks / Options & BUY / SELL Signals Preview */}
             <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 overflow-hidden">
               <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
@@ -1756,6 +1773,18 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSignalSource('PRECISION')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    signalSource === 'PRECISION'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Target size={14} strokeWidth={PB_ICON_STROKE} />
+                  <span>Precision Engine</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSignalSource('DIRECTIONAL')}
                   className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                     signalSource === 'DIRECTIONAL'
@@ -1859,6 +1888,10 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             {signalSource === 'SENSEX' ? (
               <Suspense fallback={<PanelLoadingFallback />}>
                 <SensexOptionsDashboard onTradeChanged={onRefreshPerformance} />
+              </Suspense>
+            ) : signalSource === 'PRECISION' ? (
+              <Suspense fallback={<PanelLoadingFallback />}>
+                <PrecisionTradingPanel onTradeChanged={onRefreshPerformance} />
               </Suspense>
             ) : signalSource === 'DIRECTIONAL' ? (
               <Suspense fallback={<PanelLoadingFallback />}>

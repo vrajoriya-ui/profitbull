@@ -6,6 +6,7 @@ import { foTradingEngine } from './foTradingEngine';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
+import { precisionTradingEngine } from './precisionTradingEngine';
 import { angelBrokerService } from './angelBrokerService';
 import type {
   AutonomousDaemonExecutionMode,
@@ -670,6 +671,14 @@ class AutonomousTradingDaemon {
           symbols: [] as string[],
         }));
         hvOrdersPlaced += dmExec.placed;
+
+        // 3c. Refresh & Monitor Precision Multi-Timeframe Strategy (15m/5m ADX/RSI/Supertrend + 3-Stage Exit + Circuit Breakers)
+        await precisionTradingEngine.refreshAndMonitor(false).catch(() => {});
+        const precExec = await precisionTradingEngine.runAutonomousExecutionIfEligible().catch(() => ({
+          placed: 0,
+          symbols: [] as string[],
+        }));
+        hvOrdersPlaced += precExec.placed;
       }
 
       // 4. Periodic broker order reconciliation
@@ -1036,6 +1045,18 @@ class AutonomousTradingDaemon {
       if (squareOffOpenPositions) {
         await directionalMomentumEngine.squareOffAllOpenPositions(
           adminEmail,
+          `Emergency STOP ALL TRADING by ${adminEmail}: ${reason}`
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 6. Halt Precision Auto-Trading Engine (+ square off open positions if requested)
+    try {
+      precisionTradingEngine.updateConfig({ auto_trading_enabled: false }, adminEmail);
+      if (squareOffOpenPositions) {
+        await precisionTradingEngine.squareOffAllOpenPositions(
           `Emergency STOP ALL TRADING by ${adminEmail}: ${reason}`
         );
       }
