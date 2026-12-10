@@ -216,6 +216,29 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     });
   }, []);
 
+  // Immediately hydrate persisted backend operational state from /api/config/public on every page load
+  // (works even when logged out; exposes zero secrets)
+  useEffect(() => {
+    let active = true;
+    const hydratePublicConfig = async () => {
+      try {
+        const res = await fetch('/api/config/public', { cache: 'no-store' });
+        if (!active || !res.ok) return;
+        const data = await safeJsonResponse(res);
+        if (active && data?.success) {
+          // Operational config hydrated cleanly from persistent backend database
+          window.dispatchEvent(new CustomEvent('pb-system-config-hydrated', { detail: data }));
+        }
+      } catch {
+        // Non-fatal public hydration fallback
+      }
+    };
+    hydratePublicConfig();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const hasFullAccess =
     authSession?.accessLevel === 'ADMIN_FULL' || authSession?.accessLevel === 'ACTIVE_FULL';
   const isAdminSession =
