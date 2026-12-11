@@ -32,6 +32,7 @@ import {
   AUTO_REFRESH_UPDATED_EVENT,
 } from './utils/authClient';
 import { useSubscriptionCountdown } from './utils/subscriptionCountdown';
+import { fetchGlobalAdminSettingsFromFirestore } from './services/firebaseConfigService';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
 
 // Route-level code splitting so subscribers on 3G never download Admin bundles, login screens, or idle modals
@@ -139,6 +140,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
   const [dailyRecords, setDailyRecords] = useState<DailyPerformanceRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [settingsHydrated, setSettingsHydrated] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
   const [autoRefreshSec, setAutoRefreshSec] = useState<number>(DEFAULT_AUTO_REFRESH_SEC);
@@ -533,7 +535,78 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     }
   }, []);
 
-  // Eliminate startup serial waterfall: validate existing session immediately in parallel with plans on 3G/4G/5G
+  // Database-first global Admin Settings hydration:
+  // Always reads the single global Firestore document (/app_config/global_admin_settings) first
+  // (falling back to /api/system-trading-config?syncCloud=true before first write) on app startup and login.
+  const hydrateGlobalSettings = useCallback(async (syncToBackendIfAdmin = false) => {
+    try {
+      const cloudSnap = await Promise.race([
+        fetchGlobalAdminSettingsFromFirestore().catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      ]);
+
+      let cfg: Record<string, any> | null = cloudSnap?.config ?? null;
+
+      if (!cfg && getStoredAuthToken()) {
+        const res = await authFetch('/api/system-trading-config?syncCloud=true', {
+          timeoutMs: 4000,
+        }).catch(() => null);
+        if (res && res.ok) {
+          const json = await safeJsonResponse(res).catch(() => null);
+          if (json?.config) {
+            cfg = json.config;
+          }
+        }
+      }
+
+      if (cfg) {
+        const sec = Number(cfg.auto_refresh_interval_sec);
+        if (Number.isFinite(sec) && sec >= 5 && sec <= 60) {
+          setAutoRefreshSec(Math.round(sec));
+        }
+        if (typeof cfg.notifications_audio_enabled === 'boolean') {
+          setSoundEnabled(cfg.notifications_audio_enabled);
+          alertSoundManager.setSoundEnabled(cfg.notifications_audio_enabled);
+        }
+        if (typeof cfg.notifications_vibration_enabled === 'boolean') {
+          setVibrationEnabled(cfg.notifications_vibration_enabled);
+        }
+        if (typeof cfg.notifications_browser_enabled === 'boolean') {
+          setNotificationsEnabled(cfg.notifications_browser_enabled);
+        }
+      }
+
+      // If an Admin logs in after a server restart and Firestore holds a newer saved config,
+      // ensure backend trading engines are synchronized immediately.
+      if (syncToBackendIfAdmin && cloudSnap?.config) {
+        const serverRes = await authFetch('/api/admin/system-trading-config?syncCloud=true').catch(
+          () => null
+        );
+        if (serverRes && serverRes.ok) {
+          const serverJson = await safeJsonResponse(serverRes).catch(() => null);
+          const serverCfg = serverJson?.config;
+          const serverIsDefault =
+            !serverCfg ||
+            (Number(serverCfg.version || 1) <= 1 && serverCfg.updatedBy === 'system');
+          if (serverIsDefault || cloudSnap.version > Number(serverCfg?.version || 0)) {
+            await authFetch('/api/admin/system-trading-config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...cloudSnap.config,
+                version: cloudSnap.version,
+              }),
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: keep last hydrated values
+    }
+  }, []);
+
+  // Eliminate startup serial waterfall: ALWAYS hydrate global settings from Firestore FIRST
+  // alongside session verification before initializing UI or trading dashboard
   useEffect(() => {
     let active = true;
     const hasExistingToken = Boolean(getStoredAuthToken());
@@ -555,22 +628,34 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
 
     (async () => {
       if (hasExistingToken) {
-        const session = await syncSessionFromServer();
-        if (active) setAuthChecking(false);
+        const [session] = await Promise.all([
+          syncSessionFromServer(),
+          hydrateGlobalSettings(false),
+        ]);
+        if (session?.role === 'ADMIN' && session.accessLevel === 'ADMIN_FULL') {
+          void hydrateGlobalSettings(true);
+        }
+        if (active) {
+          setSettingsHydrated(true);
+          setAuthChecking(false);
+        }
         // Only fetch public plans if session could not be restored
         if (!session && active) {
           loadPlans();
         }
       } else {
-        await Promise.all([loadPlans(), syncSessionFromServer()]);
-        if (active) setAuthChecking(false);
+        await Promise.all([loadPlans(), syncSessionFromServer(), hydrateGlobalSettings(false)]);
+        if (active) {
+          setSettingsHydrated(true);
+          setAuthChecking(false);
+        }
       }
     })();
 
     return () => {
       active = false;
     };
-  }, [syncSessionFromServer]);
+  }, [syncSessionFromServer, hydrateGlobalSettings]);
 
   // Hydrate last-known snapshot instantly on 3G while live market feed syncs in the background
   useEffect(() => {
@@ -592,22 +677,10 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     fetchMarketData(false);
   }, [hasFullAccess, hasAcceptedDisclaimer, authSession?.subscriberId, authSession?.sessionId, fetchMarketData]);
 
-  // Hydrate centralized auto-refresh interval (default 10s) from backend config & listen for live Settings updates
+  // Re-hydrate centralized settings from Firestore on login/access grant & listen for live Settings updates
   useEffect(() => {
     if (!hasFullAccess) return;
-    let active = true;
-    authFetch('/api/system-trading-config')
-      .then((res) => (res.ok ? safeJsonResponse(res) : null))
-      .then((json) => {
-        if (!active || !json) return;
-        const sec = Number(json?.config?.auto_refresh_interval_sec);
-        if (Number.isFinite(sec) && sec >= 5 && sec <= 60) {
-          setAutoRefreshSec(Math.round(sec));
-        }
-      })
-      .catch(() => {
-        // Keep default 10s interval
-      });
+    void hydrateGlobalSettings(isAdminSession);
 
     const onIntervalUpdate = (evt: Event) => {
       const custom = evt as CustomEvent<{ intervalSec?: number }>;
@@ -618,10 +691,9 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     };
     window.addEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
     return () => {
-      active = false;
       window.removeEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
     };
-  }, [hasFullAccess]);
+  }, [hasFullAccess, isAdminSession, hydrateGlobalSettings]);
 
   // Adaptive visibility- and connectivity-aware live market polling (10s default)
   useEffect(() => {
@@ -991,6 +1063,9 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     } catch {
       // Proceed with local token removal even if server is unreachable
     } finally {
+      // Session-only logout: clear ONLY authentication tokens & transient feed caches.
+      // NEVER call localStorage.clear()/sessionStorage.clear(), NEVER sign out Firebase cloud sync,
+      // and NEVER reset or overwrite saved Admin Settings in Firestore or the backend.
       clearClientNetworkCaches();
       clearMarketSnapshot();
       setStoredAuthToken(null);
@@ -1039,6 +1114,8 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
 
     setAuthSession(session);
     setAuthError(null);
+    // Immediately hydrate latest Admin Settings from Firestore upon login
+    void hydrateGlobalSettings(session.role === 'ADMIN' && session.accessLevel === 'ADMIN_FULL');
     if (session.role === 'ADMIN' && session.accessLevel === 'ADMIN_FULL') {
       isAdminSessionRef.current = true;
       setStoredAdminSession({
@@ -1161,7 +1238,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     }
   };
 
-  if (authChecking) {
+  if (authChecking || !settingsHydrated) {
     return (
       <div className="min-h-screen bg-[#050914] flex flex-col items-center justify-center gap-4 text-slate-200 px-4">
         <ProfitBullLogo variant="lockup" size="md" subtitle="NSE Options & Intraday Terminal" />

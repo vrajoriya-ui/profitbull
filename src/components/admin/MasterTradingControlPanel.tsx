@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import {
   Activity,
   Bell,
   CheckCircle2,
   Clock,
+  Cloud,
   Crosshair,
   Database,
   Link2,
@@ -34,6 +36,13 @@ import {
   DEFAULT_AUTO_REFRESH_SEC,
   safeJsonResponse,
 } from '../../utils/authClient';
+import {
+  fetchGlobalAdminSettingsFromFirestore,
+  getCurrentFirebaseAdminUser,
+  saveGlobalAdminSettingsToFirestore,
+  signInFirebaseAdminWithGoogle,
+  subscribeFirebaseAdminAuth,
+} from '../../services/firebaseConfigService';
 import { TradingModeBadge } from '../TradingModeBadge';
 import {
   ConfirmDialogState,
@@ -165,6 +174,59 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [internalRunningChecks, setInternalRunningChecks] = useState(false);
   const [internalLogoutAllBusy, setInternalLogoutAllBusy] = useState(false);
 
+  // Firestore Cloud Persistence Auth State
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() =>
+    getCurrentFirebaseAdminUser()
+  );
+  const [linkingCloud, setLinkingCloud] = useState(false);
+  const [cloudSyncedAt, setCloudSyncedAt] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeFirebaseAdminAuth((user) => {
+      setFirebaseUser(user);
+    });
+  }, []);
+
+  const formatPersistenceError = (err: any): string => {
+    const raw = err?.message || String(err || 'Unable to save settings to cloud database.');
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.error === 'string') {
+        if (parsed.error.toLowerCase().includes('permission')) {
+          return 'Firestore permission denied. Please connect your verified Administrator Google account to save global settings.';
+        }
+        return `Cloud database error: ${parsed.error}`;
+      }
+    } catch {
+      // Not JSON
+    }
+    if (raw.includes('auth/popup-closed-by-user') || raw.includes('auth/cancelled-popup-request')) {
+      return 'Google sign-in popup was closed before completing. Please sign in with your verified Administrator Google account to persist settings.';
+    }
+    if (raw.includes('auth/popup-blocked')) {
+      return 'Browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+    }
+    return raw;
+  };
+
+  const handleConnectCloudSync = async () => {
+    setLinkingCloud(true);
+    setLocalError(null);
+    try {
+      const user = await signInFirebaseAdminWithGoogle();
+      setFirebaseUser(user);
+      const msg = `Connected to Firestore Cloud Sync as ${user.email || 'Verified Admin'}.`;
+      setLocalSuccess(msg);
+      onNotify?.('success', msg);
+    } catch (err: any) {
+      const msg = formatPersistenceError(err);
+      setLocalError(msg);
+      onNotify?.('error', msg);
+    } finally {
+      setLinkingCloud(false);
+    }
+  };
+
   const modeStatus = externalModeStatus ?? internalModeStatus;
   const activeMode: GlobalTradingMode =
     externalActiveMode ?? modeStatus?.tradingMode ?? 'PAPER';
@@ -175,15 +237,57 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       setLoading(true);
       setLocalError(null);
       try {
-        const res = await authFetch('/api/admin/system-trading-config');
+        const [cloudSnap, res] = await Promise.all([
+          fetchGlobalAdminSettingsFromFirestore().catch(() => null),
+          authFetch('/api/admin/system-trading-config?syncCloud=true'),
+        ]);
         const json = await safeJsonResponse(res);
         if (!res.ok || !json?.success || !json.config) {
           throw new Error(json?.error || 'Failed to load Master Trading Control Panel.');
         }
-        setSavedConfig(json.config);
-        setDraft(json.config);
-        if (json.config.custom_lot_size_override && json.config.custom_lot_size_override > 0) {
-          setManualLots(String(json.config.custom_lot_size_override));
+
+        let effectiveConfig: SystemTradingConfig = json.config;
+        const backendIsDefaultSeed =
+          Number(effectiveConfig.version || 1) <= 1 && effectiveConfig.updatedBy === 'system';
+
+        if (
+          cloudSnap &&
+          (backendIsDefaultSeed || cloudSnap.version >= Number(effectiveConfig.version || 1))
+        ) {
+          effectiveConfig = {
+            ...effectiveConfig,
+            ...cloudSnap.config,
+            enabled_segments: {
+              ...effectiveConfig.enabled_segments,
+              ...(cloudSnap.config.enabled_segments || {}),
+            },
+            version: Math.max(cloudSnap.version, Number(effectiveConfig.version || 1)),
+            updatedAt: cloudSnap.updatedAt || effectiveConfig.updatedAt,
+          };
+          setCloudSyncedAt(cloudSnap.updatedAt || effectiveConfig.updatedAt || null);
+
+          // If server restarted and had default/older version, immediately hydrate backend engines from Firestore
+          if (
+            backendIsDefaultSeed ||
+            cloudSnap.version > Number(json.config.version || 1)
+          ) {
+            authFetch('/api/admin/system-trading-config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(effectiveConfig),
+            }).catch(() => {});
+          }
+        } else if (cloudSnap?.updatedAt) {
+          setCloudSyncedAt(cloudSnap.updatedAt);
+        }
+
+        setSavedConfig(effectiveConfig);
+        setDraft(effectiveConfig);
+        if (
+          effectiveConfig.custom_lot_size_override &&
+          effectiveConfig.custom_lot_size_override > 0
+        ) {
+          setManualLots(String(effectiveConfig.custom_lot_size_override));
         }
         if (json.globalTradingModeStatus) {
           setInternalModeStatus(json.globalTradingModeStatus);
@@ -196,7 +300,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           }
         }
       } catch (err: any) {
-        setLocalError(err?.message || 'Unable to fetch persisted configuration.');
+        setLocalError(formatPersistenceError(err));
       } finally {
         setLoading(false);
       }
@@ -324,6 +428,12 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         return;
       }
       if (json.status) setInternalModeStatus(json.status);
+      // Persist master mode change to Firestore if Cloud Sync is linked
+      if (firebaseUser && savedConfig) {
+        saveGlobalAdminSettingsToFirestore(savedConfig, nextMode)
+          .then(() => setCloudSyncedAt(new Date().toISOString()))
+          .catch(() => {});
+      }
       onNotify?.('success', json.message || `Master trading mode switched to ${nextMode}.`);
     } catch (err: any) {
       const errText = err?.message || 'Unable to change master trading mode.';
@@ -434,31 +544,56 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLocalError(null);
     setLocalSuccess(null);
     try {
+      // 1. Write directly to the centralized persistent Firestore document first
+      const cloudResult = await saveGlobalAdminSettingsToFirestore(configToSave, activeMode);
+      setCloudSyncedAt(new Date().toISOString());
+
+      // 2. Sync the exact Firestore-persisted version into all running backend trading engines
       const res = await authFetch('/api/admin/system-trading-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(configToSave),
+        body: JSON.stringify({
+          ...configToSave,
+          version: cloudResult.version,
+        }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success || !json.config) {
-        throw new Error(json?.error || 'Failed to save trading configuration.');
+        throw new Error(json?.error || 'Saved to Firestore, but failed to sync backend engines.');
       }
-      setSavedConfig(json.config);
-      setDraft(json.config);
+
+      const persisted: SystemTradingConfig = {
+        ...json.config,
+        version: cloudResult.version,
+      };
+      setSavedConfig(persisted);
+      setDraft(persisted);
       broadcastAutoRefreshInterval(
-        Number(json.config.auto_refresh_interval_sec) || DEFAULT_AUTO_REFRESH_SEC
+        Number(persisted.auto_refresh_interval_sec) || DEFAULT_AUTO_REFRESH_SEC
       );
+      if (setVibrationEnabled) {
+        setVibrationEnabled(Boolean(persisted.notifications_vibration_enabled));
+      }
+      if (setNotificationsEnabled) {
+        setNotificationsEnabled(Boolean(persisted.notifications_browser_enabled));
+      }
+      if (
+        onToggleSound &&
+        typeof soundEnabled === 'boolean' &&
+        soundEnabled !== Boolean(persisted.notifications_audio_enabled)
+      ) {
+        onToggleSound();
+      }
       if (json.globalTradingModeStatus) {
         setInternalModeStatus(json.globalTradingModeStatus);
       }
       const msg =
-        json.message ||
-        'All settings saved to server database and applied across Paper & Live engines.';
+        'All Admin Settings saved directly to Firestore Cloud Database and applied across Paper & Live engines.';
       setLocalSuccess(msg);
       onNotify?.('success', msg);
-      onSaved?.(json.config);
+      onSaved?.(persisted);
     } catch (err: any) {
-      const msg = err?.message || 'Unable to save settings.';
+      const msg = formatPersistenceError(err);
       setLocalError(msg);
       onNotify?.('error', msg);
     } finally {
@@ -693,7 +828,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           </div>
           <p className="text-xs text-slate-400 mt-1">
             Single consolidated control center for Broker API, Strategy Rules, Manual Trade &amp; Lot
-            Overrides, and Polling Preferences — persisted permanently in SQLite.
+            Overrides, and Polling Preferences — persisted centrally in Firestore Cloud Database.
           </p>
         </div>
 
@@ -774,7 +909,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         {loading || !draft ? (
           <div className="py-12 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
             <RefreshCw size={14} className="animate-spin text-orange-400" />
-            <span>Loading centralized settings from SQLite database...</span>
+            <span>Hydrating centralized Admin Settings from Firestore database...</span>
           </div>
         ) : (
           <>
@@ -1017,6 +1152,61 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </button>
                     </div>
                   </div>
+                </div>
+
+                {/* Centralized Persistent Cloud Database (Firestore) */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Cloud
+                        size={15}
+                        className={firebaseUser ? 'text-emerald-400' : 'text-amber-400'}
+                      />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Centralized Cloud Database Persistence (Firestore)
+                      </h3>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      All Admin Settings persist under a single global Firestore document so they
+                      survive logout, browser clears, and server restarts.
+                    </p>
+                    <div className="text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span>
+                        Status:{' '}
+                        <strong
+                          className={firebaseUser ? 'text-emerald-400' : 'text-amber-300'}
+                        >
+                          {firebaseUser
+                            ? `LINKED (${firebaseUser.email || 'Verified Admin'})`
+                            : 'GOOGLE AUTH REQUIRED TO WRITE'}
+                        </strong>
+                      </span>
+                      {cloudSyncedAt && (
+                        <span className="text-slate-500">
+                          Cloud Synced: {formatDateTimeShort(cloudSyncedAt)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={linkingCloud}
+                    onClick={handleConnectCloudSync}
+                    className={`min-h-[34px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors ${
+                      firebaseUser
+                        ? 'border border-slate-700 bg-[#0B1221] hover:bg-slate-800 text-slate-200'
+                        : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold'
+                    }`}
+                  >
+                    <Database size={13} />
+                    <span>
+                      {linkingCloud
+                        ? 'Connecting...'
+                        : firebaseUser
+                        ? 'Switch Google Account'
+                        : 'Connect Google Cloud Sync'}
+                    </span>
+                  </button>
                 </div>
               </div>
             )}
@@ -2201,7 +2391,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         </h3>
                       </div>
                       <p className="text-[11px] text-slate-400">
-                        Admin settings stay permanently active in SQLite even after logout.
+                        Admin settings stay permanently persisted in Firestore Cloud Database even
+                        after logout or server restarts.
                       </p>
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
@@ -2235,11 +2426,18 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
       {/* Persistent Footer */}
       <div className="px-5 py-3 bg-[#080E1B] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px]">
-        <div className="flex items-center gap-2 text-slate-400 font-mono">
-          <Database size={12} className="text-emerald-400" />
-          <span>
-            Last persisted:{' '}
-            {savedConfig?.updatedAt ? formatDateTimeShort(savedConfig.updatedAt) : '—'}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-400 font-mono">
+          <span className="inline-flex items-center gap-1.5">
+            <Database size={12} className="text-emerald-400" />
+            <span>
+              Firestore v{savedConfig?.version ?? 1} · Last persisted:{' '}
+              {savedConfig?.updatedAt ? formatDateTimeShort(savedConfig.updatedAt) : '—'}
+            </span>
+          </span>
+          <span className={firebaseUser ? 'text-emerald-400' : 'text-amber-300'}>
+            {firebaseUser
+              ? `Cloud Sync: ${firebaseUser.email}`
+              : 'Cloud Sync: Google sign-in prompts on Save'}
           </span>
         </div>
         <div className="flex items-center gap-2">

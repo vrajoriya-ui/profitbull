@@ -16,9 +16,18 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    let readable = error?.message || 'An unexpected interface error occurred.';
+    try {
+      const parsed = JSON.parse(readable);
+      if (parsed && typeof parsed.error === 'string' && parsed.operationType) {
+        readable = `Cloud configuration ${parsed.operationType} failed: ${parsed.error}`;
+      }
+    } catch {
+      // Keep original error message
+    }
     return {
       hasError: true,
-      message: error?.message || 'An unexpected interface error occurred.',
+      message: readable,
     };
   }
 

@@ -6,6 +6,7 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { precisionTradingEngine } from './precisionTradingEngine';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import firebaseAppletConfig from '../firebase-applet-config.json';
 import type { SystemTradingConfig } from '../src/types/scanner';
 
 // ============================================================================
@@ -124,8 +125,27 @@ function sanitizeBool(val: unknown, fallback: boolean): boolean {
   return typeof val === 'boolean' ? val : fallback;
 }
 
+function decodeFirestoreRestValue(field: any): unknown {
+  if (!field || typeof field !== 'object') return undefined;
+  if ('booleanValue' in field) return Boolean(field.booleanValue);
+  if ('integerValue' in field) return Number(field.integerValue);
+  if ('doubleValue' in field) return Number(field.doubleValue);
+  if ('stringValue' in field) return String(field.stringValue);
+  if ('timestampValue' in field) return String(field.timestampValue);
+  if ('nullValue' in field) return null;
+  if ('mapValue' in field && field.mapValue?.fields) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(field.mapValue.fields)) {
+      out[k] = decodeFirestoreRestValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
 class SystemTradingConfigService {
   private schemaReady = false;
+  private lastCloudHydratedAt: string | null = null;
 
   public ensureSchema(): void {
     if (this.schemaReady) return;
@@ -440,12 +460,16 @@ class SystemTradingConfigService {
    */
   public saveAndApplyAll(
     patch: Partial<SystemTradingConfig>,
-    actorEmail: string
+    actorEmail: string,
+    options?: { explicitVersion?: number; updatedAtIso?: string }
   ): SystemTradingConfig {
     this.ensureSchema();
     const cur = this.getConfig();
-    const nowIso = new Date().toISOString();
-    const nextVersion = Number(cur.version || 0) + 1;
+    const nowIso = options?.updatedAtIso || new Date().toISOString();
+    const nextVersion =
+      options?.explicitVersion && Number.isFinite(options.explicitVersion)
+        ? Math.max(Number(cur.version || 1), Math.round(options.explicitVersion))
+        : Number(cur.version || 0) + 1;
     const cleanActor = String(actorEmail || 'admin').slice(0, 120);
 
     const next = this.mergeAndSanitize(patch, cur, {
@@ -597,8 +621,98 @@ class SystemTradingConfigService {
     void dailyProfitFloorInr;
   }
 
+  /**
+   * Fetches the single global configuration document directly from Firebase Firestore
+   * (`/app_config/global_admin_settings`) so server restarts & Cloud Run cold starts
+   * always hydrate the Admin's saved settings BEFORE initializing trading engines.
+   */
+  public async hydrateFromFirestoreCloud(
+    actorEmail = 'firestore-sync'
+  ): Promise<{ hydrated: boolean; config: SystemTradingConfig; globalTradingMode?: 'PAPER' | 'LIVE' }> {
+    this.ensureSchema();
+    const currentLocal = this.getConfig();
+
+    const projectId = String(firebaseAppletConfig?.projectId || '').trim();
+    const databaseId = String(firebaseAppletConfig?.firestoreDatabaseId || '(default)').trim();
+    const apiKey = String(firebaseAppletConfig?.apiKey || '').trim();
+    if (!projectId || !apiKey || projectId === 'remixed-project-id') {
+      return { hydrated: false, config: currentLocal };
+    }
+
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/app_config/global_admin_settings?key=${encodeURIComponent(apiKey)}`;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeoutId));
+
+      if (res.status === 404 || !res.ok) {
+        return { hydrated: false, config: currentLocal };
+      }
+
+      const payload = (await res.json()) as { fields?: Record<string, any> };
+      if (!payload?.fields || typeof payload.fields !== 'object') {
+        return { hydrated: false, config: currentLocal };
+      }
+
+      const decoded: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(payload.fields)) {
+        decoded[k] = decodeFirestoreRestValue(v);
+      }
+
+      const cloudVersion = Math.max(1, Math.round(Number(decoded.version || 1)));
+      const localIsDefaultSeed =
+        currentLocal.version <= 1 && currentLocal.updatedBy === 'system';
+
+      if (localIsDefaultSeed || cloudVersion >= currentLocal.version) {
+        const patch: Partial<SystemTradingConfig> = {
+          ...(decoded as Partial<SystemTradingConfig>),
+          custom_lot_size_override:
+            decoded.custom_lot_size_override === null ||
+            decoded.custom_lot_size_override === undefined ||
+            Number(decoded.custom_lot_size_override) === 0
+              ? null
+              : Number(decoded.custom_lot_size_override),
+        };
+        const hydratedConfig = this.saveAndApplyAll(patch, actorEmail, {
+          explicitVersion: cloudVersion,
+          updatedAtIso:
+            typeof decoded.updatedAt === 'string' ? decoded.updatedAt : new Date().toISOString(),
+        });
+        this.lastCloudHydratedAt = new Date().toISOString();
+        return {
+          hydrated: true,
+          config: hydratedConfig,
+          globalTradingMode: decoded.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        };
+      }
+
+      return { hydrated: false, config: currentLocal };
+    } catch (err: any) {
+      console.warn('[SystemTradingConfig] Firestore startup hydration skipped:', err?.message || err);
+      return { hydrated: false, config: currentLocal };
+    }
+  }
+
+  public getLastCloudHydratedAt(): string | null {
+    return this.lastCloudHydratedAt;
+  }
+
   public bootstrapAndSyncAllEngines(actorEmail = 'system-boot'): SystemTradingConfig {
     const cfg = this.getConfig();
+    this.syncAllEngines(cfg, actorEmail);
+    return cfg;
+  }
+
+  public async bootstrapAndSyncAllEnginesAsync(
+    actorEmail = 'system-boot'
+  ): Promise<SystemTradingConfig> {
+    const cloudResult = await this.hydrateFromFirestoreCloud(actorEmail);
+    const cfg = cloudResult.config || this.getConfig();
     this.syncAllEngines(cfg, actorEmail);
     return cfg;
   }

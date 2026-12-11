@@ -1,0 +1,418 @@
+import { getApp, getApps, initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  User,
+} from 'firebase/auth';
+import {
+  doc,
+  getDoc,
+  getDocFromServer,
+  getFirestore,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+} from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
+import type { GlobalTradingMode, SystemTradingConfig } from '../types/scanner';
+
+// Initialize Firebase SDK with explicit firestoreDatabaseId
+const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
+export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export const firebaseAuth = getAuth(firebaseApp);
+
+export const GLOBAL_SETTINGS_COLLECTION = 'app_config';
+export const GLOBAL_SETTINGS_DOC_ID = 'global_admin_settings';
+export const GLOBAL_SETTINGS_PATH = `${GLOBAL_SETTINGS_COLLECTION}/${GLOBAL_SETTINGS_DOC_ID}`;
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: firebaseAuth.currentUser?.uid ?? null,
+      email: firebaseAuth.currentUser?.email ?? null,
+      emailVerified: firebaseAuth.currentUser?.emailVerified ?? null,
+      isAnonymous: firebaseAuth.currentUser?.isAnonymous ?? null,
+      tenantId: firebaseAuth.currentUser?.tenantId ?? null,
+      providerInfo:
+        firebaseAuth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+// Mandatory startup connection probe to detect offline / misconfigured Firestore early
+let connectionTested = false;
+export async function testFirestoreConnection(): Promise<void> {
+  if (connectionTested) return;
+  connectionTested = true;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+void testFirestoreConnection();
+
+export interface PersistedGlobalSettingsSnapshot {
+  config: Partial<SystemTradingConfig>;
+  globalTradingMode: GlobalTradingMode;
+  version: number;
+  updatedAt: string | null;
+  source: 'firestore';
+}
+
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function clampNum(val: unknown, min: number, max: number, fallback: number, roundInt = false): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return roundInt ? Math.round(clamped) : Number(clamped.toFixed(2));
+}
+
+function sanitizeHhmm(val: unknown, fallback: string): string {
+  const s = String(val ?? '').trim();
+  return HHMM_RE.test(s) ? s : fallback;
+}
+
+function toIsoTimestamp(val: unknown): string | null {
+  if (!val) return null;
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as any).toDate === 'function') {
+    try {
+      return (val as any).toDate().toISOString();
+    } catch {
+      return null;
+    }
+  }
+  if (typeof val === 'string') return val;
+  return null;
+}
+
+export function subscribeFirebaseAdminAuth(callback: (user: User | null) => void): () => void {
+  return onAuthStateChanged(firebaseAuth, (user) => {
+    callback(user);
+  });
+}
+
+export function getCurrentFirebaseAdminUser(): User | null {
+  return firebaseAuth.currentUser;
+}
+
+/**
+ * Authenticates the administrator with Google via Firebase Auth popup so
+ * Firestore security rules can verify identity (`email_verified == true` + admin check).
+ */
+export async function signInFirebaseAdminWithGoogle(): Promise<User> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const result = await signInWithPopup(firebaseAuth, provider);
+  if (!result.user.emailVerified) {
+    throw new Error('Your Google account email must be verified to update global Admin Settings.');
+  }
+  return result.user;
+}
+
+/**
+ * Fetches the single global configuration document directly from Firestore server first.
+ * Used on application startup and on login BEFORE initializing UI or trading state.
+ */
+export async function fetchGlobalAdminSettingsFromFirestore(): Promise<PersistedGlobalSettingsSnapshot | null> {
+  const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
+  try {
+    let snap;
+    try {
+      snap = await getDocFromServer(ref);
+    } catch {
+      snap = await getDoc(ref);
+    }
+    if (!snap.exists()) {
+      return null;
+    }
+    const data = snap.data() as Record<string, any>;
+    const seg = (data.enabled_segments || {}) as Record<string, unknown>;
+    const rawLotOverride = data.custom_lot_size_override;
+    const parsedLotOverride =
+      rawLotOverride === null || rawLotOverride === undefined || Number(rawLotOverride) === 0
+        ? null
+        : clampNum(rawLotOverride, 1, 100, 1, true);
+
+    const config: Partial<SystemTradingConfig> = {
+      require_candle_close_confirmation: Boolean(data.require_candle_close_confirmation ?? true),
+      require_vwap_alignment: Boolean(data.require_vwap_alignment ?? true),
+      sideways_market_filter_enabled: Boolean(data.sideways_market_filter_enabled ?? true),
+      min_risk_reward_ratio: clampNum(data.min_risk_reward_ratio, 2.0, 10.0, 2.0),
+      adx_period: clampNum(data.adx_period, 7, 30, 14, true),
+      adx_min_threshold: clampNum(data.adx_min_threshold, 10, 45, 20),
+      breakout_body_atr_multiplier: clampNum(data.breakout_body_atr_multiplier, 0.5, 3.0, 1.2),
+      min_signal_score: clampNum(data.min_signal_score, 50, 100, 85, true),
+      volume_surge_multiplier: clampNum(data.volume_surge_multiplier, 1.0, 5.0, 1.5),
+      rsi_bullish_min: clampNum(data.rsi_bullish_min, 45, 65, 58),
+      rsi_bullish_max: clampNum(data.rsi_bullish_max, 62, 85, 68),
+      rsi_bearish_min: clampNum(data.rsi_bearish_min, 15, 40, 32),
+      rsi_bearish_max: clampNum(data.rsi_bearish_max, 35, 55, 42),
+      block_opening_start_ist: sanitizeHhmm(data.block_opening_start_ist, '09:15'),
+      block_opening_end_ist: sanitizeHhmm(data.block_opening_end_ist, '09:30'),
+      nse_last_entry_time_ist: sanitizeHhmm(data.nse_last_entry_time_ist, '14:45'),
+      mcx_last_entry_time_ist: sanitizeHhmm(data.mcx_last_entry_time_ist, '22:45'),
+      auto_square_off_time_ist: sanitizeHhmm(data.auto_square_off_time_ist, '15:15'),
+      mcx_square_off_time_ist: sanitizeHhmm(data.mcx_square_off_time_ist, '23:15'),
+      enabled_segments: {
+        NIFTY: Boolean(seg.NIFTY ?? true),
+        BANKNIFTY: Boolean(seg.BANKNIFTY ?? true),
+        SENSEX: Boolean(seg.SENSEX ?? true),
+        FINNIFTY: Boolean(seg.FINNIFTY ?? true),
+        FO_STOCKS: Boolean(seg.FO_STOCKS ?? true),
+        MCX_COMMODITY: Boolean(seg.MCX_COMMODITY ?? true),
+      },
+      strike_selection_mode: 'ATM_OR_1_ITM',
+      target_delta_min: clampNum(data.target_delta_min, 0.25, 0.75, 0.5),
+      target_delta_max: clampNum(data.target_delta_max, 0.3, 0.9, 0.6),
+      expiry_rollover_to_next_week: Boolean(data.expiry_rollover_to_next_week ?? true),
+      expiry_rollover_time_ist: sanitizeHhmm(data.expiry_rollover_time_ist, '13:00'),
+      max_bid_ask_spread_pct: clampNum(data.max_bid_ask_spread_pct, 0.2, 10.0, 1.5),
+      order_execution_type:
+        data.order_execution_type === 'MARKET' ? 'MARKET' : 'LIMIT_WITH_CHASE',
+      limit_chase_tick_offset: clampNum(data.limit_chase_tick_offset, 1, 5, 1, true),
+      limit_chase_max_pct: clampNum(data.limit_chase_max_pct, 0.1, 2.0, 0.5),
+      limit_chase_timeout_sec: clampNum(data.limit_chase_timeout_sec, 1, 10, 2, true),
+      auto_trading_enabled: Boolean(data.auto_trading_enabled ?? true),
+      scanner_enabled: Boolean(data.scanner_enabled ?? true),
+      initial_sl_atr_multiplier: clampNum(data.initial_sl_atr_multiplier, 0.5, 3.5, 1.5),
+      breakeven_trigger_rr: clampNum(data.breakeven_trigger_rr, 0.5, 2.0, 1.0),
+      breakeven_brokerage_buffer_inr: clampNum(data.breakeven_brokerage_buffer_inr, 0.5, 15.0, 2.0),
+      partial_book_pct: clampNum(data.partial_book_pct, 25, 75, 50, true),
+      partial_book_rr: clampNum(data.partial_book_rr, 1.0, 4.0, 1.5),
+      runner_trail_mode:
+        data.runner_trail_mode === '5m_EMA_9' ? '5m_EMA_9' : 'EMA9_OR_CHANDELIER_1ATR',
+      chandelier_atr_multiplier: clampNum(data.chandelier_atr_multiplier, 0.5, 3.0, 1.0),
+      time_exit_enabled: Boolean(data.time_exit_enabled ?? true),
+      time_exit_candles: clampNum(data.time_exit_candles, 3, 25, 8, true),
+      time_exit_min_rr: clampNum(data.time_exit_min_rr, 0.2, 1.5, 0.5),
+      trailing_sl_enabled: Boolean(data.trailing_sl_enabled ?? true),
+      account_capital_inr: clampNum(data.account_capital_inr, 10000, 100000000, 100000, true),
+      risk_per_trade_pct: clampNum(data.risk_per_trade_pct, 0.25, 5.0, 1.0),
+      max_risk_per_trade_inr: clampNum(data.max_risk_per_trade_inr, 200, 100000, 1000, true),
+      max_trades_per_day: clampNum(data.max_trades_per_day, 1, 15, 3, true),
+      max_open_positions: clampNum(data.max_open_positions, 1, 10, 3, true),
+      max_consecutive_losses: clampNum(data.max_consecutive_losses, 1, 5, 2, true),
+      cooldown_after_2_losses_min: clampNum(data.cooldown_after_2_losses_min, 5, 240, 60, true),
+      daily_max_loss_inr: clampNum(data.daily_max_loss_inr, 300, 500000, 1500, true),
+      daily_profit_lock_trigger_pct: clampNum(data.daily_profit_lock_trigger_pct, 0.5, 20.0, 3.0),
+      daily_profit_lock_protect_pct: clampNum(data.daily_profit_lock_protect_pct, 20, 90, 50, true),
+      no_recovery_averaging: Boolean(data.no_recovery_averaging ?? true),
+      drawdown_mode_enabled: Boolean(data.drawdown_mode_enabled ?? false),
+      drawdown_trade_count: clampNum(data.drawdown_trade_count, 1, 50, 5, true),
+      drawdown_lot_size: clampNum(data.drawdown_lot_size, 1, 100, 1, true),
+      custom_lot_size_override: parsedLotOverride,
+      quantity_multiplier: clampNum(data.quantity_multiplier, 1, 20, 1, true),
+      auto_refresh_interval_sec: clampNum(data.auto_refresh_interval_sec, 5, 60, 10, true),
+      notifications_audio_enabled: Boolean(data.notifications_audio_enabled ?? true),
+      notifications_vibration_enabled: Boolean(data.notifications_vibration_enabled ?? true),
+      notifications_browser_enabled: Boolean(data.notifications_browser_enabled ?? false),
+      version: Math.max(1, Math.round(Number(data.version || 1))),
+      updatedAt: toIsoTimestamp(data.updatedAt) || new Date().toISOString(),
+    };
+
+    return {
+      config,
+      globalTradingMode: data.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
+      version: config.version || 1,
+      updatedAt: config.updatedAt || null,
+      source: 'firestore',
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.GET, GLOBAL_SETTINGS_PATH);
+    }
+    return null;
+  }
+}
+
+/**
+ * Writes the complete sanitized global configuration document directly to Firestore
+ * (`/app_config/global_admin_settings`), adhering strictly to firebase-blueprint.json
+ * and firestore.rules validation boundaries.
+ */
+export async function saveGlobalAdminSettingsToFirestore(
+  config: SystemTradingConfig,
+  globalTradingMode: GlobalTradingMode = 'PAPER'
+): Promise<{ version: number; updatedByUid: string }> {
+  let user = firebaseAuth.currentUser;
+  if (!user) {
+    user = await signInFirebaseAdminWithGoogle();
+  }
+  if (!user || !user.emailVerified) {
+    throw new Error('Please sign in with your verified Administrator Google account to persist settings to Firestore.');
+  }
+
+  const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
+  const deltaMin = clampNum(config.target_delta_min, 0.25, 0.75, 0.5);
+  const deltaMax = Math.min(0.9, Math.max(deltaMin + 0.05, clampNum(config.target_delta_max, 0.3, 0.9, 0.6)));
+  const safeLotOverride =
+    config.custom_lot_size_override === null ||
+    config.custom_lot_size_override === undefined ||
+    Number(config.custom_lot_size_override) === 0
+      ? null
+      : clampNum(config.custom_lot_size_override, 1, 100, 1, true);
+
+  let existingSnap = null;
+  try {
+    existingSnap = await getDocFromServer(ref);
+  } catch {
+    try {
+      existingSnap = await getDoc(ref);
+    } catch {
+      existingSnap = null;
+    }
+  }
+
+  const existingVersion =
+    existingSnap && existingSnap.exists()
+      ? Math.max(1, Math.round(Number(existingSnap.data()?.version || 1)))
+      : 0;
+  const nextVersion = Math.max(existingVersion + 1, Math.round(Number(config.version || 1)));
+
+  const mutablePayload = {
+    require_candle_close_confirmation: Boolean(config.require_candle_close_confirmation),
+    require_vwap_alignment: Boolean(config.require_vwap_alignment),
+    sideways_market_filter_enabled: Boolean(config.sideways_market_filter_enabled),
+    min_risk_reward_ratio: clampNum(config.min_risk_reward_ratio, 2.0, 10.0, 2.0),
+    adx_period: clampNum(config.adx_period, 7, 30, 14, true),
+    adx_min_threshold: clampNum(config.adx_min_threshold, 10, 45, 20),
+    breakout_body_atr_multiplier: clampNum(config.breakout_body_atr_multiplier, 0.5, 3.0, 1.2),
+    min_signal_score: clampNum(config.min_signal_score, 50, 100, 85, true),
+    volume_surge_multiplier: clampNum(config.volume_surge_multiplier, 1.0, 5.0, 1.5),
+    rsi_bullish_min: clampNum(config.rsi_bullish_min, 45, 65, 58),
+    rsi_bullish_max: clampNum(config.rsi_bullish_max, 62, 85, 68),
+    rsi_bearish_min: clampNum(config.rsi_bearish_min, 15, 40, 32),
+    rsi_bearish_max: clampNum(config.rsi_bearish_max, 35, 55, 42),
+    block_opening_start_ist: sanitizeHhmm(config.block_opening_start_ist, '09:15'),
+    block_opening_end_ist: sanitizeHhmm(config.block_opening_end_ist, '09:30'),
+    nse_last_entry_time_ist: sanitizeHhmm(config.nse_last_entry_time_ist, '14:45'),
+    mcx_last_entry_time_ist: sanitizeHhmm(config.mcx_last_entry_time_ist, '22:45'),
+    auto_square_off_time_ist: sanitizeHhmm(config.auto_square_off_time_ist, '15:15'),
+    mcx_square_off_time_ist: sanitizeHhmm(config.mcx_square_off_time_ist, '23:15'),
+    enabled_segments: {
+      NIFTY: Boolean(config.enabled_segments?.NIFTY ?? true),
+      BANKNIFTY: Boolean(config.enabled_segments?.BANKNIFTY ?? true),
+      SENSEX: Boolean(config.enabled_segments?.SENSEX ?? true),
+      FINNIFTY: Boolean(config.enabled_segments?.FINNIFTY ?? true),
+      FO_STOCKS: Boolean(config.enabled_segments?.FO_STOCKS ?? true),
+      MCX_COMMODITY: Boolean(config.enabled_segments?.MCX_COMMODITY ?? true),
+    },
+    strike_selection_mode: 'ATM_OR_1_ITM' as const,
+    target_delta_min: deltaMin,
+    target_delta_max: Number(deltaMax.toFixed(2)),
+    expiry_rollover_to_next_week: Boolean(config.expiry_rollover_to_next_week),
+    expiry_rollover_time_ist: sanitizeHhmm(config.expiry_rollover_time_ist, '13:00'),
+    max_bid_ask_spread_pct: clampNum(config.max_bid_ask_spread_pct, 0.2, 10.0, 1.5),
+    order_execution_type:
+      config.order_execution_type === 'MARKET' ? ('MARKET' as const) : ('LIMIT_WITH_CHASE' as const),
+    limit_chase_tick_offset: clampNum(config.limit_chase_tick_offset, 1, 5, 1, true),
+    limit_chase_max_pct: clampNum(config.limit_chase_max_pct, 0.1, 2.0, 0.5),
+    limit_chase_timeout_sec: clampNum(config.limit_chase_timeout_sec, 1, 10, 2, true),
+    auto_trading_enabled: Boolean(config.auto_trading_enabled),
+    scanner_enabled: Boolean(config.scanner_enabled),
+    initial_sl_atr_multiplier: clampNum(config.initial_sl_atr_multiplier, 0.5, 3.5, 1.5),
+    breakeven_trigger_rr: clampNum(config.breakeven_trigger_rr, 0.5, 2.0, 1.0),
+    breakeven_brokerage_buffer_inr: clampNum(config.breakeven_brokerage_buffer_inr, 0.5, 15.0, 2.0),
+    partial_book_pct: clampNum(config.partial_book_pct, 25, 75, 50, true),
+    partial_book_rr: clampNum(config.partial_book_rr, 1.0, 4.0, 1.5),
+    runner_trail_mode:
+      config.runner_trail_mode === '5m_EMA_9'
+        ? ('5m_EMA_9' as const)
+        : ('EMA9_OR_CHANDELIER_1ATR' as const),
+    chandelier_atr_multiplier: clampNum(config.chandelier_atr_multiplier, 0.5, 3.0, 1.0),
+    time_exit_enabled: Boolean(config.time_exit_enabled),
+    time_exit_candles: clampNum(config.time_exit_candles, 3, 25, 8, true),
+    time_exit_min_rr: clampNum(config.time_exit_min_rr, 0.2, 1.5, 0.5),
+    trailing_sl_enabled: Boolean(config.trailing_sl_enabled),
+    account_capital_inr: clampNum(config.account_capital_inr, 10000, 100000000, 100000, true),
+    risk_per_trade_pct: clampNum(config.risk_per_trade_pct, 0.25, 5.0, 1.0),
+    max_risk_per_trade_inr: clampNum(config.max_risk_per_trade_inr, 200, 100000, 1000, true),
+    max_trades_per_day: clampNum(config.max_trades_per_day, 1, 15, 3, true),
+    max_open_positions: clampNum(config.max_open_positions, 1, 10, 3, true),
+    max_consecutive_losses: clampNum(config.max_consecutive_losses, 1, 5, 2, true),
+    cooldown_after_2_losses_min: clampNum(config.cooldown_after_2_losses_min, 5, 240, 60, true),
+    daily_max_loss_inr: clampNum(config.daily_max_loss_inr, 300, 500000, 1500, true),
+    daily_profit_lock_trigger_pct: clampNum(config.daily_profit_lock_trigger_pct, 0.5, 20.0, 3.0),
+    daily_profit_lock_protect_pct: clampNum(config.daily_profit_lock_protect_pct, 20, 90, 50, true),
+    no_recovery_averaging: Boolean(config.no_recovery_averaging),
+    drawdown_mode_enabled: Boolean(config.drawdown_mode_enabled),
+    drawdown_trade_count: clampNum(config.drawdown_trade_count, 1, 50, 5, true),
+    drawdown_lot_size: clampNum(config.drawdown_lot_size, 1, 100, 1, true),
+    custom_lot_size_override: safeLotOverride,
+    quantity_multiplier: clampNum(config.quantity_multiplier, 1, 20, 1, true),
+    auto_refresh_interval_sec: clampNum(config.auto_refresh_interval_sec, 5, 60, 10, true),
+    notifications_audio_enabled: Boolean(config.notifications_audio_enabled),
+    notifications_vibration_enabled: Boolean(config.notifications_vibration_enabled),
+    notifications_browser_enabled: Boolean(config.notifications_browser_enabled),
+    global_trading_mode: globalTradingMode === 'LIVE' ? ('LIVE' as const) : ('PAPER' as const),
+    version: nextVersion,
+    updatedByUid: user.uid,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (existingSnap && existingSnap.exists()) {
+      await updateDoc(ref, mutablePayload);
+    } else {
+      await setDoc(ref, {
+        ...mutablePayload,
+        configKey: GLOBAL_SETTINGS_DOC_ID,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return { version: nextVersion, updatedByUid: user.uid };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      existingSnap && existingSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
+      GLOBAL_SETTINGS_PATH
+    );
+  }
+}
