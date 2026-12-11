@@ -928,6 +928,63 @@ export class AlgoTradingEngine {
     return true;
   }
 
+  public modifyActivePosition(params: {
+    positionId: string;
+    targetPrice?: number;
+    stopLossPrice?: number;
+    trailingSlEnabled?: boolean;
+    actorEmail: string;
+  }): AlgoTradeOrder {
+    const pos = this.activePositions.find((p) => p.id === params.positionId);
+    if (!pos) {
+      throw new Error('Active Algo position not found.');
+    }
+    const isOption = pos.instrumentType === 'ATM_OPTION';
+    const nextSl =
+      typeof params.stopLossPrice === 'number' &&
+      Number.isFinite(params.stopLossPrice) &&
+      params.stopLossPrice > 0
+        ? Number(params.stopLossPrice.toFixed(2))
+        : isOption
+        ? pos.premiumStopLoss ?? pos.stopLossPrice
+        : pos.stopLossPrice;
+    const nextTarget =
+      typeof params.targetPrice === 'number' &&
+      Number.isFinite(params.targetPrice) &&
+      params.targetPrice > 0
+        ? Number(params.targetPrice.toFixed(2))
+        : isOption
+        ? pos.premiumTarget ?? pos.targetPrice
+        : pos.targetPrice;
+
+    if (pos.side === 'BUY' && nextSl >= nextTarget) {
+      throw new Error('Stop-Loss price must be strictly lower than Target price.');
+    }
+
+    if (isOption) {
+      pos.premiumStopLoss = nextSl;
+      pos.premiumTarget = nextTarget;
+    } else {
+      pos.stopLossPrice = nextSl;
+      pos.targetPrice = nextTarget;
+    }
+    if (typeof params.trailingSlEnabled === 'boolean') {
+      pos.trailingStopActivated = params.trailingSlEnabled;
+      this.trailingStopLossEnabled = params.trailingSlEnabled;
+    }
+
+    this.addLog(
+      pos.symbol,
+      'EVALUATING',
+      `MANUAL OVERRIDE [${pos.optionSymbol || pos.symbol}] by ${params.actorEmail}`,
+      `Updated Target: ₹${nextTarget} | SL: ₹${nextSl} | Trailing SL: ${
+        this.trailingStopLossEnabled ? 'ON' : 'OFF'
+      }`
+    );
+
+    return pos;
+  }
+
   // Emergency Square-Off All Positions
   public async squareOffAll(currentTimeStr: string): Promise<number> {
     const snapshot = [...this.activePositions];

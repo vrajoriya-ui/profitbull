@@ -43,6 +43,7 @@ import type {
   DisclaimerVersionRecord,
   DisclaimerAcceptanceRecord,
   SubscriberLanguageCode,
+  PersistentSubscriberRecord,
 } from '../src/types/scanner';
 
 export const RAZORPAY_BASE_LINK = (process.env.RAZORPAY_ME_LINK || 'https://razorpay.me/@profitbull').replace(/\/+$/, '');
@@ -83,22 +84,35 @@ export interface SubscriptionRealtimeEvent {
 export const subscriptionEvents = new EventEmitter();
 subscriptionEvents.setMaxListeners(2000);
 
+export const FIXED_PLAN_DURATION_DAYS = {
+  '1_month': 30,
+  '3_month': 90,
+} as const;
+
+export function planCodeToPersistentPlanType(planCode?: string | null, validityMonths?: number | null): '1_month' | '3_month' {
+  if (planCode === 'QUARTERLY' || planCode === '3_month' || Number(validityMonths) === 3) {
+    return '3_month';
+  }
+  return '1_month';
+}
+
+export function computeFixedPlanExpiryMs(approvedAtMs: number, planType: '1_month' | '3_month'): number {
+  const days = planType === '3_month' ? FIXED_PLAN_DURATION_DAYS['3_month'] : FIXED_PLAN_DURATION_DAYS['1_month'];
+  return approvedAtMs + days * 24 * 60 * 60 * 1000;
+}
+
+/**
+ * Exact fixed-day plan expiry calculation:
+ * - 1-Month plan (`months === 1`): exact approved_at + 30 days
+ * - 3-Month plan (`months === 3`): exact approved_at + 90 days
+ */
 export function addCalendarMonthsUtc(fromIso: string, months: number): string {
-  const d = new Date(fromIso);
-  const targetYear = d.getUTCFullYear();
-  const targetMonthIndex = d.getUTCMonth() + months;
-  const origDay = d.getUTCDate();
-  const hours = d.getUTCHours();
-  const mins = d.getUTCMinutes();
-  const secs = d.getUTCSeconds();
-  const ms = d.getUTCMilliseconds();
-
-  const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, targetMonthIndex + 1, 0)).getUTCDate();
-  const clampedDay = Math.min(origDay, lastDayOfTargetMonth);
-
-  return new Date(
-    Date.UTC(targetYear, targetMonthIndex, clampedDay, hours, mins, secs, ms)
-  ).toISOString();
+  const baseMs = Date.parse(fromIso);
+  const safeBaseMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const normalizedMonths = Math.max(1, Math.round(Number(months) || 1));
+  const durationDays =
+    normalizedMonths === 3 ? 90 : normalizedMonths === 1 ? 30 : normalizedMonths * 30;
+  return new Date(safeBaseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
 }
 
 export function computeDaysRemaining(expiryIso: string): number {
@@ -812,6 +826,24 @@ class SubscriptionService {
            WHERE id = ?`
         ).run(effectiveApprovedAt, targetMobile, nowIso, approved.id);
         approved = this.getApprovedEmailRecord(targetMobile || approved.email);
+      }
+
+      // Mirror active approved status into canonical persistent `subscribers` table
+      try {
+        const expMs = Date.parse(activeSub.expiry_date);
+        const apprMs = Date.parse(effectiveApprovedAt);
+        this.upsertPersistentSubscriberRecord({
+          userId: String(activeSub.user_id || targetEmail),
+          email: targetEmail,
+          mobileNumber: targetMobile,
+          fullName: activeSub.full_name || approved?.fullName || null,
+          planType: planCodeToPersistentPlanType(activeSub.plan_code, activeSub.validity_months),
+          status: Number.isFinite(expMs) && expMs > nowMs ? 'approved' : 'expired',
+          approvedAtMs: Number.isFinite(apprMs) ? apprMs : nowMs,
+          expiresAtMs: Number.isFinite(expMs) ? expMs : null,
+        });
+      } catch {
+        // Non-fatal mirror
       }
     }
 
@@ -2771,7 +2803,20 @@ class SubscriptionService {
       );
     }
 
-    this.ensureUserRecord(targetEmail, resolvedName || undefined, mobile);
+    const createdUser = this.ensureUserRecord(targetEmail, resolvedName || undefined, mobile);
+
+    // Record pending subscriber lifecycle state in persistent `subscribers` table
+    // (upsertPersistentSubscriberRecord never downgrades an already unexpired 'approved' subscriber back to 'pending')
+    this.upsertPersistentSubscriberRecord({
+      userId: createdUser.id,
+      email: targetEmail,
+      mobileNumber: mobile,
+      fullName: resolvedName,
+      planType: planCodeToPersistentPlanType(selectedPlan?.code, selectedPlan?.validityMonths),
+      status: 'pending',
+      approvedAtMs: null,
+      expiresAtMs: null,
+    });
 
     this.logSubscriptionActivity({
       mobileNumber: mobile,
@@ -3052,6 +3097,20 @@ class SubscriptionService {
       expiryIso,
       status: subStatus,
       nowIso,
+    });
+
+    // Persist canonical fixed-expiry approval record into `subscribers` table
+    const approvedAtMs = Date.parse(approvalDate);
+    const expiresAtMs = Date.parse(expiryIso);
+    this.upsertPersistentSubscriberRecord({
+      userId: user.id,
+      email: targetEmail,
+      mobileNumber: mobile,
+      fullName: reqRow.subscriber_name || approved.fullName || null,
+      planType: planCodeToPersistentPlanType(plan.code, plan.validityMonths),
+      status: subStatus === 'ACTIVE' && expiresAtMs > nowMs ? 'approved' : 'expired',
+      approvedAtMs: Number.isFinite(approvedAtMs) ? approvedAtMs : nowMs,
+      expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : computeFixedPlanExpiryMs(nowMs, planCodeToPersistentPlanType(plan.code, plan.validityMonths)),
     });
 
     if (subStatus === 'ACTIVE') {
@@ -4010,6 +4069,17 @@ class SubscriptionService {
       expiryIso: expiryDate,
       status: 'ACTIVE',
       nowIso,
+    });
+
+    this.upsertPersistentSubscriberRecord({
+      userId: orderRow.user_id,
+      email: cleanEmail,
+      mobileNumber: subscriberMobile,
+      fullName: approved?.fullName || null,
+      planType: planCodeToPersistentPlanType(plan.code, plan.validityMonths),
+      status: 'approved',
+      approvedAtMs: Date.parse(startDate) || Date.now(),
+      expiresAtMs: Date.parse(expiryDate) || computeFixedPlanExpiryMs(Date.now(), planCodeToPersistentPlanType(plan.code, plan.validityMonths)),
     });
 
     await emailService.sendPaymentReceiptEmail({
@@ -5203,6 +5273,17 @@ class SubscriptionService {
       nowIso,
     });
 
+    this.upsertPersistentSubscriberRecord({
+      userId: user.id,
+      email: cleanEmail,
+      mobileNumber: approved.mobileNumber || null,
+      fullName: params.fullName || approved.fullName || null,
+      planType: planCodeToPersistentPlanType(plan.code, plan.validityMonths),
+      status: initialStatus === 'ACTIVE' ? 'approved' : 'expired',
+      approvedAtMs: Date.parse(startIso) || nowMs,
+      expiresAtMs: Date.parse(expiryIso) || computeFixedPlanExpiryMs(nowMs, planCodeToPersistentPlanType(plan.code, plan.validityMonths)),
+    });
+
     if (initialStatus === 'ACTIVE') {
       await emailService.sendActivationEmail({
         userId: user.id,
@@ -5498,6 +5579,22 @@ class SubscriptionService {
         expiryIso: updatedRowAfterAction.expiry_date,
         status: updatedRowAfterAction.status,
         nowIso,
+      });
+
+      const expMsAfterAction = Date.parse(updatedRowAfterAction.expiry_date);
+      const isApprovedAfterAction =
+        updatedRowAfterAction.status === 'ACTIVE' &&
+        Number.isFinite(expMsAfterAction) &&
+        expMsAfterAction > nowMs;
+      this.upsertPersistentSubscriberRecord({
+        userId: String(row.user_id || row.email),
+        email: row.email,
+        mobileNumber: row.mobile_number || row.phone || null,
+        fullName: row.full_name || null,
+        planType: planCodeToPersistentPlanType(row.plan_code, row.validity_months),
+        status: isApprovedAfterAction ? 'approved' : 'expired',
+        approvedAtMs: Date.parse(row.approval_date || row.start_date || nowIso) || nowMs,
+        expiresAtMs: Number.isFinite(expMsAfterAction) ? expMsAfterAction : null,
       });
     }
 
@@ -6441,6 +6538,218 @@ class SubscriptionService {
       preferredLanguage: cleanInput,
       session: this.buildSessionResponse(cleanEmail),
     };
+  }
+
+  // ============================================================================
+  // CANONICAL PERSISTENT `subscribers` LIFECYCLE TABLE
+  // Preserves `status = 'approved'` continuously across logouts, logins, page
+  // refreshes, and server restarts until `Date.now() > expires_at`.
+  // ============================================================================
+
+  private subscribersTableReady = false;
+
+  public ensurePersistentSubscribersTable(): void {
+    if (this.subscribersTableReady) return;
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS subscribers (
+        user_id TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        mobile_number TEXT,
+        full_name TEXT,
+        plan_type TEXT NOT NULL CHECK (plan_type IN ('1_month', '3_month')),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'expired')),
+        approved_at INTEGER,
+        expires_at INTEGER,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_subscribers_email ON subscribers(email);
+      CREATE INDEX IF NOT EXISTS idx_subscribers_mobile ON subscribers(mobile_number);
+      CREATE INDEX IF NOT EXISTS idx_subscribers_status ON subscribers(status);
+    `);
+    this.subscribersTableReady = true;
+  }
+
+  public upsertPersistentSubscriberRecord(params: {
+    userId: string;
+    email: string;
+    mobileNumber?: string | null;
+    fullName?: string | null;
+    planType: '1_month' | '3_month';
+    status: 'pending' | 'approved' | 'expired';
+    approvedAtMs: number | null;
+    expiresAtMs: number | null;
+  }): void {
+    this.ensurePersistentSubscribersTable();
+    const db = getDb();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const cleanEmail = normalizeEmail(params.email);
+    const cleanUserId = String(params.userId || cleanEmail).trim();
+
+    // Never revert an active unexpired 'approved' subscriber back to 'pending'
+    const existing = db
+      .prepare(`SELECT status, approved_at, expires_at, plan_type FROM subscribers WHERE user_id = ? LIMIT 1`)
+      .get(cleanUserId) as
+      | { status: string; approved_at: number | null; expires_at: number | null; plan_type: string }
+      | undefined;
+
+    if (
+      existing &&
+      existing.status === 'approved' &&
+      typeof existing.expires_at === 'number' &&
+      existing.expires_at > nowMs &&
+      params.status === 'pending'
+    ) {
+      return;
+    }
+
+    let finalStatus = params.status;
+    if (
+      finalStatus === 'approved' &&
+      typeof params.expiresAtMs === 'number' &&
+      nowMs > params.expiresAtMs
+    ) {
+      finalStatus = 'expired';
+    }
+
+    db.prepare(
+      `INSERT INTO subscribers
+         (user_id, email, mobile_number, full_name, plan_type, status, approved_at, expires_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         email = excluded.email,
+         mobile_number = COALESCE(excluded.mobile_number, subscribers.mobile_number),
+         full_name = COALESCE(excluded.full_name, subscribers.full_name),
+         plan_type = excluded.plan_type,
+         status = excluded.status,
+         approved_at = COALESCE(excluded.approved_at, subscribers.approved_at),
+         expires_at = COALESCE(excluded.expires_at, subscribers.expires_at),
+         updated_at = excluded.updated_at`
+    ).run(
+      cleanUserId,
+      cleanEmail,
+      params.mobileNumber || null,
+      params.fullName || null,
+      params.planType,
+      finalStatus,
+      params.approvedAtMs,
+      params.expiresAtMs,
+      nowIso
+    );
+  }
+
+  public ensurePersistentSubscribersTableAndSync(): number {
+    this.ensurePersistentSubscribersTable();
+    const db = getDb();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // 1. Auto-expire any approved subscriber strictly past `expires_at`
+    db.prepare(
+      `UPDATE subscribers
+       SET status = 'expired', updated_at = ?
+       WHERE status = 'approved' AND expires_at IS NOT NULL AND expires_at < ?`
+    ).run(nowIso, nowMs);
+
+    // 2. Backfill / reconcile from User_Subscriptions (latest per user_id)
+    const subRows = db
+      .prepare(
+        `SELECT us.user_id, us.email, us.mobile_number, us.plan_code, us.validity_months,
+                us.status, us.approval_date, us.start_date, us.expiry_date, u.full_name
+         FROM User_Subscriptions us
+         LEFT JOIN Users u ON u.id = us.user_id
+         ORDER BY us.expiry_date DESC, us.created_at DESC`
+      )
+      .all() as any[];
+
+    const seenUsers = new Set<string>();
+    for (const r of subRows) {
+      const uid = String(r.user_id || r.email || '').trim();
+      if (!uid || seenUsers.has(uid)) continue;
+      seenUsers.add(uid);
+      const expMs = Date.parse(r.expiry_date);
+      const apprMs = Date.parse(r.approval_date || r.start_date || nowIso);
+      const isApproved = r.status === 'ACTIVE' && Number.isFinite(expMs) && expMs > nowMs;
+      this.upsertPersistentSubscriberRecord({
+        userId: uid,
+        email: String(r.email || ''),
+        mobileNumber: r.mobile_number || null,
+        fullName: r.full_name || null,
+        planType: planCodeToPersistentPlanType(r.plan_code, r.validity_months),
+        status: isApproved ? 'approved' : 'expired',
+        approvedAtMs: Number.isFinite(apprMs) ? apprMs : null,
+        expiresAtMs: Number.isFinite(expMs) ? expMs : null,
+      });
+    }
+
+    // 3. Backfill any pending requests that do not have an unexpired approved row
+    const pendingReqs = db
+      .prepare(
+        `SELECT sr.email, sr.mobile_number, sr.subscriber_name, sr.selected_plan_code, sr.validity_months, u.id AS user_id
+         FROM Subscription_Requests sr
+         LEFT JOIN Users u ON u.email = sr.email OR u.phone = sr.mobile_number
+         WHERE sr.status = 'PENDING'`
+      )
+      .all() as any[];
+
+    for (const pr of pendingReqs) {
+      const email = String(pr.email || '').trim();
+      const uid = String(pr.user_id || email || pr.mobile_number || '').trim();
+      if (!uid || !email) continue;
+      this.upsertPersistentSubscriberRecord({
+        userId: uid,
+        email,
+        mobileNumber: pr.mobile_number || null,
+        fullName: pr.subscriber_name || null,
+        planType: planCodeToPersistentPlanType(pr.selected_plan_code, pr.validity_months),
+        status: 'pending',
+        approvedAtMs: null,
+        expiresAtMs: null,
+      });
+    }
+
+    const total = db.prepare(`SELECT COUNT(*) AS cnt FROM subscribers`).get() as { cnt: number };
+    return Number(total?.cnt || 0);
+  }
+
+  public getPersistentSubscribersList(): PersistentSubscriberRecord[] {
+    this.ensurePersistentSubscribersTable();
+    const db = getDb();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    db.prepare(
+      `UPDATE subscribers
+       SET status = 'expired', updated_at = ?
+       WHERE status = 'approved' AND expires_at IS NOT NULL AND expires_at < ?`
+    ).run(nowIso, nowMs);
+
+    const rows = db
+      .prepare(
+        `SELECT user_id, email, mobile_number, full_name, plan_type, status, approved_at, expires_at, updated_at
+         FROM subscribers
+         ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, updated_at DESC`
+      )
+      .all() as any[];
+
+    return rows.map((r) => {
+      const expMs = typeof r.expires_at === 'number' ? r.expires_at : null;
+      const daysRemaining =
+        expMs && expMs > nowMs ? Math.max(0, Math.ceil((expMs - nowMs) / (24 * 60 * 60 * 1000))) : 0;
+      return {
+        user_id: String(r.user_id),
+        email: String(r.email),
+        mobile_number: r.mobile_number ? String(r.mobile_number) : null,
+        full_name: r.full_name ? String(r.full_name) : null,
+        plan_type: r.plan_type === '3_month' ? '3_month' : '1_month',
+        status: r.status === 'approved' ? 'approved' : r.status === 'pending' ? 'pending' : 'expired',
+        approved_at: typeof r.approved_at === 'number' ? r.approved_at : null,
+        expires_at: expMs,
+        days_remaining: daysRemaining,
+        updated_at: String(r.updated_at),
+      };
+    });
   }
 }
 

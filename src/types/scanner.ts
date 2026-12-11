@@ -2350,6 +2350,11 @@ export interface PrecisionTradingConfig {
   breakout_body_atr_multiplier: number;
   require_candle_close_confirmation: boolean;
   require_vwap_alignment: boolean;
+  sideways_market_filter_enabled: boolean;
+  min_risk_reward_ratio: number;
+  trailing_sl_enabled: boolean;
+  custom_lot_size_override: number | null;
+  quantity_multiplier: number;
   rsi_bullish_min: number;
   rsi_bullish_max: number;
   rsi_bearish_min: number;
@@ -2466,6 +2471,8 @@ export interface PrecisionStrikeCandidate {
   stage1BreakevenSl: number;
   stage2PartialTrigger: number;
   stage2SlLevel: number;
+  targetPremium?: number;
+  riskRewardRatio?: number;
 }
 
 export interface PrecisionRuleCheckItem {
@@ -2523,6 +2530,8 @@ export interface PrecisionTradePosition {
   initialStopLoss: number;
   initialRiskPerUnit: number;
   activeStopLoss: number;
+  targetPrice?: number | null;
+  trailingSlEnabled?: boolean;
   chandelierStopPrice: number | null;
   stage1TriggerPrice: number;
   stage2TriggerPrice: number;
@@ -2609,7 +2618,10 @@ export interface PrecisionAlertEntry {
     | 'COOLDOWN'
     | 'EXIT_STAGE'
     | 'GUARDRAIL'
-    | 'SIMULATION';
+    | 'SIMULATION'
+    | 'RULE_BLOCKED'
+    | 'AUTO_EXECUTION'
+    | 'MANUAL_OVERRIDE';
   message: string;
   details: string | null;
 }
@@ -2648,6 +2660,8 @@ export interface SystemTradingConfig {
   // 1. Entry & Filters
   require_candle_close_confirmation: boolean;
   require_vwap_alignment: boolean;
+  sideways_market_filter_enabled: boolean;
+  min_risk_reward_ratio: number;
   adx_period: number;
   adx_min_threshold: number;
   breakout_body_atr_multiplier: number;
@@ -2699,7 +2713,7 @@ export interface SystemTradingConfig {
   time_exit_min_rr: number;
   trailing_sl_enabled: boolean;
 
-  // 4. Risk & Capital
+  // 4. Risk, Capital & Manual Lot Overrides
   account_capital_inr: number;
   risk_per_trade_pct: number;
   max_risk_per_trade_inr: number;
@@ -2714,11 +2728,41 @@ export interface SystemTradingConfig {
   drawdown_mode_enabled: boolean;
   drawdown_trade_count: number;
   drawdown_lot_size: number;
+  custom_lot_size_override: number | null;
+  quantity_multiplier: number;
+
+  // 5. System & Polling Preferences
+  auto_refresh_interval_sec: number;
+  notifications_audio_enabled: boolean;
+  notifications_vibration_enabled: boolean;
+  notifications_browser_enabled: boolean;
 
   // Audit metadata (persisted in backend DB — survives admin logout)
   version: number;
   updatedBy: string;
   updatedAt: string;
+}
+
+export interface UnifiedActivePositionOverrideItem {
+  id: string;
+  source: 'precision' | 'algo';
+  symbol: string;
+  tradingsymbol: string;
+  exchange: string;
+  optionType: string;
+  side: 'BUY' | 'SELL';
+  lots: number;
+  quantity: number;
+  entryPrice: number;
+  currentPrice: number;
+  targetPrice: number;
+  stopLossPrice: number;
+  trailingSlEnabled: boolean;
+  pnl: number;
+  pnlPercent: number;
+  executionMode: string;
+  brokerOrderId: string | null;
+  entryTime: string;
 }
 
 

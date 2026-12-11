@@ -45,6 +45,8 @@ import {
 import {
   authFetch,
   authFetchJsonWithEtag,
+  AUTO_REFRESH_UPDATED_EVENT,
+  DEFAULT_AUTO_REFRESH_SEC,
   getNetworkProfile,
   NetworkProfile,
   safeJsonResponse,
@@ -122,6 +124,7 @@ interface AdminCleanWorkspaceProps {
   authSession: SubscriptionSessionResponse;
   scannerState: ScannerState | null;
   isRefreshing: boolean;
+  autoRefreshSec?: number;
   onRefreshMarket: (isManual?: boolean) => void;
   onLogout: () => void;
   soundEnabled: boolean;
@@ -174,6 +177,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   authSession,
   scannerState,
   isRefreshing,
+  autoRefreshSec = DEFAULT_AUTO_REFRESH_SEC,
   onRefreshMarket,
   onLogout,
   soundEnabled,
@@ -198,10 +202,27 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const [controlBusy, setControlBusy] = useState<string | null>(null);
   const [autoSquareOffEnabled, setAutoSquareOffEnabled] = useState<boolean>(true);
   const [tradeSubFilter, setTradeSubFilter] = useState<{ id: string; label: string } | null>(null);
+  const [effectiveRefreshSec, setEffectiveRefreshSec] = useState<number>(autoRefreshSec);
 
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
   const subInFlightRef = useRef(false);
   const foInFlightRef = useRef(false);
+
+  useEffect(() => {
+    setEffectiveRefreshSec(autoRefreshSec);
+  }, [autoRefreshSec]);
+
+  useEffect(() => {
+    const onIntervalUpdate = (evt: Event) => {
+      const custom = evt as CustomEvent<{ intervalSec?: number }>;
+      const sec = Number(custom.detail?.intervalSec);
+      if (Number.isFinite(sec) && sec >= 5 && sec <= 60) {
+        setEffectiveRefreshSec(Math.round(sec));
+      }
+    };
+    window.addEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
+    return () => window.removeEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
+  }, []);
 
   useEffect(() => {
     return subscribeNetworkProfile((next) => setNetworkProfile(next));
@@ -307,20 +328,31 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     };
   }, [loadSubData, loadFoOverview, soundEnabled]);
 
-  // Adaptive 2G/3G/4G/5G background refresh timer for Admin Console
+  // Visibility- and connectivity-aware background refresh timer for Admin Console (10s default)
   useEffect(() => {
     if (!networkProfile.isOnline) return;
+    const configuredMs = Math.max(5_000, Math.min(60_000, effectiveRefreshSec * 1000));
+    const pollMs = networkProfile.isSlow
+      ? Math.max(configuredMs, networkProfile.recommendedAdminPollMs)
+      : configuredMs;
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine !== false) {
         loadSubData(true);
         loadFoOverview(true);
       }
-    }, networkProfile.recommendedAdminPollMs);
+    }, pollMs);
 
     return () => {
       window.clearInterval(interval);
     };
-  }, [loadSubData, loadFoOverview, networkProfile.isOnline, networkProfile.recommendedAdminPollMs]);
+  }, [
+    loadSubData,
+    loadFoOverview,
+    networkProfile.isOnline,
+    networkProfile.isSlow,
+    networkProfile.recommendedAdminPollMs,
+    effectiveRefreshSec,
+  ]);
 
   const handleNavigate = (key: AdminNavSection) => {
     setActiveSection(key);
@@ -790,6 +822,13 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
               <span className="text-slate-600">·</span>
               <span className="text-slate-400">
                 IST {scannerState?.istTime || foOverview?.istTime || '—'}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span
+                className="text-slate-400"
+                title="Active background auto-refresh interval (configurable in Settings)"
+              >
+                Auto {effectiveRefreshSec}s
               </span>
             </div>
 
@@ -1906,7 +1945,14 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             onClose={() => setMasterControlOpen(false)}
             sessionMode={scannerState?.mode || 'LIVE'}
             onSetSessionMode={onSetSessionMode}
+            soundEnabled={soundEnabled}
+            onToggleSound={onToggleSound}
+            vibrationEnabled={vibrationEnabled}
+            setVibrationEnabled={setVibrationEnabled}
+            notificationsEnabled={notificationsEnabled}
+            setNotificationsEnabled={setNotificationsEnabled}
             onNotify={notify}
+            onConfirm={openConfirm}
             onSaved={() => {
               refreshAll(true);
             }}

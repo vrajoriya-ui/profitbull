@@ -1,32 +1,48 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Bell,
   CheckCircle2,
   Clock,
   Crosshair,
   Database,
   Link2,
+  LogOut,
   Network,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   TrendingDown,
-  TrendingUp,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
   GlobalTradingMode,
   GlobalTradingModeStatus,
+  PrecisionAlertEntry,
   SystemTradingConfig,
+  UnifiedActivePositionOverrideItem,
 } from '../../types/scanner';
-import { authFetch, safeJsonResponse } from '../../utils/authClient';
+import {
+  authFetch,
+  broadcastAutoRefreshInterval,
+  DEFAULT_AUTO_REFRESH_SEC,
+  safeJsonResponse,
+} from '../../utils/authClient';
 import { TradingModeBadge } from '../TradingModeBadge';
-import { ToggleSwitch, formatDateTimeShort } from './AdminConsoleShared';
+import {
+  ConfirmDialogState,
+  ToggleSwitch,
+  formatDateTimeShort,
+  formatInr,
+} from './AdminConsoleShared';
 
-export type MasterControlTab = 'entry' | 'strike' | 'exits' | 'risk';
+export type MasterControlTab = 'broker' | 'rules' | 'manual' | 'system';
 
 interface MasterTradingControlPanelProps {
   isModal?: boolean;
@@ -41,20 +57,41 @@ interface MasterTradingControlPanelProps {
   onRequestGlobalModeChange?: (mode: GlobalTradingMode) => void;
   sessionMode?: 'LIVE' | 'REPLAY';
   onSetSessionMode?: (mode: 'LIVE' | 'REPLAY') => void;
+  soundEnabled?: boolean;
+  onToggleSound?: () => void;
+  vibrationEnabled?: boolean;
+  setVibrationEnabled?: (v: boolean) => void;
+  notificationsEnabled?: boolean;
+  setNotificationsEnabled?: (v: boolean) => void;
+  onRunVerificationSuite?: () => void;
+  runningVerificationSuite?: boolean;
+  onForceLogoutSubscribers?: () => void;
+  forcingLogoutSubscribers?: boolean;
   onNotify?: (type: 'success' | 'error', text: string) => void;
+  onConfirm?: (dialog: ConfirmDialogState) => void;
   onSaved?: (config: SystemTradingConfig) => void;
 }
 
-const TABS: Array<{ id: MasterControlTab; label: string; icon: React.ComponentType<{ size?: number; className?: string }> }> = [
-  { id: 'entry', label: 'Entry & Filters', icon: SlidersHorizontal },
-  { id: 'strike', label: 'Strike & Execution', icon: Crosshair },
-  { id: 'exits', label: 'Exits & Trailing', icon: TrendingUp },
-  { id: 'risk', label: 'Risk & Capital', icon: ShieldAlert },
+const TABS: Array<{
+  id: MasterControlTab;
+  label: string;
+  icon: React.ComponentType<{ size?: number; className?: string }>;
+}> = [
+  { id: 'broker', label: 'Broker & API', icon: Link2 },
+  { id: 'rules', label: 'Strategy Rules & Risk', icon: SlidersHorizontal },
+  { id: 'manual', label: 'Manual Trade & Lots', icon: Crosshair },
+  { id: 'system', label: 'System & Polling', icon: Settings2 },
 ];
+
+interface PositionEditDraft {
+  targetPrice: string;
+  stopLossPrice: string;
+  trailingSlEnabled: boolean;
+}
 
 export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps> = ({
   isModal = false,
-  initialTab = 'entry',
+  initialTab = 'broker',
   onClose,
   globalModeStatus: externalModeStatus,
   activeGlobalMode: externalActiveMode,
@@ -65,7 +102,18 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   onRequestGlobalModeChange,
   sessionMode,
   onSetSessionMode,
+  soundEnabled,
+  onToggleSound,
+  vibrationEnabled,
+  setVibrationEnabled,
+  notificationsEnabled,
+  setNotificationsEnabled,
+  onRunVerificationSuite,
+  runningVerificationSuite = false,
+  onForceLogoutSubscribers,
+  forcingLogoutSubscribers = false,
   onNotify,
+  onConfirm,
   onSaved,
 }) => {
   const [activeTab, setActiveTab] = useState<MasterControlTab>(initialTab);
@@ -81,42 +129,134 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [internalModeBusy, setInternalModeBusy] = useState(false);
   const [internalModeError, setInternalModeError] = useState<string | null>(null);
 
+  // Tab 1: Broker & Static IP inline state
+  const [verifyingIp, setVerifyingIp] = useState(false);
+  const [showBrokerForm, setShowBrokerForm] = useState(false);
+  const [connectingBroker, setConnectingBroker] = useState(false);
+  const [disconnectingBroker, setDisconnectingBroker] = useState(false);
+  const [clientCodeInput, setClientCodeInput] = useState('');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [mpinInput, setMpinInput] = useState('');
+  const [totpInput, setTotpInput] = useState('');
+  const [totpSecretInput, setTotpSecretInput] = useState('');
+
+  // Tab 2: Live Rule Evaluation & Auto-Execution Log
+  const [ruleLogs, setRuleLogs] = useState<PrecisionAlertEntry[]>([]);
+  const [loadingRuleLogs, setLoadingRuleLogs] = useState(false);
+  const [ruleLogFilter, setRuleLogFilter] = useState<
+    'ALL' | 'RULE_BLOCKED' | 'AUTO_EXECUTION' | 'MANUAL_OVERRIDE'
+  >('ALL');
+
+  // Tab 3: Manual Trade Execution & Active Position Override
+  const [activePositions, setActivePositions] = useState<UnifiedActivePositionOverrideItem[]>([]);
+  const [loadingPositions, setLoadingPositions] = useState(false);
+  const [positionDrafts, setPositionDrafts] = useState<Record<string, PositionEditDraft>>({});
+  const [modifyingPosId, setModifyingPosId] = useState<string | null>(null);
+  const [manualSymbol, setManualSymbol] = useState<'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'SENSEX'>('NIFTY');
+  const [manualOptionType, setManualOptionType] = useState<'CE' | 'PE'>('CE');
+  const [manualLots, setManualLots] = useState<string>('1');
+  const [manualEntryPrice, setManualEntryPrice] = useState<string>('');
+  const [manualTargetPrice, setManualTargetPrice] = useState<string>('');
+  const [manualStopLossPrice, setManualStopLossPrice] = useState<string>('');
+  const [manualTrailingEnabled, setManualTrailingEnabled] = useState<boolean>(true);
+  const [executingManual, setExecutingManual] = useState(false);
+
+  // Tab 4: Local fallback busy states when opened in modal
+  const [internalRunningChecks, setInternalRunningChecks] = useState(false);
+  const [internalLogoutAllBusy, setInternalLogoutAllBusy] = useState(false);
+
   const modeStatus = externalModeStatus ?? internalModeStatus;
   const activeMode: GlobalTradingMode =
     externalActiveMode ?? modeStatus?.tradingMode ?? 'PAPER';
   const modeError = externalModeError ?? internalModeError;
 
-  const loadConfig = useCallback(async (forceIpProbe = false) => {
-    setLoading(true);
-    setLocalError(null);
-    try {
-      const res = await authFetch('/api/admin/system-trading-config');
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success || !json.config) {
-        throw new Error(json?.error || 'Failed to load Master Trading Control Panel.');
-      }
-      setSavedConfig(json.config);
-      setDraft(json.config);
-      if (json.globalTradingModeStatus) {
-        setInternalModeStatus(json.globalTradingModeStatus);
-      }
-      if (forceIpProbe && !onVerifyApiAndIp) {
-        const modeRes = await authFetch('/api/admin/trading-mode?forceIpProbe=true');
-        const modeJson = await safeJsonResponse(modeRes);
-        if (modeRes.ok && modeJson?.status) {
-          setInternalModeStatus(modeJson.status);
+  const loadConfig = useCallback(
+    async (forceIpProbe = false) => {
+      setLoading(true);
+      setLocalError(null);
+      try {
+        const res = await authFetch('/api/admin/system-trading-config');
+        const json = await safeJsonResponse(res);
+        if (!res.ok || !json?.success || !json.config) {
+          throw new Error(json?.error || 'Failed to load Master Trading Control Panel.');
         }
+        setSavedConfig(json.config);
+        setDraft(json.config);
+        if (json.config.custom_lot_size_override && json.config.custom_lot_size_override > 0) {
+          setManualLots(String(json.config.custom_lot_size_override));
+        }
+        if (json.globalTradingModeStatus) {
+          setInternalModeStatus(json.globalTradingModeStatus);
+        }
+        if (forceIpProbe && !onVerifyApiAndIp) {
+          const modeRes = await authFetch('/api/admin/trading-mode?forceIpProbe=true');
+          const modeJson = await safeJsonResponse(modeRes);
+          if (modeRes.ok && modeJson?.status) {
+            setInternalModeStatus(modeJson.status);
+          }
+        }
+      } catch (err: any) {
+        setLocalError(err?.message || 'Unable to fetch persisted configuration.');
+      } finally {
+        setLoading(false);
       }
-    } catch (err: any) {
-      setLocalError(err?.message || 'Unable to fetch persisted configuration.');
+    },
+    [onVerifyApiAndIp]
+  );
+
+  const loadRuleLogs = useCallback(async () => {
+    setLoadingRuleLogs(true);
+    try {
+      const res = await authFetch('/api/admin/rule-activity-logs?limit=40');
+      const json = await safeJsonResponse(res);
+      if (res.ok && json?.success && Array.isArray(json.logs)) {
+        setRuleLogs(json.logs);
+      }
+    } catch {
+      // non-fatal
     } finally {
-      setLoading(false);
+      setLoadingRuleLogs(false);
     }
-  }, [onVerifyApiAndIp]);
+  }, []);
+
+  const loadActivePositions = useCallback(async () => {
+    setLoadingPositions(true);
+    try {
+      const res = await authFetch('/api/admin/manual-trade/active-positions');
+      const json = await safeJsonResponse(res);
+      if (res.ok && json?.success && Array.isArray(json.positions)) {
+        const rows = json.positions as UnifiedActivePositionOverrideItem[];
+        setActivePositions(rows);
+        setPositionDrafts((prev) => {
+          const next: Record<string, PositionEditDraft> = {};
+          for (const pos of rows) {
+            next[pos.id] = prev[pos.id] ?? {
+              targetPrice: pos.targetPrice ? String(pos.targetPrice) : '',
+              stopLossPrice: pos.stopLossPrice ? String(pos.stopLossPrice) : '',
+              trailingSlEnabled: pos.trailingSlEnabled !== false,
+            };
+          }
+          return next;
+        });
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingPositions(false);
+    }
+  }, []);
 
   useEffect(() => {
     loadConfig(false);
   }, [loadConfig]);
+
+  useEffect(() => {
+    if (activeTab === 'rules') {
+      loadRuleLogs();
+    } else if (activeTab === 'manual') {
+      loadActivePositions();
+    }
+  }, [activeTab, loadRuleLogs, loadActivePositions]);
 
   useEffect(() => {
     if (!isModal) return;
@@ -170,25 +310,126 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       const res = await authFetch('/api/admin/trading-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tradingMode: nextMode, confirmed: true }),
+        body: JSON.stringify({
+          tradingMode: nextMode,
+          explicitAdminConfirmation: true,
+          confirmed: true,
+        }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
-        setInternalModeError(json?.error || `Failed to switch to ${nextMode} trading.`);
+        const errText = json?.error || `Failed to switch to ${nextMode} trading.`;
+        setInternalModeError(errText);
+        onNotify?.('error', errText);
         return;
       }
       if (json.status) setInternalModeStatus(json.status);
       onNotify?.('success', json.message || `Master trading mode switched to ${nextMode}.`);
     } catch (err: any) {
-      setInternalModeError(err?.message || 'Unable to change master trading mode.');
+      const errText = err?.message || 'Unable to change master trading mode.';
+      setInternalModeError(errText);
+      onNotify?.('error', errText);
     } finally {
       setInternalModeBusy(false);
     }
   };
 
-  const handleSaveAndApplyAll = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!draft || saving) return;
+  const handleVerifyStaticIpAndApi = async () => {
+    setVerifyingIp(true);
+    try {
+      const res = await authFetch('/api/admin/angel/verify-static-ip', { method: 'POST' });
+      const json = await safeJsonResponse(res);
+      if (onVerifyApiAndIp) {
+        onVerifyApiAndIp();
+      } else {
+        const modeRes = await authFetch('/api/admin/trading-mode?forceIpProbe=true');
+        const modeJson = await safeJsonResponse(modeRes);
+        if (modeRes.ok && modeJson?.status) {
+          setInternalModeStatus(modeJson.status);
+        }
+      }
+      if (!res.ok) {
+        throw new Error(json?.error || 'Static IP verification failed.');
+      }
+      const verified = json?.connectivity?.staticIpVerificationStatus === 'VERIFIED';
+      const msg = verified
+        ? `Static IP Verified: Outgoing IP ${json.connectivity.actualOutgoingIp} matches Registered Static IP.`
+        : json?.connectivity?.ipMismatchErrorDetails || 'Static IP verification requires attention.';
+      onNotify?.(verified ? 'success' : 'error', msg);
+    } catch (err: any) {
+      onNotify?.('error', err?.message || 'Static IP & API check failed.');
+    } finally {
+      setVerifyingIp(false);
+    }
+  };
+
+  const handleConnectAngelOne = async () => {
+    if (!clientCodeInput.trim() || !mpinInput.trim()) {
+      onNotify?.('error', 'Client Code and MPIN are required to connect Angel One SmartAPI.');
+      return;
+    }
+    setConnectingBroker(true);
+    try {
+      const res = await authFetch('/api/algo/angel/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: apiKeyInput.trim() || undefined,
+          clientCode: clientCodeInput.trim(),
+          mpin: mpinInput.trim(),
+          totp: totpInput.trim(),
+          totpSecret: totpSecretInput.trim(),
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || json?.message || 'Angel One connection failed.');
+      }
+      setMpinInput('');
+      setTotpInput('');
+      setApiKeyInput('');
+      setTotpSecretInput('');
+      setShowBrokerForm(false);
+      onNotify?.('success', json.message || 'Angel One SmartAPI connected.');
+      await loadConfig(true);
+      onVerifyApiAndIp?.();
+    } catch (err: any) {
+      onNotify?.('error', err?.message || 'Angel One connection failed.');
+    } finally {
+      setConnectingBroker(false);
+    }
+  };
+
+  const handleDisconnectAngelOne = async () => {
+    const runDisconnect = async () => {
+      setDisconnectingBroker(true);
+      try {
+        await authFetch('/api/algo/angel/clear-credentials', { method: 'POST' });
+        onNotify?.('success', 'Angel One SmartAPI disconnected.');
+        await loadConfig(true);
+        onVerifyApiAndIp?.();
+      } catch (err: any) {
+        onNotify?.('error', err?.message || 'Failed to disconnect Angel One.');
+      } finally {
+        setDisconnectingBroker(false);
+      }
+    };
+
+    if (onConfirm) {
+      onConfirm({
+        title: 'Disconnect Angel One SmartAPI?',
+        message:
+          'This clears the active broker session and blocks live order execution until reconnected.',
+        confirmLabel: 'Disconnect Broker',
+        tone: 'danger',
+        onConfirm: runDisconnect,
+      });
+    } else {
+      await runDisconnect();
+    }
+  };
+
+  const persistConfig = async (configToSave: SystemTradingConfig) => {
     setSaving(true);
     setLocalError(null);
     setLocalSuccess(null);
@@ -196,7 +437,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       const res = await authFetch('/api/admin/system-trading-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(draft),
+        body: JSON.stringify(configToSave),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success || !json.config) {
@@ -204,6 +445,9 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       }
       setSavedConfig(json.config);
       setDraft(json.config);
+      broadcastAutoRefreshInterval(
+        Number(json.config.auto_refresh_interval_sec) || DEFAULT_AUTO_REFRESH_SEC
+      );
       if (json.globalTradingModeStatus) {
         setInternalModeStatus(json.globalTradingModeStatus);
       }
@@ -222,11 +466,181 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     }
   };
 
+  const handleSaveAndApplyAll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft || saving) return;
+    await persistConfig(draft);
+  };
+
   const handleResetUnsaved = () => {
     if (savedConfig) {
       setDraft(savedConfig);
       setLocalError(null);
       setLocalSuccess(null);
+    }
+  };
+
+  const handleExecuteManualTrade = async () => {
+    if (executingManual) return;
+    const parsedLots = Math.max(1, Math.min(100, Math.round(Number(manualLots) || 1)));
+    const entryVal = manualEntryPrice.trim() ? Number(manualEntryPrice) : undefined;
+    const targetVal = manualTargetPrice.trim() ? Number(manualTargetPrice) : undefined;
+    const slVal = manualStopLossPrice.trim() ? Number(manualStopLossPrice) : undefined;
+
+    if (entryVal !== undefined && (!Number.isFinite(entryVal) || entryVal <= 0)) {
+      onNotify?.('error', 'Custom entry price must be a positive number.');
+      return;
+    }
+    if (targetVal !== undefined && (!Number.isFinite(targetVal) || targetVal <= 0)) {
+      onNotify?.('error', 'Target price must be a positive number.');
+      return;
+    }
+    if (slVal !== undefined && (!Number.isFinite(slVal) || slVal <= 0)) {
+      onNotify?.('error', 'Stop-loss price must be a positive number.');
+      return;
+    }
+
+    setExecutingManual(true);
+    setLocalError(null);
+    try {
+      const res = await authFetch('/api/admin/manual-trade/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: manualSymbol,
+          optionType: manualOptionType,
+          lots: parsedLots,
+          entryPrice: entryVal,
+          targetPrice: targetVal,
+          stopLossPrice: slVal,
+          trailingSlEnabled: manualTrailingEnabled,
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        const errMsg = json?.error || 'Manual trade execution blocked.';
+        setLocalError(errMsg);
+        onNotify?.('error', errMsg);
+        return;
+      }
+      const successMsg = json.message || 'Manual trade executed successfully.';
+      setLocalSuccess(successMsg);
+      onNotify?.('success', successMsg);
+      setManualEntryPrice('');
+      setManualTargetPrice('');
+      setManualStopLossPrice('');
+      await loadActivePositions();
+      await loadRuleLogs();
+      if (savedConfig) onSaved?.(savedConfig);
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to execute manual trade.';
+      setLocalError(errMsg);
+      onNotify?.('error', errMsg);
+    } finally {
+      setExecutingManual(false);
+    }
+  };
+
+  const handleModifyPosition = async (pos: UnifiedActivePositionOverrideItem) => {
+    const rowDraft = positionDrafts[pos.id];
+    if (!rowDraft) return;
+
+    const targetNum = rowDraft.targetPrice.trim() ? Number(rowDraft.targetPrice) : undefined;
+    const slNum = rowDraft.stopLossPrice.trim() ? Number(rowDraft.stopLossPrice) : undefined;
+
+    if (targetNum !== undefined && (!Number.isFinite(targetNum) || targetNum <= 0)) {
+      onNotify?.('error', 'Target price must be a positive number.');
+      return;
+    }
+    if (slNum !== undefined && (!Number.isFinite(slNum) || slNum <= 0)) {
+      onNotify?.('error', 'Stop-loss price must be a positive number.');
+      return;
+    }
+
+    setModifyingPosId(pos.id);
+    try {
+      const res = await authFetch('/api/admin/manual-trade/modify-position', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: pos.source,
+          positionId: pos.id,
+          targetPrice: targetNum,
+          stopLossPrice: slNum,
+          trailingSlEnabled: rowDraft.trailingSlEnabled,
+        }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Failed to update position parameters.');
+      }
+      onNotify?.('success', json.message || `Updated ${pos.tradingsymbol} risk parameters.`);
+      await loadActivePositions();
+      await loadRuleLogs();
+    } catch (err: any) {
+      onNotify?.('error', err?.message || 'Unable to modify open position.');
+    } finally {
+      setModifyingPosId(null);
+    }
+  };
+
+  const handleRunDiagnostics = async () => {
+    if (onRunVerificationSuite) {
+      onRunVerificationSuite();
+      return;
+    }
+    setInternalRunningChecks(true);
+    try {
+      const res = await authFetch('/api/admin/fo/run-verification-suite', { method: 'POST' });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) throw new Error(json?.error || 'Verification failed.');
+      onNotify?.(
+        json.preLiveTesting?.allPassed ? 'success' : 'error',
+        json.preLiveTesting?.allPassed
+          ? 'All 6 pre-live verification checks passed.'
+          : 'Some pre-live verification checks require attention.'
+      );
+    } catch (err: any) {
+      onNotify?.('error', err?.message || 'Failed to run verification checks.');
+    } finally {
+      setInternalRunningChecks(false);
+    }
+  };
+
+  const handleForceLogoutAll = async () => {
+    if (onForceLogoutSubscribers) {
+      onForceLogoutSubscribers();
+      return;
+    }
+    const execLogout = async () => {
+      setInternalLogoutAllBusy(true);
+      try {
+        const res = await authFetch('/api/admin/subscribers/logout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ all: true }),
+        });
+        const json = await safeJsonResponse(res);
+        if (!res.ok || !json?.success) throw new Error(json?.error || 'Operation failed.');
+        onNotify?.('success', `Terminated ${json.loggedOutCount ?? 0} active subscriber session(s).`);
+      } catch (err: any) {
+        onNotify?.('error', err?.message || 'Unable to terminate sessions.');
+      } finally {
+        setInternalLogoutAllBusy(false);
+      }
+    };
+
+    if (onConfirm) {
+      onConfirm({
+        title: 'Force Logout All Subscribers?',
+        message:
+          'Every currently logged-in subscriber will be signed out immediately and will need to sign in again.',
+        confirmLabel: 'Logout All Subscribers',
+        tone: 'danger',
+        onConfirm: execLogout,
+      });
+    } else {
+      await execLogout();
     }
   };
 
@@ -245,6 +659,17 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     return Math.round((draft.account_capital_inr * draft.daily_profit_lock_trigger_pct) / 100);
   }, [draft]);
 
+  const filteredRuleLogs = useMemo(() => {
+    if (ruleLogFilter === 'ALL') return ruleLogs;
+    return ruleLogs.filter((entry) => entry.category === ruleLogFilter);
+  }, [ruleLogs, ruleLogFilter]);
+
+  const effectiveSoundEnabled = soundEnabled ?? draft?.notifications_audio_enabled ?? true;
+  const effectiveVibrationEnabled =
+    vibrationEnabled ?? draft?.notifications_vibration_enabled ?? true;
+  const effectiveBrowserNotifEnabled =
+    notificationsEnabled ?? draft?.notifications_browser_enabled ?? false;
+
   const panelBody = (
     <form
       onSubmit={handleSaveAndApplyAll}
@@ -260,49 +685,42 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               Master Trading Control Panel
             </h2>
             <TradingModeBadge mode={activeMode} compact />
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
-            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
-              <Database size={11} />
-              <span>Persisted in Server DB</span>
-            </span>
-            <span className="text-slate-600">·</span>
-            <span>Active 24/7 Across Logouts</span>
-            {savedConfig && (
-              <>
-                <span className="text-slate-600">·</span>
-                <span className="font-mono tabular-nums text-slate-300">
-                  v{savedConfig.version}
-                </span>
-                <span className="text-slate-600">·</span>
-                <span>
-                  Saved by <strong className="text-slate-200">{savedConfig.updatedBy}</strong>{' '}
-                  {savedConfig.updatedAt ? `(${formatDateTimeShort(savedConfig.updatedAt)})` : ''}
-                </span>
-              </>
+            {hasUnsavedChanges && (
+              <span className="text-[11px] font-mono font-semibold text-amber-400">
+                · Unsaved changes
+              </span>
             )}
           </div>
+          <p className="text-xs text-slate-400 mt-1">
+            Single consolidated control center for Broker API, Strategy Rules, Manual Trade &amp; Lot
+            Overrides, and Polling Preferences — persisted permanently in SQLite.
+          </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => {
-              onVerifyApiAndIp?.();
-              loadConfig(true);
-            }}
-            disabled={loading || loadingGlobalMode}
-            className="h-8 px-3 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
+            disabled={loading}
+            onClick={() => loadConfig(true)}
+            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
           >
-            <RefreshCw size={12} className={loading || loadingGlobalMode ? 'animate-spin text-orange-400' : ''} />
-            <span>Sync &amp; Verify</span>
+            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+            <span>Reload</span>
+          </button>
+          <button
+            type="submit"
+            disabled={saving || loading || !draft}
+            className="min-h-[34px] px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+          >
+            <Save size={13} />
+            <span>{saving ? 'Saving...' : 'Save & Apply All'}</span>
           </button>
           {isModal && onClose && (
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Master Trading Control Panel"
-              className="h-8 w-8 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors"
+              aria-label="Close Master Control Panel"
+              className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
             >
               <X size={15} />
             </button>
@@ -310,118 +728,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         </div>
       </div>
 
-      {/* Master Paper / Live Mode Bar */}
-      <div className="px-5 py-3 bg-[#09101F] border-b border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div
-          className="grid grid-cols-2 gap-2 sm:w-auto"
-          role="radiogroup"
-          aria-label="Master Auto Trading Mode"
-        >
-          <button
-            type="button"
-            role="radio"
-            aria-checked={activeMode === 'PAPER'}
-            disabled={switchingGlobalMode || internalModeBusy}
-            onClick={() => handleStandaloneModeSwitch('PAPER')}
-            className={`px-3.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap ${
-              activeMode === 'PAPER'
-                ? 'border-amber-400/70 bg-amber-500/12 text-amber-200'
-                : 'border-slate-800 bg-[#070D19] text-slate-400 hover:border-slate-700 hover:text-slate-200'
-            }`}
-          >
-            <div className="text-xs font-bold flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  activeMode === 'PAPER' ? 'bg-amber-400' : 'bg-slate-600'
-                }`}
-              />
-              <span>PAPER TRADING {activeMode === 'PAPER' ? '— ON' : ''}</span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={activeMode === 'LIVE'}
-            disabled={switchingGlobalMode || internalModeBusy}
-            onClick={() => handleStandaloneModeSwitch('LIVE')}
-            className={`px-3.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap ${
-              activeMode === 'LIVE'
-                ? 'border-emerald-400/70 bg-emerald-500/12 text-emerald-200'
-                : 'border-slate-800 bg-[#070D19] text-slate-400 hover:border-slate-700 hover:text-slate-200'
-            }`}
-          >
-            <div className="text-xs font-bold flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  activeMode === 'LIVE' ? 'bg-emerald-400' : 'bg-slate-600'
-                }`}
-              />
-              <span>LIVE TRADING {activeMode === 'LIVE' ? '— ON' : ''}</span>
-            </div>
-          </button>
-        </div>
-
-        {/* Unboxed Inline Broker & Static IP Readiness Telemetry */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-          <div className="inline-flex items-center gap-1.5 text-slate-300">
-            <Link2 size={13} className={angelReady ? 'text-emerald-400' : 'text-rose-400'} />
-            <span>SmartAPI:</span>
-            <span className={`font-mono font-semibold ${angelReady ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {liveReadiness ? (angelReady ? 'Connected' : 'Disconnected') : 'Checking'}
-            </span>
-          </div>
-          <span className="text-slate-700 hidden sm:inline">·</span>
-          <div className="inline-flex items-center gap-1.5 text-slate-300">
-            <Network size={13} className={ipReady ? 'text-emerald-400' : 'text-rose-400'} />
-            <span>Static IP:</span>
-            <span className={`font-mono font-semibold ${ipReady ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {liveReadiness
-                ? ipReady
-                  ? liveReadiness.actualOutgoingIp || 'Verified'
-                  : 'Pending'
-                : 'Checking'}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Inline Status Alerts */}
-      {(modeError || localError || localSuccess) && (
-        <div className="px-5 pt-3 space-y-2">
-          {modeError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2"
-            >
-              <ShieldAlert size={15} className="text-rose-400 shrink-0 mt-0.5" />
-              <span>{modeError}</span>
-            </div>
-          )}
-          {localError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2"
-            >
-              <ShieldAlert size={15} className="text-rose-400 shrink-0 mt-0.5" />
-              <span>{localError}</span>
-            </div>
-          )}
-          {localSuccess && (
-            <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center gap-2">
-              <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
-              <span>{localSuccess}</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 4 Clean Categorized Tabs */}
-      <div
-        role="tablist"
-        aria-label="Master Trading Control Categories"
-        className="px-5 pt-3 border-b border-slate-800 flex items-center gap-1 overflow-x-auto"
-      >
+      {/* Consolidated 4-Group Navigation Bar */}
+      <div className="px-5 pt-3 bg-[#080E1B] border-b border-slate-800 flex items-center gap-1 overflow-x-auto">
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -429,1065 +737,1493 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             <button
               key={tab.id}
               type="button"
-              role="tab"
-              aria-selected={active}
               onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2.5 text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              className={`px-3.5 py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 cursor-pointer transition-colors ${
                 active
-                  ? 'border-orange-400 text-white bg-slate-900/40'
-                  : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/20'
+                  ? 'border-orange-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon size={14} className={active ? 'text-orange-400' : 'text-slate-500'} />
+              <Icon size={13} className={active ? 'text-orange-400' : 'text-slate-500'} />
               <span>{tab.label}</span>
             </button>
           );
         })}
       </div>
 
-      {/* Tab Content Area */}
+      {/* Inline Feedback Banners */}
+      {(localError || localSuccess || modeError) && (
+        <div className="px-5 pt-3 space-y-2">
+          {(localError || modeError) && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2">
+              <ShieldAlert size={14} className="text-rose-400 shrink-0" />
+              <span>{localError || modeError}</span>
+            </div>
+          )}
+          {localSuccess && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center gap-2">
+              <CheckCircle2 size={14} className="text-emerald-400 shrink-0" />
+              <span>{localSuccess}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Scrollable Content */}
       <div className={`p-5 space-y-5 ${isModal ? 'overflow-y-auto flex-1' : ''}`}>
         {loading || !draft ? (
-          <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-400">
+          <div className="py-12 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
             <RefreshCw size={14} className="animate-spin text-orange-400" />
-            <span>Loading persisted Master Trading Control Panel...</span>
+            <span>Loading centralized settings from SQLite database...</span>
           </div>
         ) : (
           <>
-            {/* ===============================================================
-                TAB 1: ENTRY & FILTERS
-            =============================================================== */}
-            {activeTab === 'entry' && (
+            {/* ============================================================
+                TAB 1: BROKER & API CONFIGURATION
+            ============================================================ */}
+            {activeTab === 'broker' && (
               <div className="space-y-5">
-                {/* Core Profit-Efficiency Entry Gates */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 flex items-center justify-between gap-4">
+                {/* Master Paper / Live Trading Mode */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <div className="text-xs font-semibold text-white">
-                        Candle-Close Confirmation
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Wait for 5m candle close before triggering Calls (close &gt; open) or Puts (close &lt; open).
-                      </div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Master Execution Mode (Paper vs Live)
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Controls order routing globally across Auto-Execution, Scanner, and Manual
+                        Overrides. Live Mode requires verified Angel One SmartAPI + Static IP.
+                      </p>
                     </div>
-                    <ToggleSwitch
-                      checked={draft.require_candle_close_confirmation}
-                      onChange={(v) => updateField('require_candle_close_confirmation', v)}
-                      label="Candle-Close Confirmation"
-                    />
-                  </div>
-
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="text-xs font-semibold text-white">
-                        Spot vs VWAP Alignment
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Require Spot &gt; VWAP for Calls (CE) and Spot &lt; VWAP for Puts (PE).
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={draft.require_vwap_alignment}
-                      onChange={(v) => updateField('require_vwap_alignment', v)}
-                      label="Spot vs VWAP Alignment"
-                    />
-                  </div>
-                </div>
-
-                {/* Trend Strength, Breakout Body & Momentum Thresholds */}
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Momentum, Trend &amp; Breakout Quality
-                  </h3>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        ADX(14) Min Threshold
-                      </span>
-                      <input
-                        type="number"
-                        min={10}
-                        max={45}
-                        step={1}
-                        value={draft.adx_min_threshold}
-                        onChange={(e) => updateField('adx_min_threshold', Number(e.target.value) || 20)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: &gt; 20</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Breakout Body (× ATR14)
-                      </span>
-                      <input
-                        type="number"
-                        min={0.5}
-                        max={3.0}
-                        step={0.1}
-                        value={draft.breakout_body_atr_multiplier}
-                        onChange={(e) =>
-                          updateField('breakout_body_atr_multiplier', Number(e.target.value) || 1.2)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: ≥ 1.2× ATR</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Min Signal Score (/100)
-                      </span>
-                      <input
-                        type="number"
-                        min={60}
-                        max={100}
-                        step={1}
-                        value={draft.min_signal_score}
-                        onChange={(e) => updateField('min_signal_score', Number(e.target.value) || 80)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">High-conviction gate</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Volume Surge (× Avg)
-                      </span>
-                      <input
-                        type="number"
-                        min={1.0}
-                        max={5.0}
-                        step={0.1}
-                        value={draft.volume_surge_multiplier}
-                        onChange={(e) =>
-                          updateField('volume_surge_multiplier', Number(e.target.value) || 1.5)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">10-candle volume ratio</span>
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 mt-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Bullish RSI Min
-                      </span>
-                      <input
-                        type="number"
-                        min={40}
-                        max={65}
-                        value={draft.rsi_bullish_min}
-                        onChange={(e) => updateField('rsi_bullish_min', Number(e.target.value) || 55)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Bullish RSI Max
-                      </span>
-                      <input
-                        type="number"
-                        min={55}
-                        max={85}
-                        value={draft.rsi_bullish_max}
-                        onChange={(e) => updateField('rsi_bullish_max', Number(e.target.value) || 68)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Bearish RSI Min
-                      </span>
-                      <input
-                        type="number"
-                        min={15}
-                        max={45}
-                        value={draft.rsi_bearish_min}
-                        onChange={(e) => updateField('rsi_bearish_min', Number(e.target.value) || 32)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Bearish RSI Max
-                      </span>
-                      <input
-                        type="number"
-                        min={30}
-                        max={60}
-                        value={draft.rsi_bearish_max}
-                        onChange={(e) => updateField('rsi_bearish_max', Number(e.target.value) || 45)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                {/* Session Time-Window Blocking (IST) */}
-                <div className="pt-4 border-t border-slate-800/80">
-                  <div className="flex items-center gap-2 mb-3">
-                    <Clock size={13} className="text-sky-400" />
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Session Time Windows &amp; Auto Square-Off (IST)
-                    </h3>
-                  </div>
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Block Open From
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.block_opening_start_ist}
-                        onChange={(e) => updateField('block_opening_start_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Block Open Until
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.block_opening_end_ist}
-                        onChange={(e) => updateField('block_opening_end_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        NSE Last Entry
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.nse_last_entry_time_ist}
-                        onChange={(e) => updateField('nse_last_entry_time_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        MCX Last Entry
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.mcx_last_entry_time_ist}
-                        onChange={(e) => updateField('mcx_last_entry_time_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        NSE Square-Off
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.auto_square_off_time_ist}
-                        onChange={(e) => updateField('auto_square_off_time_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        MCX Square-Off
-                      </span>
-                      <input
-                        type="time"
-                        value={draft.mcx_square_off_time_ist}
-                        onChange={(e) => updateField('mcx_square_off_time_ist', e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                {/* Enabled Market Segments */}
-                <div className="pt-4 border-t border-slate-800/80">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Enabled Market Segments
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {(
-                      [
-                        ['NIFTY', 'NIFTY 50 Options'],
-                        ['BANKNIFTY', 'BANK NIFTY Options'],
-                        ['SENSEX', 'SENSEX Options'],
-                        ['FINNIFTY', 'FINNIFTY Options'],
-                        ['FO_STOCKS', 'NSE F&O Stocks'],
-                        ['MCX_COMMODITY', 'MCX Commodities'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <div
-                        key={key}
-                        className="rounded-lg border border-slate-800 bg-[#070D19] px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    <div className="inline-flex rounded-lg border border-slate-700 bg-[#0B1221] p-0.5">
+                      <button
+                        type="button"
+                        disabled={switchingGlobalMode || internalModeBusy}
+                        onClick={() => handleStandaloneModeSwitch('PAPER')}
+                        className={`px-3.5 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                          activeMode === 'PAPER'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
                       >
-                        <span className="text-xs font-medium text-slate-200">{label}</span>
-                        <ToggleSwitch
-                          checked={draft.enabled_segments[key]}
-                          onChange={(v) => updateSegment(key, v)}
-                          label={label}
+                        Paper Mode
+                      </button>
+                      <button
+                        type="button"
+                        disabled={switchingGlobalMode || internalModeBusy}
+                        onClick={() => handleStandaloneModeSwitch('LIVE')}
+                        className={`px-3.5 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                          activeMode === 'LIVE'
+                            ? 'bg-rose-500 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Live Mode
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Angel One SmartAPI & Static IP Status Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Angel One SmartAPI Card */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Link2
+                          size={15}
+                          className={angelReady ? 'text-emerald-400' : 'text-rose-400'}
                         />
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Angel One SmartAPI Session
+                        </h3>
                       </div>
-                    ))}
+                      <span
+                        className={`font-mono text-xs font-semibold ${
+                          angelReady ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {angelReady ? 'CONNECTED' : 'DISCONNECTED'}
+                      </span>
+                    </div>
+
+                    <div className="text-xs text-slate-400 space-y-1 font-mono tabular-nums">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Auth Status</span>
+                        <span className={angelReady ? 'text-emerald-300' : 'text-slate-300'}>
+                          {angelReady ? 'Authenticated' : 'Session Required'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Auto-Order Routing</span>
+                        <span className="text-slate-200">
+                          {activeMode === 'LIVE' && angelReady && ipReady
+                            ? 'Angel One Live'
+                            : 'Simulated Paper'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowBrokerForm((v) => !v)}
+                        className="min-h-[34px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        {showBrokerForm
+                          ? 'Hide Credentials Form'
+                          : angelReady
+                          ? 'Update / Reconnect API'
+                          : 'Connect Angel One'}
+                      </button>
+                      {angelReady && (
+                        <button
+                          type="button"
+                          disabled={disconnectingBroker}
+                          onClick={handleDisconnectAngelOne}
+                          className="min-h-[34px] px-3 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          <Unlink size={12} />
+                          <span>{disconnectingBroker ? 'Disconnecting...' : 'Disconnect'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {showBrokerForm && (
+                      <div className="pt-3 border-t border-slate-800 space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] font-medium text-slate-300">
+                              Client Code
+                            </span>
+                            <input
+                              type="text"
+                              value={clientCodeInput}
+                              onChange={(e) => setClientCodeInput(e.target.value)}
+                              placeholder="e.g. A123456"
+                              className="w-full h-9 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] font-medium text-slate-300">
+                              MPIN / Password
+                            </span>
+                            <input
+                              type="password"
+                              value={mpinInput}
+                              onChange={(e) => setMpinInput(e.target.value)}
+                              placeholder="4-digit MPIN"
+                              className="w-full h-9 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] font-medium text-slate-300">
+                              SmartAPI Key (Optional if saved)
+                            </span>
+                            <input
+                              type="password"
+                              value={apiKeyInput}
+                              onChange={(e) => setApiKeyInput(e.target.value)}
+                              placeholder="Angel One API Key"
+                              className="w-full h-9 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] font-medium text-slate-300">
+                              6-Digit TOTP (or Base32 Secret below)
+                            </span>
+                            <input
+                              type="text"
+                              value={totpInput}
+                              onChange={(e) => setTotpInput(e.target.value)}
+                              placeholder="123456"
+                              className="w-full h-9 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                        </div>
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] font-medium text-slate-300">
+                            TOTP Base32 Secret (For automatic daily re-login)
+                          </span>
+                          <input
+                            type="password"
+                            value={totpSecretInput}
+                            onChange={(e) => setTotpSecretInput(e.target.value)}
+                            placeholder="Optional Base32 Secret Key"
+                            className="w-full h-9 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          disabled={connectingBroker}
+                          onClick={handleConnectAngelOne}
+                          className="min-h-[34px] px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          {connectingBroker ? 'Authenticating...' : 'Authenticate SmartAPI'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Static Outbound IP Verification Card */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Network
+                          size={15}
+                          className={ipReady ? 'text-emerald-400' : 'text-amber-400'}
+                        />
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Fixed Static Outbound IP
+                        </h3>
+                      </div>
+                      <span
+                        className={`font-mono text-xs font-semibold ${
+                          ipReady ? 'text-emerald-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {ipReady ? 'VERIFIED' : 'PENDING'}
+                      </span>
+                    </div>
+
+                    <div className="text-xs text-slate-400 space-y-1 font-mono tabular-nums">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Registered Static IP</span>
+                        <span className="text-slate-200">
+                          {liveReadiness?.configuredStaticIp || 'Configured in Vault'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Live Order Gate</span>
+                        <span className={ipReady ? 'text-emerald-300' : 'text-amber-300'}>
+                          {ipReady ? 'Unlocked (IP Whitelisted)' : 'Blocked until IP Verified'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        disabled={loadingGlobalMode || verifyingIp}
+                        onClick={handleVerifyStaticIpAndApi}
+                        className="min-h-[34px] px-3.5 py-1.5 rounded-lg border border-slate-700 bg-[#0B1221] hover:bg-slate-800 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                      >
+                        <ShieldCheck size={13} className="text-emerald-400" />
+                        <span>
+                          {verifyingIp || loadingGlobalMode
+                            ? 'Verifying Static IP & API...'
+                            : 'Verify Static IP & API'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
             )}
 
-            {/* ===============================================================
-                TAB 2: STRIKE & EXECUTION
-            =============================================================== */}
-            {activeTab === 'strike' && (
+            {/* ============================================================
+                TAB 2: STRATEGY RULES & RISK FILTERS
+            ============================================================ */}
+            {activeTab === 'rules' && (
               <div className="space-y-5">
-                {/* Strike & Delta Targeting */}
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Option Strike Selection &amp; Expiry Rollover
-                  </h3>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Strike Selection Policy
-                      </span>
-                      <select
-                        value={draft.strike_selection_mode}
-                        onChange={(e) =>
-                          updateField(
-                            'strike_selection_mode',
-                            e.target.value as SystemTradingConfig['strike_selection_mode']
-                          )
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
-                      >
-                        <option value="ATM_OR_1_ITM">ATM or 1-Strike ITM (Δ 0.50–0.60)</option>
-                      </select>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Target Delta Min
-                      </span>
-                      <input
-                        type="number"
-                        min={0.35}
-                        max={0.75}
-                        step={0.02}
-                        value={draft.target_delta_min}
-                        onChange={(e) => updateField('target_delta_min', Number(e.target.value) || 0.5)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 0.50</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Target Delta Max
-                      </span>
-                      <input
-                        type="number"
-                        min={0.45}
-                        max={0.85}
-                        step={0.02}
-                        value={draft.target_delta_max}
-                        onChange={(e) => updateField('target_delta_max', Number(e.target.value) || 0.6)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 0.60</span>
-                    </label>
+                {/* Core 7 Mandatory Rule Gates */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Active Auto-Execution Rule Gates (100% Required)
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        A signal triggers an order via Angel One SmartAPI only when 100% of enabled
+                        rules pass. Any failed filter blocks execution and logs the exact reason.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-300 font-medium">Auto-Trading</span>
+                        <ToggleSwitch
+                          checked={draft.auto_trading_enabled}
+                          onChange={(v) => updateField('auto_trading_enabled', v)}
+                          label="Auto Trading Engine"
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-300 font-medium">Scanner</span>
+                        <ToggleSwitch
+                          checked={draft.scanner_enabled}
+                          onChange={(v) => updateField('scanner_enabled', v)}
+                          label="Signal Scanner"
+                        />
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 mt-3.5">
-                    <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5 flex items-center justify-between gap-3">
+                  {/* Mandatory Boolean Rule Switches */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex items-center justify-between gap-2">
                       <div>
                         <div className="text-xs font-semibold text-white">
-                          Expiry-Day Next-Week Rollover
+                          Candle-Close Confirm
                         </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">
-                          Automatically switch to next-week expiry after the cutoff time on expiry days.
-                        </div>
+                        <div className="text-[11px] text-slate-400">No intrabar triggers</div>
                       </div>
                       <ToggleSwitch
-                        checked={draft.expiry_rollover_to_next_week}
-                        onChange={(v) => updateField('expiry_rollover_to_next_week', v)}
-                        label="Expiry-Day Next-Week Rollover"
+                        checked={draft.require_candle_close_confirmation}
+                        onChange={(v) => updateField('require_candle_close_confirmation', v)}
+                        label="Candle Close Confirmation"
                       />
                     </div>
 
-                    <label className="block rounded-lg border border-slate-800 bg-[#070D19] p-3.5">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Expiry Rollover Cutoff Time (IST)
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-white">
+                          Sideways-Market Filter
+                        </div>
+                        <div className="text-[11px] text-slate-400">Rejects choppy ADX</div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.sideways_market_filter_enabled !== false}
+                        onChange={(v) => updateField('sideways_market_filter_enabled', v)}
+                        label="Sideways Market Filter"
+                      />
+                    </div>
+
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-white">Trailing Stop-Loss</div>
+                        <div className="text-[11px] text-slate-400">Auto-trail active trades</div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.trailing_sl_enabled !== false}
+                        onChange={(v) => updateField('trailing_sl_enabled', v)}
+                        label="Trailing Stop Loss"
+                      />
+                    </div>
+
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-white">Spot vs VWAP</div>
+                        <div className="text-[11px] text-slate-400">CE &gt; VWAP · PE &lt; VWAP</div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.require_vwap_alignment}
+                        onChange={(v) => updateField('require_vwap_alignment', v)}
+                        label="VWAP Alignment"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Numeric Strategy Thresholds */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Min R:R Ratio (1:X)
                       </span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={1}
+                        max={6}
+                        value={draft.min_risk_reward_ratio ?? 2}
+                        onChange={(e) =>
+                          updateField('min_risk_reward_ratio', Number(e.target.value))
+                        }
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Min Signal Score
+                      </span>
+                      <input
+                        type="number"
+                        min={50}
+                        max={100}
+                        value={draft.min_signal_score}
+                        onChange={(e) => updateField('min_signal_score', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Min ADX(14) Trend
+                      </span>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min={10}
+                        max={50}
+                        value={draft.adx_min_threshold}
+                        onChange={(e) => updateField('adx_min_threshold', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Breakout Body (xATR)
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.5}
+                        max={3}
+                        value={draft.breakout_body_atr_multiplier}
+                        onChange={(e) =>
+                          updateField('breakout_body_atr_multiplier', Number(e.target.value))
+                        }
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Daily Trade Cap
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={draft.max_trades_per_day}
+                        onChange={(e) => updateField('max_trades_per_day', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Daily Max Loss (₹)
+                      </span>
+                      <input
+                        type="number"
+                        step="100"
+                        min={200}
+                        max={500000}
+                        value={draft.daily_max_loss_inr}
+                        onChange={(e) => updateField('daily_max_loss_inr', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Secondary Momentum & Session Filters */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1 border-t border-slate-800/80">
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">RSI Call Min</span>
+                      <input
+                        type="number"
+                        min={45}
+                        max={75}
+                        value={draft.rsi_bullish_min}
+                        onChange={(e) => updateField('rsi_bullish_min', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">RSI Put Max</span>
+                      <input
+                        type="number"
+                        min={25}
+                        max={55}
+                        value={draft.rsi_bearish_max}
+                        onChange={(e) => updateField('rsi_bearish_max', Number(e.target.value))}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">Vol Surge (x)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={1}
+                        max={5}
+                        value={draft.volume_surge_multiplier}
+                        onChange={(e) =>
+                          updateField('volume_surge_multiplier', Number(e.target.value))
+                        }
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">NSE Open End</span>
                       <input
                         type="time"
-                        value={draft.expiry_rollover_time_ist}
-                        onChange={(e) => updateField('expiry_rollover_time_ist', e.target.value)}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono text-white focus:outline-none focus:border-orange-500"
+                        value={draft.block_opening_end_ist}
+                        onChange={(e) => updateField('block_opening_end_ist', e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">NSE Cutoff IST</span>
+                      <input
+                        type="time"
+                        value={draft.nse_last_entry_time_ist}
+                        onChange={(e) => updateField('nse_last_entry_time_ist', e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-400">MCX Cutoff IST</span>
+                      <input
+                        type="time"
+                        value={draft.mcx_last_entry_time_ist}
+                        onChange={(e) => updateField('mcx_last_entry_time_ist', e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
                       />
                     </label>
                   </div>
+
+                  {/* Enabled Segments */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+                      Segments:
+                    </span>
+                    {(
+                      [
+                        ['NIFTY', 'NIFTY'],
+                        ['BANKNIFTY', 'BANKNIFTY'],
+                        ['FINNIFTY', 'FINNIFTY'],
+                        ['SENSEX', 'SENSEX'],
+                        ['FO_STOCKS', 'F&O STOCKS'],
+                        ['MCX_COMMODITY', 'MCX'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => updateSegment(key, !draft.enabled_segments[key])}
+                        className={`px-2.5 py-1 rounded-md border text-[11px] font-mono font-semibold cursor-pointer transition-colors ${
+                          draft.enabled_segments[key]
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                            : 'bg-[#0B1221] border-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                {/* Spread Filter & Limit-with-Chase Execution */}
-                <div className="pt-4 border-t border-slate-800/80">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Spread Guard &amp; Limit-with-Chase Order Execution
-                  </h3>
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Max Bid-Ask Spread (%)
+                {/* Strike Selection, Exits & Portfolio Protection */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* Strike & Dynamic Exits */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                      Strike Liquidity, Execution &amp; Trailing Exits
+                    </h3>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Delta Min</span>
+                        <input
+                          type="number"
+                          step="0.02"
+                          min={0.3}
+                          max={0.75}
+                          value={draft.target_delta_min}
+                          onChange={(e) => updateField('target_delta_min', Number(e.target.value))}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Delta Max</span>
+                        <input
+                          type="number"
+                          step="0.02"
+                          min={0.35}
+                          max={0.85}
+                          value={draft.target_delta_max}
+                          onChange={(e) => updateField('target_delta_max', Number(e.target.value))}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Max Spread (%)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.2}
+                          max={5}
+                          value={draft.max_bid_ask_spread_pct}
+                          onChange={(e) =>
+                            updateField('max_bid_ask_spread_pct', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Initial SL (xATR)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={4}
+                          value={draft.initial_sl_atr_multiplier}
+                          onChange={(e) =>
+                            updateField('initial_sl_atr_multiplier', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Breakeven R:R</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={3}
+                          value={draft.breakeven_trigger_rr}
+                          onChange={(e) =>
+                            updateField('breakeven_trigger_rr', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Partial Book R:R</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={1}
+                          max={4}
+                          value={draft.partial_book_rr}
+                          onChange={(e) => updateField('partial_book_rr', Number(e.target.value))}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Runner Trail Mode</span>
+                        <select
+                          value={draft.runner_trail_mode}
+                          onChange={(e) =>
+                            updateField(
+                              'runner_trail_mode',
+                              e.target.value as '5m_EMA_9' | 'EMA9_OR_CHANDELIER_1ATR'
+                            )
+                          }
+                          className="w-full h-9 px-2 rounded-lg bg-[#0B1221] border border-slate-700 text-white text-xs focus:outline-none focus:border-orange-500"
+                        >
+                          <option value="EMA9_OR_CHANDELIER_1ATR">9-EMA / 1.0x Chandelier</option>
+                          <option value="5m_EMA_9">5m 9-EMA Close</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Time Exit Candles</span>
+                        <input
+                          type="number"
+                          min={3}
+                          max={30}
+                          value={draft.time_exit_candles}
+                          onChange={(e) => updateField('time_exit_candles', Number(e.target.value))}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Expiry Rollover</span>
+                        <input
+                          type="time"
+                          value={draft.expiry_rollover_time_ist}
+                          onChange={(e) => updateField('expiry_rollover_time_ist', e.target.value)}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1 border-t border-slate-800/70 text-xs">
+                      <span className="text-slate-300">
+                        Limit-with-Chase ({draft.limit_chase_max_pct}% /{' '}
+                        {draft.limit_chase_timeout_sec}s)
+                      </span>
+                      <ToggleSwitch
+                        checked={draft.order_execution_type === 'LIMIT_WITH_CHASE'}
+                        onChange={(v) =>
+                          updateField('order_execution_type', v ? 'LIMIT_WITH_CHASE' : 'MARKET')
+                        }
+                        label="Limit with Chase"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Risk, Capital, Profit Lock & Drawdown */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Capital, Circuit Breakers &amp; Drawdown
+                      </h3>
+                      <span className="font-mono text-[11px] text-emerald-400 tabular-nums">
+                        Risk/Trade: {formatInr(computedRiskInr)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Capital (₹)</span>
+                        <input
+                          type="number"
+                          step="5000"
+                          min={10000}
+                          max={50000000}
+                          value={draft.account_capital_inr}
+                          onChange={(e) =>
+                            updateField('account_capital_inr', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Risk / Trade (%)</span>
+                        <input
+                          type="number"
+                          step="0.25"
+                          min={0.25}
+                          max={5}
+                          value={draft.risk_per_trade_pct}
+                          onChange={(e) =>
+                            updateField('risk_per_trade_pct', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Max Risk Cap (₹)</span>
+                        <input
+                          type="number"
+                          step="100"
+                          min={200}
+                          max={100000}
+                          value={draft.max_risk_per_trade_inr}
+                          onChange={(e) =>
+                            updateField('max_risk_per_trade_inr', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Max Open Positions</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={draft.max_open_positions}
+                          onChange={(e) => updateField('max_open_positions', Number(e.target.value))}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Consec. Losses</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={draft.max_consecutive_losses}
+                          onChange={(e) =>
+                            updateField('max_consecutive_losses', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[11px] text-slate-400">Cooldown (min)</span>
+                        <input
+                          type="number"
+                          min={5}
+                          max={360}
+                          value={draft.cooldown_after_2_losses_min}
+                          onChange={(e) =>
+                            updateField('cooldown_after_2_losses_min', Number(e.target.value))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Trailing Profit Lock + Drawdown Compact Row */}
+                    <div className="pt-2 border-t border-slate-800/70 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-300">
+                          Profit Lock: Trigger {draft.daily_profit_lock_trigger_pct}% (
+                          {formatInr(computedProfitLockTriggerInr)}), Protect{' '}
+                          {draft.daily_profit_lock_protect_pct}% · No Recovery Averaging
+                        </span>
+                        <ToggleSwitch
+                          checked={draft.no_recovery_averaging}
+                          onChange={(v) => updateField('no_recovery_averaging', v)}
+                          label="No Recovery Averaging"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5 text-slate-300">
+                          <TrendingDown size={13} className="text-orange-400" />
+                          <span>Drawdown Mode</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            disabled={!draft.drawdown_mode_enabled}
+                            value={draft.drawdown_trade_count}
+                            onChange={(e) =>
+                              updateField('drawdown_trade_count', Number(e.target.value))
+                            }
+                            aria-label="Drawdown trade count"
+                            className="w-16 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums disabled:opacity-45"
+                          />
+                          <span className="text-[11px] text-slate-500">trades</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            disabled={!draft.drawdown_mode_enabled}
+                            value={draft.drawdown_lot_size}
+                            onChange={(e) =>
+                              updateField('drawdown_lot_size', Number(e.target.value))
+                            }
+                            aria-label="Drawdown lot size"
+                            className="w-16 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums disabled:opacity-45"
+                          />
+                          <span className="text-[11px] text-slate-500">lots</span>
+                          <ToggleSwitch
+                            checked={draft.drawdown_mode_enabled}
+                            onChange={(v) => updateField('drawdown_mode_enabled', v)}
+                            label="Drawdown Protection"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Rule Evaluation & Auto-Execution Activity Log */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 overflow-hidden">
+                  <div className="px-4 py-3 bg-[#0B1221] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Activity size={14} className="text-orange-400" />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Live Rule Evaluation &amp; Auto-Execution Log
+                      </h3>
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        ({filteredRuleLogs.length})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          ['ALL', 'All'],
+                          ['RULE_BLOCKED', 'Blocked'],
+                          ['AUTO_EXECUTION', 'Auto-Executed'],
+                          ['MANUAL_OVERRIDE', 'Manual'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setRuleLogFilter(key)}
+                          className={`px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                            ruleLogFilter === key
+                              ? 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
+                              : 'text-slate-400 hover:text-white border border-transparent'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        disabled={loadingRuleLogs}
+                        onClick={loadRuleLogs}
+                        className="p-1.5 rounded-md border border-slate-700 bg-[#070D19] hover:bg-slate-800 text-slate-300 cursor-pointer"
+                        title="Refresh Rule Activity Log"
+                      >
+                        <RefreshCw size={12} className={loadingRuleLogs ? 'animate-spin' : ''} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/70">
+                    {filteredRuleLogs.length === 0 ? (
+                      <div className="px-4 py-6 text-xs text-slate-500 text-center">
+                        No rule evaluation or execution events logged yet.
+                      </div>
+                    ) : (
+                      filteredRuleLogs.slice(0, 25).map((log) => (
+                        <div
+                          key={log.id}
+                          className="px-4 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                        >
+                          <div className="min-w-0">
+                            <span
+                              className={`font-mono text-[11px] font-semibold mr-2 ${
+                                log.category === 'AUTO_EXECUTION'
+                                  ? 'text-emerald-400'
+                                  : log.category === 'MANUAL_OVERRIDE'
+                                  ? 'text-sky-400'
+                                  : log.category === 'RULE_BLOCKED' || log.severity === 'CRITICAL'
+                                  ? 'text-amber-400'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              [{log.category}]
+                            </span>
+                            <span className="text-slate-200">{log.message}</span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
+                            {formatDateTimeShort(log.timestamp)}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ============================================================
+                TAB 3: MANUAL TRADE & LOT SETTINGS
+            ============================================================ */}
+            {activeTab === 'manual' && (
+              <div className="space-y-5">
+                {/* 1. Custom Lot Size & Quantity Multiplier */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Custom Lot Size &amp; Quantity Multiplier
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Override default ATR lot sizing globally across Paper &amp; Live auto-trades.
+                        Leave Custom Lot Size blank to use dynamic ATR risk sizing.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => persistConfig(draft)}
+                      className="min-h-[32px] px-3 py-1 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                    >
+                      <Save size={12} />
+                      <span>Save Lot Settings</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <label className="space-y-1 block">
+                      <span className="text-xs font-medium text-slate-300">
+                        Custom Lot Size Override (lots)
                       </span>
                       <input
                         type="number"
-                        min={0.2}
-                        max={5.0}
-                        step={0.1}
-                        value={draft.max_bid_ask_spread_pct}
-                        onChange={(e) =>
-                          updateField('max_bid_ask_spread_pct', Number(e.target.value) || 1.5)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
+                        min={1}
+                        max={100}
+                        placeholder="Auto ATR Sizing"
+                        value={draft.custom_lot_size_override ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          updateField(
+                            'custom_lot_size_override',
+                            raw === '' ? null : Math.max(1, Math.min(100, Math.round(Number(raw))))
+                          );
+                        }}
+                        className="w-full h-10 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-sm tabular-nums focus:outline-none focus:border-orange-500"
                       />
-                      <span className="block text-[10px] text-slate-500 mt-1">Reject if &gt; 1.5%</span>
+                      <span className="text-[11px] text-slate-500 block">
+                        Clear input to revert to ATR sizing
+                      </span>
                     </label>
 
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Order Type
+                    <label className="space-y-1 block">
+                      <span className="text-xs font-medium text-slate-300">
+                        Quantity Multiplier (x)
                       </span>
-                      <select
-                        value={draft.order_execution_type}
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={draft.quantity_multiplier ?? 1}
                         onChange={(e) =>
                           updateField(
-                            'order_execution_type',
-                            e.target.value as SystemTradingConfig['order_execution_type']
+                            'quantity_multiplier',
+                            Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 1)))
                           )
                         }
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
-                      >
-                        <option value="LIMIT_WITH_CHASE">Limit-with-Chase</option>
-                        <option value="MARKET">Market Order</option>
-                      </select>
+                        className="w-full h-10 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-sm tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                      <span className="text-[11px] text-slate-500 block">
+                        Multiplies base or custom lots (1x–20x)
+                      </span>
                     </label>
 
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Chase Offset (Ticks)
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex flex-col justify-center">
+                      <span className="text-[11px] uppercase tracking-wider text-slate-400">
+                        Effective Order Sizing
                       </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        step={1}
-                        value={draft.limit_chase_tick_offset}
-                        onChange={(e) =>
-                          updateField('limit_chase_tick_offset', Number(e.target.value) || 1)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Best Bid + 1 tick</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Max Chase (%)
+                      <div className="font-mono text-sm font-bold text-emerald-400 mt-1 tabular-nums">
+                        {draft.custom_lot_size_override
+                          ? `${draft.custom_lot_size_override * (draft.quantity_multiplier || 1)} lots / trade`
+                          : `ATR Risk × ${draft.quantity_multiplier || 1}x`}
+                      </div>
+                      <span className="text-[11px] text-slate-500 mt-0.5">
+                        Applies immediately on save
                       </span>
-                      <input
-                        type="number"
-                        min={0.1}
-                        max={2.0}
-                        step={0.1}
-                        value={draft.limit_chase_max_pct}
-                        onChange={(e) =>
-                          updateField('limit_chase_max_pct', Number(e.target.value) || 0.5)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 0.5%</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Chase Timeout (Sec)
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        step={1}
-                        value={draft.limit_chase_timeout_sec}
-                        onChange={(e) =>
-                          updateField('limit_chase_timeout_sec', Number(e.target.value) || 2)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 2s</span>
-                    </label>
+                    </div>
                   </div>
                 </div>
 
-                {/* Automation & Market Data Feed */}
-                <div className="pt-4 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5 flex items-center justify-between gap-3">
+                {/* 2. Manual Trade Trigger */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-semibold text-white">Auto Trading Engine</div>
-                      <div className="text-[11px] text-slate-400">Execute qualified signals 24/7</div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Manual Trade Execution Trigger
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Manually initiate an option trade in active{' '}
+                        <strong className="text-slate-200">{activeMode}</strong> mode. Live mode
+                        still enforces Angel One SmartAPI + Static IP verification.
+                      </p>
                     </div>
-                    <ToggleSwitch
-                      checked={draft.auto_trading_enabled}
-                      onChange={(v) => updateField('auto_trading_enabled', v)}
-                      label="Auto Trading Engine"
-                    />
+                    <TradingModeBadge mode={activeMode} compact />
                   </div>
 
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5 flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-xs font-semibold text-white">Options Scanner</div>
-                      <div className="text-[11px] text-slate-400">Scan NSE F&amp;O &amp; MCX chains</div>
-                    </div>
-                    <ToggleSwitch
-                      checked={draft.scanner_enabled}
-                      onChange={(v) => updateField('scanner_enabled', v)}
-                      label="Options Scanner"
-                    />
-                  </div>
-
-                  {sessionMode && onSetSessionMode && (
-                    <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5">
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        Market Data Feed
-                      </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">Symbol</span>
                       <select
-                        value={sessionMode}
-                        onChange={(e) => onSetSessionMode(e.target.value as 'LIVE' | 'REPLAY')}
-                        className="w-full h-8 px-2.5 rounded-md border border-slate-700 bg-[#0B1221] text-xs text-white focus:outline-none focus:border-orange-500"
+                        value={manualSymbol}
+                        onChange={(e) =>
+                          setManualSymbol(
+                            e.target.value as 'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'SENSEX'
+                          )
+                        }
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
                       >
-                        <option value="LIVE">Live NSE / MCX Market Feed</option>
-                        <option value="REPLAY">Simulation Replay Mode</option>
+                        <option value="NIFTY">NIFTY</option>
+                        <option value="BANKNIFTY">BANKNIFTY</option>
+                        <option value="FINNIFTY">FINNIFTY</option>
+                        <option value="SENSEX">SENSEX</option>
                       </select>
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">Option Type</span>
+                      <select
+                        value={manualOptionType}
+                        onChange={(e) => setManualOptionType(e.target.value as 'CE' | 'PE')}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                      >
+                        <option value="CE">CALL (CE)</option>
+                        <option value="PE">PUT (PE)</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">Lots</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={manualLots}
+                        onChange={(e) => setManualLots(e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Entry ₹ (Optional)
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={1}
+                        placeholder="Live LTP"
+                        value={manualEntryPrice}
+                        onChange={(e) => setManualEntryPrice(e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Target ₹ (Optional)
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={1}
+                        placeholder="Auto 1:2 R:R"
+                        value={manualTargetPrice}
+                        onChange={(e) => setManualTargetPrice(e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Stop-Loss ₹ (Optional)
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={1}
+                        placeholder="Auto 1.5x ATR"
+                        value={manualStopLossPrice}
+                        onChange={(e) => setManualStopLossPrice(e.target.value)}
+                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex items-center gap-2 text-xs text-slate-300">
+                      <ToggleSwitch
+                        checked={manualTrailingEnabled}
+                        onChange={setManualTrailingEnabled}
+                        label="Enable Trailing SL for manual trade"
+                      />
+                      <span>Enable Trailing Stop-Loss on this trade</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={executingManual}
+                      onClick={handleExecuteManualTrade}
+                      className={`min-h-[36px] px-4 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors ${
+                        activeMode === 'LIVE'
+                          ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                          : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      }`}
+                    >
+                      <Play size={13} />
+                      <span>
+                        {executingManual
+                          ? 'Executing...'
+                          : `Execute ${activeMode} ${manualSymbol} ${manualOptionType}`}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 3. Active Open Positions Target / SL / Trailing Override Table */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 overflow-hidden">
+                  <div className="px-4 py-3 bg-[#0B1221] border-b border-slate-800 flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Active Open Trades — Target, Stop-Loss &amp; Trailing SL Override
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Adjust Target, Stop-Loss, or Trailing SL on open positions immediately.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingPositions}
+                      onClick={loadActivePositions}
+                      className="min-h-[30px] px-2.5 py-1 rounded-md border border-slate-700 bg-[#070D19] hover:bg-slate-800 text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw size={12} className={loadingPositions ? 'animate-spin' : ''} />
+                      <span>Refresh Positions</span>
+                    </button>
+                  </div>
+
+                  {activePositions.length === 0 ? (
+                    <div className="px-4 py-6 text-xs text-slate-500 text-center">
+                      No active open positions at the moment.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400 bg-[#091020]">
+                            <th className="py-2.5 px-3 font-semibold">Contract</th>
+                            <th className="py-2.5 px-3 font-semibold">Mode / Qty</th>
+                            <th className="py-2.5 px-3 font-semibold">Entry / LTP</th>
+                            <th className="py-2.5 px-3 font-semibold">P&amp;L</th>
+                            <th className="py-2.5 px-3 font-semibold">Target (₹)</th>
+                            <th className="py-2.5 px-3 font-semibold">Stop-Loss (₹)</th>
+                            <th className="py-2.5 px-3 font-semibold">Trail SL</th>
+                            <th className="py-2.5 px-3 font-semibold text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {activePositions.map((pos) => {
+                            const row = positionDrafts[pos.id] ?? {
+                              targetPrice: pos.targetPrice ? String(pos.targetPrice) : '',
+                              stopLossPrice: pos.stopLossPrice ? String(pos.stopLossPrice) : '',
+                              trailingSlEnabled: pos.trailingSlEnabled !== false,
+                            };
+                            const isBusy = modifyingPosId === pos.id;
+                            return (
+                              <tr key={pos.id} className="hover:bg-[#0B1221]/70">
+                                <td className="py-2.5 px-3 font-mono font-semibold text-white whitespace-nowrap">
+                                  <div>{pos.tradingsymbol}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {pos.source} · {pos.brokerOrderId || pos.id.slice(0, 12)}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+                                  <span
+                                    className={
+                                      pos.executionMode === 'LIVE'
+                                        ? 'text-rose-400 font-semibold'
+                                        : 'text-emerald-400 font-semibold'
+                                    }
+                                  >
+                                    {pos.executionMode}
+                                  </span>
+                                  <div className="text-[11px] text-slate-400">
+                                    {pos.lots}L ({pos.quantity} qty)
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap text-slate-200">
+                                  ₹{pos.entryPrice.toFixed(2)} / ₹{pos.currentPrice.toFixed(2)}
+                                </td>
+                                <td
+                                  className={`py-2.5 px-3 font-mono font-semibold tabular-nums whitespace-nowrap ${
+                                    pos.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {formatInr(pos.pnl)}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <input
+                                    type="number"
+                                    step="0.05"
+                                    min={1}
+                                    value={row.targetPrice}
+                                    onChange={(e) =>
+                                      setPositionDrafts((prev) => ({
+                                        ...prev,
+                                        [pos.id]: { ...row, targetPrice: e.target.value },
+                                      }))
+                                    }
+                                    className="w-24 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <input
+                                    type="number"
+                                    step="0.05"
+                                    min={0.5}
+                                    value={row.stopLossPrice}
+                                    onChange={(e) =>
+                                      setPositionDrafts((prev) => ({
+                                        ...prev,
+                                        [pos.id]: { ...row, stopLossPrice: e.target.value },
+                                      }))
+                                    }
+                                    className="w-24 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <ToggleSwitch
+                                    checked={row.trailingSlEnabled}
+                                    onChange={(v) =>
+                                      setPositionDrafts((prev) => ({
+                                        ...prev,
+                                        [pos.id]: { ...row, trailingSlEnabled: v },
+                                      }))
+                                    }
+                                    label={`Trailing SL for ${pos.tradingsymbol}`}
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleModifyPosition(pos)}
+                                    className="px-3 py-1.5 rounded-md bg-orange-500 hover:bg-orange-400 text-slate-950 text-[11px] font-bold cursor-pointer disabled:opacity-50 transition-colors"
+                                  >
+                                    {isBusy ? 'Saving...' : 'Update'}
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>
               </div>
             )}
 
-            {/* ===============================================================
-                TAB 3: EXITS & TRAILING
-            =============================================================== */}
-            {activeTab === 'exits' && (
+            {/* ============================================================
+                TAB 4: SYSTEM & POLLING PREFERENCES
+            ============================================================ */}
+            {activeTab === 'system' && (
               <div className="space-y-5">
-                {/* 4-Stage Summary Strip */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3">
-                    <div className="text-[10px] uppercase tracking-wider text-slate-400">Initial Stop</div>
-                    <div className="mt-1 font-mono font-bold text-white tabular-nums">
-                      {draft.initial_sl_atr_multiplier}× ATR(14)
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">Volatility-adaptive SL</div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3">
-                    <div className="text-[10px] uppercase tracking-wider text-slate-400">Stage 1 · Breakeven</div>
-                    <div className="mt-1 font-mono font-bold text-emerald-400 tabular-nums">
-                      At 1:{draft.breakeven_trigger_rr} R:R
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      SL → Entry + ₹{draft.breakeven_brokerage_buffer_inr} charges
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3">
-                    <div className="text-[10px] uppercase tracking-wider text-slate-400">Stage 2 · Partial Book</div>
-                    <div className="mt-1 font-mono font-bold text-sky-400 tabular-nums">
-                      Book {draft.partial_book_pct}% @ 1:{draft.partial_book_rr}
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      Trail rest via 9-EMA / {draft.chandelier_atr_multiplier}× ATR
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3">
-                    <div className="text-[10px] uppercase tracking-wider text-slate-400">Time-Based Exit</div>
-                    <div className="mt-1 font-mono font-bold text-amber-300 tabular-nums">
-                      {draft.time_exit_enabled
-                        ? `${draft.time_exit_candles} Candles < +${draft.time_exit_min_rr}R`
-                        : 'Disabled'}
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">Cuts stagnant theta decay</div>
-                  </div>
-                </div>
-
-                {/* Exit & Trailing Controls */}
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5">
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Initial SL (× ATR14)
-                    </span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={3.5}
-                      step={0.1}
-                      value={draft.initial_sl_atr_multiplier}
-                      onChange={(e) =>
-                        updateField('initial_sl_atr_multiplier', Number(e.target.value) || 1.5)
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Default: 1.5× ATR(14)</span>
-                  </label>
-
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Breakeven Trigger (R:R)
-                    </span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={2.5}
-                      step={0.1}
-                      value={draft.breakeven_trigger_rr}
-                      onChange={(e) =>
-                        updateField('breakeven_trigger_rr', Number(e.target.value) || 1.0)
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Default: 1:1 R:R</span>
-                  </label>
-
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Brokerage &amp; Taxes Buffer (₹)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={500}
-                      step={5}
-                      value={draft.breakeven_brokerage_buffer_inr}
-                      onChange={(e) =>
-                        updateField('breakeven_brokerage_buffer_inr', Number(e.target.value) || 0)
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Added above Entry at BE</span>
-                  </label>
-
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Partial Profit Book (%)
-                    </span>
-                    <input
-                      type="number"
-                      min={25}
-                      max={75}
-                      step={5}
-                      value={draft.partial_book_pct}
-                      onChange={(e) => updateField('partial_book_pct', Number(e.target.value) || 50)}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Default: 50% quantity</span>
-                  </label>
-
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Partial Book Target (R:R)
-                    </span>
-                    <input
-                      type="number"
-                      min={1.0}
-                      max={4.0}
-                      step={0.1}
-                      value={draft.partial_book_rr}
-                      onChange={(e) => updateField('partial_book_rr', Number(e.target.value) || 1.5)}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Default: 1:1.5 R:R</span>
-                  </label>
-
-                  <label className="block">
-                    <span className="block text-xs font-medium text-slate-300 mb-1">
-                      Chandelier Stop (× ATR14)
-                    </span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={3.0}
-                      step={0.1}
-                      value={draft.chandelier_atr_multiplier}
-                      onChange={(e) =>
-                        updateField('chandelier_atr_multiplier', Number(e.target.value) || 1.0)
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                    />
-                    <span className="block text-[10px] text-slate-500 mt-1">Default: 1.0× ATR(14)</span>
-                  </label>
-                </div>
-
-                {/* Runner Trail Mode + Time Exit */}
-                <div className="pt-4 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-3">
+                {/* Auto-Refresh Polling Interval */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Clock size={15} className="text-orange-400" />
                       <div>
-                        <div className="text-xs font-semibold text-white">Runner Trailing Mode</div>
-                        <div className="text-[11px] text-slate-400">
-                          Applied to remaining {100 - draft.partial_book_pct}% after partial booking.
-                        </div>
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Auto-Refresh Polling Interval
+                        </h3>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Defaults to 10 seconds out of the box with overlap-safe background locks so
+                          active inputs never reset or flicker.
+                        </p>
                       </div>
-                      <ToggleSwitch
-                        checked={draft.trailing_sl_enabled}
-                        onChange={(v) => updateField('trailing_sl_enabled', v)}
-                        label="Trailing Stop-Loss"
-                      />
                     </div>
-                    <select
-                      value={draft.runner_trail_mode}
-                      onChange={(e) =>
-                        updateField(
-                          'runner_trail_mode',
-                          e.target.value as SystemTradingConfig['runner_trail_mode']
-                        )
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs text-white focus:outline-none focus:border-orange-500"
-                    >
-                      <option value="EMA9_OR_CHANDELIER_1ATR">
-                        9-EMA Candle-Close OR 1.0× ATR Chandelier Stop (Dual Guard)
-                      </option>
-                      <option value="5m_EMA_9">9-EMA Candle-Close Only</option>
-                    </select>
+                    <span className="font-mono text-xs font-bold text-emerald-400 tabular-nums">
+                      Active: {draft.auto_refresh_interval_sec ?? DEFAULT_AUTO_REFRESH_SEC}s
+                    </span>
                   </div>
 
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-xs font-semibold text-white">Time-Based Stagnation Exit</div>
-                        <div className="text-[11px] text-slate-400">
-                          Exit early if trade fails to reach +R target within candle window.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={draft.time_exit_enabled}
-                        onChange={(v) => updateField('time_exit_enabled', v)}
-                        label="Time-Based Exit"
-                      />
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <label className="block">
-                        <span className="block text-[11px] text-slate-400 mb-1">Max Candles</span>
-                        <input
-                          type="number"
-                          min={2}
-                          max={30}
-                          value={draft.time_exit_candles}
-                          onChange={(e) =>
-                            updateField('time_exit_candles', Number(e.target.value) || 8)
-                          }
-                          className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                        />
-                      </label>
-                      <label className="block">
-                        <span className="block text-[11px] text-slate-400 mb-1">Min Progress (+R)</span>
-                        <input
-                          type="number"
-                          min={0.1}
-                          max={2.0}
-                          step={0.1}
-                          value={draft.time_exit_min_rr}
-                          onChange={(e) =>
-                            updateField('time_exit_min_rr', Number(e.target.value) || 0.5)
-                          }
-                          className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* ===============================================================
-                TAB 4: RISK & CAPITAL
-            =============================================================== */}
-            {activeTab === 'risk' && (
-              <div className="space-y-5">
-                {/* Dynamic ATR Lot Sizing & Capital */}
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Dynamic ATR-Based Lot Sizing &amp; Hard Loss Cap
-                  </h3>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Account Capital (₹)
-                      </span>
-                      <input
-                        type="number"
-                        min={10000}
-                        step={10000}
-                        value={draft.account_capital_inr}
-                        onChange={(e) =>
-                          updateField('account_capital_inr', Number(e.target.value) || 100000)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Risk Per Trade (%)
-                      </span>
-                      <input
-                        type="number"
-                        min={0.25}
-                        max={5.0}
-                        step={0.25}
-                        value={draft.risk_per_trade_pct}
-                        onChange={(e) =>
-                          updateField('risk_per_trade_pct', Number(e.target.value) || 1.0)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-emerald-400 font-mono mt-1">
-                        Effective: ₹{computedRiskInr.toLocaleString('en-IN')} / trade
-                      </span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Max Risk Cap / Trade (₹)
-                      </span>
-                      <input
-                        type="number"
-                        min={200}
-                        step={100}
-                        value={draft.max_risk_per_trade_inr}
-                        onChange={(e) =>
-                          updateField('max_risk_per_trade_inr', Number(e.target.value) || 1000)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Hard Daily Loss Cap (₹)
-                      </span>
-                      <input
-                        type="number"
-                        min={300}
-                        step={250}
-                        value={draft.daily_max_loss_inr}
-                        onChange={(e) =>
-                          updateField('daily_max_loss_inr', Number(e.target.value) || 2000)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                {/* Trailing Daily Profit Lock & Cooldowns */}
-                <div className="pt-4 border-t border-slate-800/80">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Trailing Daily Profit Lock &amp; Loss Cooldown
-                  </h3>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Profit Lock Trigger (%)
-                      </span>
-                      <input
-                        type="number"
-                        min={0.5}
-                        max={20}
-                        step={0.5}
-                        value={draft.daily_profit_lock_trigger_pct}
-                        onChange={(e) =>
-                          updateField('daily_profit_lock_trigger_pct', Number(e.target.value) || 3.0)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-emerald-400 font-mono mt-1">
-                        Arms at +₹{computedProfitLockTriggerInr.toLocaleString('en-IN')}
-                      </span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Protect Peak Profit (%)
-                      </span>
-                      <input
-                        type="number"
-                        min={20}
-                        max={90}
-                        step={5}
-                        value={draft.daily_profit_lock_protect_pct}
-                        onChange={(e) =>
-                          updateField('daily_profit_lock_protect_pct', Number(e.target.value) || 50)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">
-                        Default: 50% of intraday peak
-                      </span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Consecutive Losses Trigger
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5}
-                        step={1}
-                        value={draft.max_consecutive_losses}
-                        onChange={(e) =>
-                          updateField('max_consecutive_losses', Number(e.target.value) || 2)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 2 losses</span>
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        2-Loss Cooldown (Min)
-                      </span>
-                      <input
-                        type="number"
-                        min={15}
-                        max={240}
-                        step={5}
-                        value={draft.cooldown_after_2_losses_min}
-                        onChange={(e) =>
-                          updateField('cooldown_after_2_losses_min', Number(e.target.value) || 60)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="block text-[10px] text-slate-500 mt-1">Default: 60 minutes</span>
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 mt-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Max Trades / Day
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={draft.max_trades_per_day}
-                        onChange={(e) =>
-                          updateField('max_trades_per_day', Number(e.target.value) || 3)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Max Open Positions
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5}
-                        value={draft.max_open_positions}
-                        onChange={(e) =>
-                          updateField('max_open_positions', Number(e.target.value) || 3)
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <div className="rounded-lg border border-slate-800 bg-[#070D19] px-3 py-2 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-semibold text-white">No Averaging</div>
-                        <div className="text-[10px] text-slate-400">Block recovery entries</div>
-                      </div>
-                      <ToggleSwitch
-                        checked={draft.no_recovery_averaging}
-                        onChange={(v) => updateField('no_recovery_averaging', v)}
-                        label="No Averaging"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Drawdown Trade Settings (Unified inside Risk & Capital) */}
-                <div className="pt-4 border-t border-slate-800/80">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <TrendingDown size={15} className="text-amber-400 shrink-0" />
-                        <div>
-                          <div className="text-xs font-semibold text-white">
-                            Drawdown Trade Settings
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            Cap trade count and lot size automatically while trading during drawdown periods.
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className={`text-[11px] font-mono font-bold uppercase ${
-                            draft.drawdown_mode_enabled ? 'text-emerald-400' : 'text-slate-500'
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {[5, 10, 15, 30, 60].map((sec) => {
+                      const selected =
+                        (draft.auto_refresh_interval_sec ?? DEFAULT_AUTO_REFRESH_SEC) === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => updateField('auto_refresh_interval_sec', sec)}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-mono font-semibold cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-orange-500 text-slate-950 border-orange-500'
+                              : 'bg-[#0B1221] border-slate-700 text-slate-300 hover:border-slate-500'
                           }`}
                         >
-                          {draft.drawdown_mode_enabled ? 'ACTIVE' : 'PAUSED'}
-                        </span>
+                          {sec === 10 ? '10s (Default)' : `${sec}s`}
+                        </button>
+                      );
+                    })}
+                    <div className="flex items-center gap-1.5 ml-auto">
+                      <span className="text-[11px] text-slate-400">Custom (5–60s):</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={60}
+                        value={draft.auto_refresh_interval_sec ?? DEFAULT_AUTO_REFRESH_SEC}
+                        onChange={(e) =>
+                          updateField(
+                            'auto_refresh_interval_sec',
+                            Math.max(5, Math.min(60, Math.round(Number(e.target.value) || 10)))
+                          )
+                        }
+                        className="w-18 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Notifications & Market Feed Mode */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Bell size={14} className="text-orange-400" />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Device &amp; Signal Notifications
+                      </h3>
+                    </div>
+
+                    <div className="space-y-3 pt-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-200">Audio Alerts</span>
                         <ToggleSwitch
-                          checked={draft.drawdown_mode_enabled}
-                          onChange={(v) => updateField('drawdown_mode_enabled', v)}
-                          label="Drawdown Trade Mode"
+                          checked={effectiveSoundEnabled}
+                          onChange={(next) => {
+                            updateField('notifications_audio_enabled', next);
+                            if (onToggleSound && next !== soundEnabled) onToggleSound();
+                          }}
+                          label="Audio Alerts"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-200">Vibration on Mobile</span>
+                        <ToggleSwitch
+                          checked={effectiveVibrationEnabled}
+                          onChange={(next) => {
+                            updateField('notifications_vibration_enabled', next);
+                            setVibrationEnabled?.(next);
+                          }}
+                          label="Vibration Alerts"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-200">Browser Notifications</span>
+                        <ToggleSwitch
+                          checked={effectiveBrowserNotifEnabled}
+                          onChange={(next) => {
+                            updateField('notifications_browser_enabled', next);
+                            setNotificationsEnabled?.(next);
+                          }}
+                          label="Browser Notifications"
                         />
                       </div>
                     </div>
+                  </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                      <label className="block">
-                        <span className="block text-xs font-medium text-slate-300 mb-1">
-                          Trade Count in Drawdown
-                        </span>
-                        <div className="relative">
-                          <input
-                            type="number"
-                            min={1}
-                            max={50}
-                            value={draft.drawdown_trade_count}
-                            onChange={(e) =>
-                              updateField('drawdown_trade_count', Number(e.target.value) || 5)
-                            }
-                            className="w-full h-9 pl-3 pr-16 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                          />
-                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 font-mono">
-                            trades
-                          </span>
+                  {/* Market Feed Mode + Diagnostics */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
+                    {sessionMode && onSetSessionMode && (
+                      <div className="space-y-2">
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Market Data Feed Source
+                        </h3>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onSetSessionMode('LIVE')}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                              sessionMode === 'LIVE'
+                                ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-300'
+                                : 'bg-[#0B1221] border-slate-700 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Live NSE / MCX Feed
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSetSessionMode('REPLAY')}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                              sessionMode === 'REPLAY'
+                                ? 'bg-orange-500/20 border-orange-500/45 text-orange-300'
+                                : 'bg-[#0B1221] border-slate-700 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Historical Replay
+                          </button>
                         </div>
-                      </label>
+                      </div>
+                    )}
 
-                      <label className="block">
-                        <span className="block text-xs font-medium text-slate-300 mb-1">
-                          Lot Size in Drawdown
-                        </span>
-                        <div className="relative">
-                          <input
-                            type="number"
-                            min={1}
-                            max={50}
-                            value={draft.drawdown_lot_size}
-                            onChange={(e) =>
-                              updateField('drawdown_lot_size', Number(e.target.value) || 1)
-                            }
-                            className="w-full h-9 pl-3 pr-14 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-orange-500"
-                          />
-                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 font-mono">
-                            lots
-                          </span>
-                        </div>
-                      </label>
+                    <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck size={14} className="text-emerald-400" />
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Pre-Live Diagnostics &amp; Session Security
+                        </h3>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        Admin settings stay permanently active in SQLite even after logout.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={runningVerificationSuite || internalRunningChecks}
+                          onClick={handleRunDiagnostics}
+                          className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0B1221] hover:bg-slate-800 text-xs font-semibold text-slate-100 cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          {runningVerificationSuite || internalRunningChecks
+                            ? 'Running Checks...'
+                            : 'Run Pre-Live Checks'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={forcingLogoutSubscribers || internalLogoutAllBusy}
+                          onClick={handleForceLogoutAll}
+                          className="min-h-[34px] px-3 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          <LogOut size={12} />
+                          <span>Force Logout Subscribers</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1497,44 +2233,33 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         )}
       </div>
 
-      {/* Unified Atomic Save Footer */}
-      <div className="px-5 py-3.5 bg-[#080E1B] border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          {hasUnsavedChanges ? (
-            <>
-              <Activity size={13} className="text-amber-400 shrink-0" />
-              <span className="text-amber-200 font-medium">
-                Unsaved changes — click Save &amp; Apply All Settings to propagate globally.
-              </span>
-            </>
-          ) : (
-            <>
-              <ShieldCheck size={13} className="text-emerald-400 shrink-0" />
-              <span>
-                All Paper &amp; Live engines are synced to database v{savedConfig?.version ?? 1}.
-              </span>
-            </>
-          )}
+      {/* Persistent Footer */}
+      <div className="px-5 py-3 bg-[#080E1B] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+        <div className="flex items-center gap-2 text-slate-400 font-mono">
+          <Database size={12} className="text-emerald-400" />
+          <span>
+            Last persisted:{' '}
+            {savedConfig?.updatedAt ? formatDateTimeShort(savedConfig.updatedAt) : '—'}
+          </span>
         </div>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={handleResetUnsaved}
-            disabled={!hasUnsavedChanges || saving}
-            className="h-9 px-3.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-medium text-slate-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
-          >
-            <RotateCcw size={12} />
-            <span>Reset</span>
-          </button>
-
+        <div className="flex items-center gap-2">
+          {hasUnsavedChanges && (
+            <button
+              type="button"
+              onClick={handleResetUnsaved}
+              className="min-h-[32px] px-3 py-1 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw size={12} />
+              <span>Discard Changes</span>
+            </button>
+          )}
           <button
             type="submit"
             disabled={saving || loading || !draft}
-            className="h-9 px-5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors"
+            className="min-h-[32px] px-4 py-1 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <Save size={13} />
-            <span>{saving ? 'Saving & Applying...' : 'Save & Apply All Settings'}</span>
+            <Save size={12} />
+            <span>{saving ? 'Saving...' : 'Save & Apply All'}</span>
           </button>
         </div>
       </div>
@@ -1544,13 +2269,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   if (isModal) {
     return (
       <div
+        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
         role="dialog"
         aria-modal="true"
         aria-label="Master Trading Control Panel"
-        className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
-        onClick={(e) => {
-          if (e.target === e.currentTarget && onClose) onClose();
-        }}
       >
         {panelBody}
       </div>

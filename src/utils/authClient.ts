@@ -314,6 +314,17 @@ function resolveNetworkTier(): {
   };
 }
 
+export const DEFAULT_AUTO_REFRESH_SEC = 10;
+export const AUTO_REFRESH_UPDATED_EVENT = 'pb-auto-refresh-updated';
+
+export function broadcastAutoRefreshInterval(intervalSec: number): void {
+  if (typeof window === 'undefined') return;
+  const clamped = Math.max(5, Math.min(60, Math.round(Number(intervalSec) || DEFAULT_AUTO_REFRESH_SEC)));
+  window.dispatchEvent(
+    new CustomEvent(AUTO_REFRESH_UPDATED_EVENT, { detail: { intervalSec: clamped } })
+  );
+}
+
 export function getNetworkProfile(): NetworkProfile {
   const { isOnline, tier, effectiveType, saveData } = resolveNetworkTier();
   const isSlow = tier === '2g' || tier === '3g';
@@ -332,8 +343,8 @@ export function getNetworkProfile(): NetworkProfile {
     offline: { poll: 40_000, admin: 55_000, session: 90_000, book: 35_000, paper: 30_000, timeout: 30_000 },
     '2g': { poll: 40_000, admin: 55_000, session: 90_000, book: 35_000, paper: 30_000, timeout: 35_000 },
     '3g': { poll: 25_000, admin: 35_000, session: 60_000, book: 25_000, paper: 20_000, timeout: 28_000 },
-    '4g': { poll: 15_000, admin: 22_000, session: 45_000, book: 15_000, paper: 12_000, timeout: 16_000 },
-    '5g': { poll: 10_000, admin: 16_000, session: 40_000, book: 10_000, paper: 9_000, timeout: 12_000 },
+    '4g': { poll: 10_000, admin: 10_000, session: 45_000, book: 10_000, paper: 10_000, timeout: 16_000 },
+    '5g': { poll: 10_000, admin: 10_000, session: 40_000, book: 10_000, paper: 10_000, timeout: 12_000 },
   };
 
   const cfg = intervalsByTier[tier];

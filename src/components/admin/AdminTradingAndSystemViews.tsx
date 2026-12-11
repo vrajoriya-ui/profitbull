@@ -2273,11 +2273,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
                 </p>
               </div>
             </div>
-            <ToggleSwitch
-              checked={soundEnabled}
-              onChange={() => onToggleSound()}
-              label="Toggle audio alerts"
-            />
           </div>
           {alerts.length === 0 ? (
             <div className="px-5 py-6 text-xs text-slate-400 flex items-center gap-2">
@@ -2375,7 +2370,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }
 
   // =========================================================================
-  // 11. SYSTEM SETTINGS — UNIFIED MASTER TRADING CONTROL PANEL
+  // 11. SYSTEM SETTINGS — SINGLE CONSOLIDATED MASTER TRADING CONTROL PANEL
   // =========================================================================
   return (
     <div className="space-y-5 pb-fade-in">
@@ -2389,78 +2384,22 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
         onRequestGlobalModeChange={handleRequestGlobalTradingModeChange}
         sessionMode={sessionMode}
         onSetSessionMode={onSetSessionMode}
+        soundEnabled={soundEnabled}
+        onToggleSound={onToggleSound}
+        vibrationEnabled={vibrationEnabled}
+        setVibrationEnabled={setVibrationEnabled}
+        notificationsEnabled={notificationsEnabled}
+        setNotificationsEnabled={setNotificationsEnabled}
+        onRunVerificationSuite={handleRunVerificationSuite}
+        runningVerificationSuite={runningChecks}
+        onForceLogoutSubscribers={handleForceLogoutAllSubscribers}
+        forcingLogoutSubscribers={busyActionId === 'logout-all'}
         onNotify={onNotify}
+        onConfirm={onConfirm}
         onSaved={() => {
           onRefreshAll(true);
         }}
       />
-
-      {/* Admin Device Alert Preferences & Platform Maintenance */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 space-y-3">
-          <div className="flex items-center gap-2.5">
-            <IconBadge icon={Bell} tone="orange" size="sm" />
-            <h3 className="font-display text-sm font-bold text-white">Admin Device Alerts</h3>
-          </div>
-          <div className="space-y-3 pt-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">Audio Alerts</span>
-              <ToggleSwitch
-                checked={soundEnabled}
-                onChange={() => onToggleSound()}
-                label="Audio Alerts"
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">Vibration on Mobile</span>
-              <ToggleSwitch
-                checked={vibrationEnabled}
-                onChange={setVibrationEnabled}
-                label="Vibration Alerts"
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">Browser Notifications</span>
-              <ToggleSwitch
-                checked={notificationsEnabled}
-                onChange={setNotificationsEnabled}
-                label="Browser Notifications"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-5 flex flex-col justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <IconBadge icon={ShieldCheck} tone="navy" size="sm" />
-              <h3 className="font-display text-sm font-bold text-white">Pre-Live Diagnostics &amp; Session Security</h3>
-            </div>
-            <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-              Run pre-live readiness checks or terminate active subscriber sessions. Your Master Trading Control Panel settings stay active 24/7 in the server database even when you log out.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              disabled={runningChecks}
-              onClick={handleRunVerificationSuite}
-              className="min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-semibold text-slate-100 cursor-pointer disabled:opacity-50 transition-colors"
-            >
-              {runningChecks ? 'Running Checks...' : 'Run Pre-Live Checks'}
-            </button>
-            <button
-              type="button"
-              disabled={busyActionId === 'logout-all'}
-              onClick={handleForceLogoutAllSubscribers}
-              className="min-h-[38px] px-3.5 py-2 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-            >
-              <LogOut size={13} />
-              <span>Force Logout All Subscribers</span>
-            </button>
-          </div>
-        </div>
-      </div>
     </div>
   );
 };

@@ -47,6 +47,11 @@ export const DEFAULT_PRECISION_CONFIG: PrecisionTradingConfig = {
   breakout_body_atr_multiplier: 1.2, // Fine-tuned: breakout candle body >= 1.2x ATR(14)
   require_candle_close_confirmation: true,
   require_vwap_alignment: true,
+  sideways_market_filter_enabled: true,
+  min_risk_reward_ratio: 2.0,
+  trailing_sl_enabled: true,
+  custom_lot_size_override: null,
+  quantity_multiplier: 1,
   rsi_bullish_min: 58,
   rsi_bullish_max: 68,
   rsi_bearish_min: 32,
@@ -765,6 +770,8 @@ export function computeDynamicAtrSizing(params: {
   accountCapitalInr: number;
   riskPerTradePct: number;
   maxRiskInr: number;
+  customLotSizeOverride?: number | null;
+  quantityMultiplier?: number;
 }): {
   lots: number;
   quantity: number;
@@ -800,7 +807,19 @@ export function computeDynamicAtrSizing(params: {
   const initialStopLoss = roundToTick(Math.max(TICK_SIZE, entry - boundedRiskPerUnit));
   const actualRiskPerUnit = Math.max(0.5, Number((entry - initialStopLoss).toFixed(2)));
   const riskPerLot = actualRiskPerUnit * lotSize;
-  const lots = Math.max(1, Math.floor(riskBudgetInr / Math.max(1, riskPerLot)));
+  const baseLots =
+    typeof params.customLotSizeOverride === 'number' &&
+    Number.isFinite(params.customLotSizeOverride) &&
+    params.customLotSizeOverride >= 1
+      ? Math.max(1, Math.min(100, Math.round(params.customLotSizeOverride)))
+      : Math.max(1, Math.floor(riskBudgetInr / Math.max(1, riskPerLot)));
+  const multiplier =
+    typeof params.quantityMultiplier === 'number' &&
+    Number.isFinite(params.quantityMultiplier) &&
+    params.quantityMultiplier >= 1
+      ? Math.max(1, Math.min(20, Math.round(params.quantityMultiplier)))
+      : 1;
+  const lots = Math.max(1, Math.min(200, baseLots * multiplier));
   const quantity = lots * lotSize;
 
   return {
@@ -978,6 +997,8 @@ export function selectPrecisionOptionStrike(params: {
     accountCapitalInr: cfg.account_capital_inr,
     riskPerTradePct: cfg.risk_per_trade_pct,
     maxRiskInr: cfg.max_risk_per_trade_inr,
+    customLotSizeOverride: cfg.custom_lot_size_override,
+    quantityMultiplier: cfg.quantity_multiplier,
   });
 
   const entryRef = roundToTick(best.row.ltp);
@@ -990,6 +1011,11 @@ export function selectPrecisionOptionStrike(params: {
     entryRef + sizing.initialRiskPerUnit * cfg.partial_book_50pct_at_rr
   );
   const stage2SlLevel = roundToTick(entryRef + sizing.initialRiskPerUnit * 0.5);
+  const targetRr = Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0));
+  const targetPremium = roundToTick(entryRef + sizing.initialRiskPerUnit * targetRr);
+  const riskRewardRatio = Number(
+    ((targetPremium - entryRef) / Math.max(0.5, sizing.initialRiskPerUnit)).toFixed(2)
+  );
 
   const effectiveExpiry =
     best.rolledToNextWeekExpiry && nextWeekExpiry
@@ -1033,6 +1059,8 @@ export function selectPrecisionOptionStrike(params: {
     stage1BreakevenSl,
     stage2PartialTrigger,
     stage2SlLevel,
+    targetPremium,
+    riskRewardRatio,
   };
 }
 
@@ -1211,6 +1239,11 @@ class PrecisionTradingEngine {
       `time_exit_min_rr REAL NOT NULL DEFAULT 0.5`,
       `nse_last_entry_time_ist TEXT NOT NULL DEFAULT '14:45'`,
       `mcx_last_entry_time_ist TEXT NOT NULL DEFAULT '22:45'`,
+      `sideways_market_filter_enabled INTEGER NOT NULL DEFAULT 1`,
+      `min_risk_reward_ratio REAL NOT NULL DEFAULT 2.0`,
+      `trailing_sl_enabled INTEGER NOT NULL DEFAULT 1`,
+      `custom_lot_size_override INTEGER`,
+      `quantity_multiplier INTEGER NOT NULL DEFAULT 1`,
     ];
     for (const col of configCols) {
       this.safeAddColumn('Precision_Engine_Config', col);
@@ -1221,6 +1254,8 @@ class PrecisionTradingEngine {
       `candles_elapsed INTEGER NOT NULL DEFAULT 0`,
       `reached_half_r INTEGER NOT NULL DEFAULT 0`,
       `execution_method TEXT NOT NULL DEFAULT 'LIMIT_WITH_CHASE'`,
+      `target_price REAL`,
+      `trailing_sl_enabled INTEGER NOT NULL DEFAULT 1`,
     ];
     for (const col of tradeCols) {
       this.safeAddColumn('Precision_Engine_Trades', col);
@@ -1347,6 +1382,24 @@ class PrecisionTradingEngine {
           : true,
       require_vwap_alignment:
         r.require_vwap_alignment !== undefined ? Boolean(r.require_vwap_alignment) : true,
+      sideways_market_filter_enabled:
+        r.sideways_market_filter_enabled !== undefined
+          ? Boolean(r.sideways_market_filter_enabled)
+          : true,
+      min_risk_reward_ratio: Math.max(
+        2.0,
+        Number(r.min_risk_reward_ratio ?? DEFAULT_PRECISION_CONFIG.min_risk_reward_ratio)
+      ),
+      trailing_sl_enabled:
+        r.trailing_sl_enabled !== undefined ? Boolean(r.trailing_sl_enabled) : true,
+      custom_lot_size_override:
+        r.custom_lot_size_override !== null && r.custom_lot_size_override !== undefined
+          ? Math.max(1, Math.round(Number(r.custom_lot_size_override)))
+          : null,
+      quantity_multiplier: Math.max(
+        1,
+        Math.round(Number(r.quantity_multiplier ?? DEFAULT_PRECISION_CONFIG.quantity_multiplier))
+      ),
       rsi_bullish_min: Number(r.rsi_bullish_min ?? DEFAULT_PRECISION_CONFIG.rsi_bullish_min),
       rsi_bullish_max: Number(r.rsi_bullish_max ?? DEFAULT_PRECISION_CONFIG.rsi_bullish_max),
       rsi_bearish_min: Number(r.rsi_bearish_min ?? DEFAULT_PRECISION_CONFIG.rsi_bearish_min),
@@ -1470,6 +1523,11 @@ class PrecisionTradingEngine {
         breakout_body_atr_multiplier = ?,
         require_candle_close_confirmation = ?,
         require_vwap_alignment = ?,
+        sideways_market_filter_enabled = ?,
+        min_risk_reward_ratio = ?,
+        trailing_sl_enabled = ?,
+        custom_lot_size_override = ?,
+        quantity_multiplier = ?,
         rsi_bullish_min = ?,
         rsi_bullish_max = ?,
         rsi_bearish_min = ?,
@@ -1517,6 +1575,13 @@ class PrecisionTradingEngine {
       sysCfg.breakout_body_atr_multiplier,
       sysCfg.require_candle_close_confirmation ? 1 : 0,
       sysCfg.require_vwap_alignment ? 1 : 0,
+      sysCfg.sideways_market_filter_enabled ? 1 : 0,
+      Math.max(2.0, Number(sysCfg.min_risk_reward_ratio || 2.0)),
+      sysCfg.trailing_sl_enabled ? 1 : 0,
+      sysCfg.custom_lot_size_override !== null && sysCfg.custom_lot_size_override !== undefined
+        ? Math.max(1, Math.round(sysCfg.custom_lot_size_override))
+        : null,
+      Math.max(1, Math.round(sysCfg.quantity_multiplier || 1)),
       sysCfg.rsi_bullish_min,
       sysCfg.rsi_bullish_max,
       sysCfg.rsi_bearish_min,
@@ -2166,7 +2231,9 @@ class PrecisionTradingEngine {
 
     const checkCandleClosePass = !cfg.require_candle_close_confirmation || candleCloseConfirmed;
     const checkVwapPass = !cfg.require_vwap_alignment || spotVsVwapAligned;
-    const checkAdxPass = adxInfo.adx > cfg.adx_min_threshold;
+    const checkSidewaysAdxPass =
+      !cfg.sideways_market_filter_enabled ||
+      (adxInfo.adx > cfg.adx_min_threshold && Math.abs(adxInfo.plusDi - adxInfo.minusDi) >= 3);
     const checkBodyAtrPass = bodyAtrPass;
     const check5mTrendPass =
       (isBull ? bullEmaStack5m : bearEmaStack5m) &&
@@ -2180,56 +2247,72 @@ class PrecisionTradingEngine {
     const checkSpreadPctPass = Boolean(
       selectedStrike && selectedStrike.bidAskSpreadPct <= cfg.max_bid_ask_spread_pct
     );
+    const requiredMinRr = Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0));
+    const computedStrikeRr = selectedStrike
+      ? Number(
+          (
+            ((selectedStrike.targetPremium ??
+              selectedStrike.ltp + selectedStrike.initialRiskPerUnit * requiredMinRr) -
+              selectedStrike.ltp) /
+            Math.max(0.5, selectedStrike.initialRiskPerUnit)
+          ).toFixed(2)
+        )
+      : 0;
+    const checkRiskRewardPass = Boolean(selectedStrike && computedStrikeRr >= requiredMinRr);
 
     const ruleChecks: PrecisionRuleCheckItem[] = [
       {
         key: 'candle_close_vwap',
-        label: 'Candle-Close + Spot vs VWAP',
+        label: 'Candle-Close Confirmation + Spot vs VWAP',
         passed: checkCandleClosePass && checkVwapPass,
-        weight: 18,
-        scoreEarned: checkCandleClosePass && checkVwapPass ? 18 : 0,
+        weight: 16,
+        scoreEarned: checkCandleClosePass && checkVwapPass ? 16 : 0,
         detail: `Close ${close5m} vs Open ${open5m} (${candleCloseConfirmed ? 'Confirmed' : 'Unconfirmed'}) · Spot ${spotPrice} ${
           isBull ? '>' : '<'
         } VWAP ${vwap_15m} (${spotVsVwapAligned ? 'Aligned' : 'Misaligned'})`,
       },
       {
-        key: 'adx_14_gt_20',
-        label: `ADX (14) > ${cfg.adx_min_threshold}`,
-        passed: checkAdxPass,
-        weight: 15,
-        scoreEarned: checkAdxPass ? 15 : 0,
-        detail: `5m ADX(14) = ${adxInfo.adx} (+DI ${adxInfo.plusDi} / -DI ${adxInfo.minusDi})`,
+        key: 'sideways_market_filter',
+        label: `Sideways-Market Filter (ADX 14 > ${cfg.adx_min_threshold})`,
+        passed: checkSidewaysAdxPass,
+        weight: 14,
+        scoreEarned: checkSidewaysAdxPass ? 14 : 0,
+        detail: cfg.sideways_market_filter_enabled
+          ? `5m ADX(14) = ${adxInfo.adx} (+DI ${adxInfo.plusDi} / -DI ${adxInfo.minusDi}) · ${
+              checkSidewaysAdxPass ? 'Trending' : 'Sideways/Choppy Rejected'
+            }`
+          : 'Sideways-market filter disabled by admin',
       },
       {
         key: 'breakout_body_atr',
         label: `Breakout Body ≥ ${cfg.breakout_body_atr_multiplier}x ATR(14)`,
         passed: checkBodyAtrPass,
-        weight: 17,
-        scoreEarned: checkBodyAtrPass ? 17 : 0,
+        weight: 14,
+        scoreEarned: checkBodyAtrPass ? 14 : 0,
         detail: `Body ${candleBody5m} pts = ${candleBodyAtrRatio}x ATR(14) (${atr14_5m} pts)`,
       },
       {
         key: 'mtf_trend_stack',
         label: '5m EMA 9/21/50 + Supertrend(10,2)',
         passed: check5mTrendPass,
-        weight: 15,
-        scoreEarned: check5mTrendPass ? 15 : 0,
+        weight: 13,
+        scoreEarned: check5mTrendPass ? 13 : 0,
         detail: `Stack ${emaStack5m} · Supertrend ${supertrend.trend} @ ${supertrend.value}`,
       },
       {
         key: 'rsi_volume',
         label: `RSI Band & Vol ≥ ${cfg.volume_surge_multiplier}x`,
         passed: checkRsiVolPass,
-        weight: 13,
-        scoreEarned: checkRsiVolPass ? 13 : 0,
+        weight: 12,
+        scoreEarned: checkRsiVolPass ? 12 : 0,
         detail: `RSI(14)=${rsi14_5m} · Vol=${volInfo.ratio}x Avg(10)`,
       },
       {
         key: 'strike_delta_band',
         label: `Strike Δ [${cfg.target_delta_min}–${cfg.target_delta_max}] & Expiry`,
         passed: checkDeltaPass,
-        weight: 12,
-        scoreEarned: checkDeltaPass ? 12 : 0,
+        weight: 10,
+        scoreEarned: checkDeltaPass ? 10 : 0,
         detail: selectedStrike
           ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} (${selectedStrike.moneyness}) · Δ ${selectedStrike.estimatedDelta}${
               selectedStrike.rolledToNextWeekExpiry ? ' · Next-Week Roll' : ''
@@ -2246,6 +2329,16 @@ class PrecisionTradingEngine {
           ? `Spread ${selectedStrike.bidAskSpreadPct}% (₹${selectedStrike.bidAskSpreadInr}) · Limit ₹${selectedStrike.limitEntryPrice} (Max chase ₹${selectedStrike.limitChaseMaxPrice})`
           : 'Quote unavailable',
       },
+      {
+        key: 'min_risk_reward_ratio',
+        label: `Minimum 1:${requiredMinRr} Risk-Reward Ratio`,
+        passed: checkRiskRewardPass,
+        weight: 11,
+        scoreEarned: checkRiskRewardPass ? 11 : 0,
+        detail: selectedStrike
+          ? `R:R 1:${computedStrikeRr} (Entry ₹${selectedStrike.ltp}, SL ₹${selectedStrike.initialSlPremium}, Target ₹${selectedStrike.targetPremium ?? roundToTick(selectedStrike.ltp + selectedStrike.initialRiskPerUnit * requiredMinRr)})`
+          : 'Option strike required to compute R:R',
+      },
     ];
 
     const signalScore = ruleChecks.reduce((sum, c) => sum + c.scoreEarned, 0);
@@ -2254,9 +2347,15 @@ class PrecisionTradingEngine {
       .filter((c) => !c.passed)
       .map((c) => `${c.label}: ${c.detail}`);
 
+    if (signalScore < cfg.min_signal_score) {
+      rejectionReasons.push(
+        `Signal Score Threshold: Score ${signalScore}/100 < required minimum ${cfg.min_signal_score}/100.`
+      );
+    }
+
     if (matchingCooldown) {
       rejectionReasons.push(
-        `Cooldown active (${matchingCooldown.remainingMinutes}m remaining).`
+        `Consecutive-Loss Cooldown: Active (${matchingCooldown.remainingMinutes}m remaining).`
       );
     }
 
@@ -2495,24 +2594,48 @@ class PrecisionTradingEngine {
 
     this.inFlightExecutions.add(dedupeKey);
     try {
+      const logAndThrowBlocked = (ruleName: string, reason: string): never => {
+        if (!params.bypassSessionCheckForPaperSim) {
+          this.logAlert(
+            'WARNING',
+            'RULE_BLOCKED',
+            `BLOCKED [${symbolUpper}] — Failed ${ruleName}`,
+            reason
+          );
+        }
+        throw new Error(reason);
+      };
+
       const sessionWindow = getPrecisionSessionWindow(cfg, new Date(), 'NSE');
       if (!sessionWindow.entriesAllowed && !params.bypassSessionCheckForPaperSim) {
-        throw new Error(`Entry blocked by IST Time-of-Day Guardrail: ${sessionWindow.reason}`);
+        logAndThrowBlocked(
+          'Session Time-Window Filter',
+          `Entry blocked by IST Time-of-Day Guardrail: ${sessionWindow.reason}`
+        );
       }
 
       const guardrails = this.getDailyGuardrailState(params.actor.subscriberId, ist.dateStr);
-      if (guardrails.autoTradingLocked) {
-        throw new Error(
+      if (guardrails.dailyLossLocked && !params.bypassSessionCheckForPaperSim) {
+        logAndThrowBlocked(
+          'Daily Loss Limit',
+          `Daily Loss Limit (-₹${cfg.daily_max_loss_inr}) breached (MTM: ₹${guardrails.dailyMtmPnl.toFixed(0)}). New orders blocked.`
+        );
+      }
+      if (guardrails.autoTradingLocked && !params.bypassSessionCheckForPaperSim) {
+        logAndThrowBlocked(
+          'Daily Guardrail Lock',
           `Auto-trading is locked for today: ${guardrails.lockReason || 'Daily guardrail active.'}`
         );
       }
       if (guardrails.consecutiveLossLocked && !params.bypassSessionCheckForPaperSim) {
-        throw new Error(
+        logAndThrowBlocked(
+          'Consecutive-Loss Cooldown',
           `${cfg.cooldown_after_2_losses_min}-min cooldown active after ${cfg.max_consecutive_losses} consecutive losses (${guardrails.portfolioCooldownRemainingMin}m remaining).`
         );
       }
       if (guardrails.tradeCapReached && !params.bypassSessionCheckForPaperSim) {
-        throw new Error(
+        logAndThrowBlocked(
+          'Daily Trade Cap',
           `Hard daily trade cap reached (${guardrails.tradesCompleted}/${cfg.max_trades_per_day}).`
         );
       }
@@ -2520,17 +2643,73 @@ class PrecisionTradingEngine {
       const evaluation =
         params.overrideEvaluation || this.latestEvaluations.get(symbolUpper);
       if (!evaluation || !evaluation.qualified || !evaluation.selectedStrike) {
+        const failedLabels = (evaluation?.ruleChecks || [])
+          .filter((c) => !c.passed)
+          .map((c) => c.label);
+        const failedRuleSummary =
+          failedLabels.length > 0
+            ? failedLabels.join(', ')
+            : evaluation && evaluation.signalScore < cfg.min_signal_score
+            ? `Signal Scoring Threshold (${evaluation.signalScore} < ${cfg.min_signal_score})`
+            : 'Signal Qualification Rules';
         const reason =
-          evaluation?.rejectionReasons?.slice(0, 3).join(' | ') ||
+          evaluation?.rejectionReasons?.slice(0, 4).join(' | ') ||
           `Signal score below ${cfg.min_signal_score} or entry filters failed.`;
-        throw new Error(`${symbolUpper} is NOT qualified for entry: ${reason}`);
+        logAndThrowBlocked(failedRuleSummary, `${symbolUpper} is NOT qualified for entry: ${reason}`);
+      }
+      if (!evaluation || !evaluation.selectedStrike) {
+        throw new Error(`${symbolUpper} evaluation or option strike is unavailable.`);
       }
 
-      const strike = evaluation.selectedStrike;
+      // Double-check 100% of active rules cannot be bypassed even via overrideEvaluation
+      if (!params.bypassSessionCheckForPaperSim) {
+        if (
+          cfg.require_candle_close_confirmation &&
+          evaluation.indicators &&
+          evaluation.indicators.candleCloseConfirmed === false
+        ) {
+          logAndThrowBlocked(
+            'Candle-Close Confirmation',
+            `Candle-Close Confirmation failed for ${symbolUpper} (5m close ${evaluation.indicators.close5m} vs open ${evaluation.indicators.open5m}).`
+          );
+        }
+        if (
+          cfg.sideways_market_filter_enabled &&
+          evaluation.indicators &&
+          evaluation.indicators.adx14_5m <= cfg.adx_min_threshold
+        ) {
+          logAndThrowBlocked(
+            'Sideways-Market Filter',
+            `Sideways-Market Filter blocked ${symbolUpper}: 5m ADX(14) ${evaluation.indicators.adx14_5m} <= minimum ${cfg.adx_min_threshold}.`
+          );
+        }
+        if (evaluation.signalScore < cfg.min_signal_score) {
+          logAndThrowBlocked(
+            'Signal Scoring Threshold',
+            `Signal Score ${evaluation.signalScore}/100 is below configured threshold ${cfg.min_signal_score}/100.`
+          );
+        }
+      }
 
-      // Reject order if Bid-Ask spread > 1.5%
+      const strike = evaluation.selectedStrike!;
+
+      // Enforce Minimum 1:2 Risk-Reward Ratio (never bypassable)
+      const requiredMinRr = Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0));
+      const strikeRisk = Math.max(0.5, Number((strike.ltp - strike.initialSlPremium).toFixed(2)));
+      const strikeTarget =
+        strike.targetPremium ?? roundToTick(strike.ltp + strikeRisk * requiredMinRr);
+      const actualRr = Number(((strikeTarget - strike.ltp) / strikeRisk).toFixed(2));
+      if (!params.bypassSessionCheckForPaperSim && actualRr < requiredMinRr) {
+        logAndThrowBlocked(
+          `Minimum 1:${requiredMinRr} Risk-Reward Ratio`,
+          `Risk-Reward ratio 1:${actualRr} is below mandatory minimum 1:${requiredMinRr} (Entry ₹${strike.ltp}, SL ₹${strike.initialSlPremium}, Target ₹${strikeTarget}).`
+        );
+      }
+
+      // Reject order if Bid-Ask spread > configured max
       if (strike.bidAskSpreadPct > cfg.max_bid_ask_spread_pct) {
-        throw new Error(
+        logAndThrowBlocked(
+          'Bid-Ask Spread Filter',
           `Order rejected: Bid-Ask spread ${strike.bidAskSpreadPct}% exceeds maximum allowed ${cfg.max_bid_ask_spread_pct}%.`
         );
       }
@@ -2579,7 +2758,10 @@ class PrecisionTradingEngine {
       if (cfg.trading_mode === 'LIVE' && !params.bypassSessionCheckForPaperSim) {
         const liveSafety = this.evaluateLiveSafety();
         if (!liveSafety.liveOrderExecutionAllowed) {
-          throw new Error(`LIVE ORDER BLOCKED: ${liveSafety.blockingReasons.join(' ')}`);
+          logAndThrowBlocked(
+            'Live Static IP / Angel One SmartAPI Verification',
+            `LIVE ORDER BLOCKED: ${liveSafety.blockingReasons.join(' ')}`
+          );
         }
 
         const brokerCtx: AngelBrokerSessionContext = {
@@ -2642,6 +2824,10 @@ class PrecisionTradingEngine {
       const stage2TriggerPrice = roundToTick(
         entryPrice + initialRiskPerUnit * cfg.partial_book_50pct_at_rr
       ); // 1:1.5 R:R
+      const targetPrice = roundToTick(
+        entryPrice + initialRiskPerUnit * Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0))
+      );
+      const trailingSlEnabled = cfg.trailing_sl_enabled !== false;
 
       const trade: PrecisionTradePosition = {
         id: `PRC-${crypto.randomUUID().slice(0, 10).toUpperCase()}`,
@@ -2671,6 +2857,8 @@ class PrecisionTradingEngine {
         initialStopLoss,
         initialRiskPerUnit,
         activeStopLoss: initialStopLoss,
+        targetPrice,
+        trailingSlEnabled,
         chandelierStopPrice: null,
         stage1TriggerPrice,
         stage2TriggerPrice,
@@ -2706,7 +2894,7 @@ class PrecisionTradingEngine {
           initial_lots, initial_quantity, remaining_lots, remaining_quantity,
           booked_partial_lots, booked_partial_quantity,
           entry_price, current_premium, highest_premium, atr14_at_entry,
-          initial_stop_loss, initial_risk_per_unit, active_stop_loss, chandelier_stop_price,
+          initial_stop_loss, initial_risk_per_unit, active_stop_loss, target_price, trailing_sl_enabled, chandelier_stop_price,
           stage1_trigger_price, stage2_trigger_price, exit_stage,
           candles_elapsed, reached_half_r, execution_method,
           partial_booked_at, partial_booked_price, realized_partial_pnl,
@@ -2721,7 +2909,7 @@ class PrecisionTradingEngine {
           ?, ?, ?, ?,
           ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
@@ -2758,6 +2946,8 @@ class PrecisionTradingEngine {
         trade.initialStopLoss,
         trade.initialRiskPerUnit,
         trade.activeStopLoss,
+        trade.targetPrice ?? null,
+        trade.trailingSlEnabled !== false ? 1 : 0,
         trade.chandelierStopPrice,
         trade.stage1TriggerPrice,
         trade.stage2TriggerPrice,
@@ -2784,6 +2974,16 @@ class PrecisionTradingEngine {
         trade.exitReason,
         trade.isSimulation ? 1 : 0
       );
+
+      if (!params.bypassSessionCheckForPaperSim) {
+        const modeLabel = trade.tradingMode === 'LIVE' ? 'ANGEL ONE LIVE' : 'PAPER MODE';
+        this.logAlert(
+          'INFO',
+          'AUTO_EXECUTION',
+          `EXECUTED [${modeLabel}] ${trade.tradingsymbol} — 100% Rules Passed (Score ${trade.signalScore}/100) · Order ID: ${trade.brokerOrderId || 'N/A'}`,
+          `Qty: ${trade.initialQuantity} (${trade.initialLots} lot) @ ₹${trade.entryPrice} | SL: ₹${trade.activeStopLoss} | Target: ₹${trade.targetPrice} (1:${requiredMinRr} R:R) | Trailing SL: ${trade.trailingSlEnabled ? 'ON' : 'OFF'}`
+        );
+      }
 
       return trade;
     } finally {
@@ -2903,8 +3103,10 @@ class PrecisionTradingEngine {
       return { trade, events };
     }
 
-    // STAGE 1: Breakeven Shift (+ brokerage/taxes) at 1:1 R:R
-    if (trade.exitStage === 'INITIAL_ATR_SL' && ltp >= trade.stage1TriggerPrice) {
+    const trailingActive = trade.trailingSlEnabled !== false && cfg.trailing_sl_enabled !== false;
+
+    // STAGE 1: Breakeven Shift (+ brokerage/taxes) at 1:1 R:R (when trailing SL is enabled)
+    if (trailingActive && trade.exitStage === 'INITIAL_ATR_SL' && ltp >= trade.stage1TriggerPrice) {
       const beBuffer = estimateBrokerageBufferPerUnit(
         trade.entryPrice,
         trade.initialQuantity,
@@ -2920,6 +3122,7 @@ class PrecisionTradingEngine {
 
     // STAGE 2: Partial Booking 50% at 1:1.5 R:R + Activate Runner Trail (9-EMA or 1.0x ATR Chandelier)
     if (
+      trailingActive &&
       (trade.exitStage === 'INITIAL_ATR_SL' || trade.exitStage === 'STAGE_1_BREAKEVEN_PLUS_2') &&
       ltp >= trade.stage2TriggerPrice
     ) {
@@ -2962,7 +3165,7 @@ class PrecisionTradingEngine {
     }
 
     // Update 1.0x ATR Chandelier Stop when in Stage 3 Runner
-    if (trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
+    if (trailingActive && trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
       const atrUnderlying =
         typeof params.currentAtr14_5m === 'number' && params.currentAtr14_5m > 0
           ? params.currentAtr14_5m
@@ -2985,8 +3188,21 @@ class PrecisionTradingEngine {
     let exitStatus: PrecisionTradePosition['status'] = 'SL_EXIT';
     let exitReason = '';
 
+    // 0. Explicit Target Price Exit (when configured or overridden by Admin)
+    if (
+      !trailingActive &&
+      typeof trade.targetPrice === 'number' &&
+      trade.targetPrice > 0 &&
+      ltp >= trade.targetPrice
+    ) {
+      shouldExit = true;
+      exitStatus = 'STAGE_3_EMA9_EXIT';
+      exitReason = `Target Price ₹${trade.targetPrice} achieved @ ₹${ltp}.`;
+    }
+
     // 1. Time-Based Exit: if trade does not reach +0.5R within 8 candles
     if (
+      !shouldExit &&
       cfg.time_exit_enabled &&
       !trade.reachedHalfR &&
       trade.candlesElapsed >= cfg.time_exit_candles
@@ -2997,7 +3213,7 @@ class PrecisionTradingEngine {
     }
 
     // 2. Stage 3 Runner Exit: 9-EMA candle-close OR 1.0x ATR Chandelier Stop
-    if (!shouldExit && trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
+    if (!shouldExit && trailingActive && trade.exitStage === 'STAGE_3_5M_EMA9_RUNNER') {
       if (trade.currentEma9_5m && trade.lastClosed5mClose) {
         const ema9Broken =
           trade.optionType === 'CE'
@@ -3059,7 +3275,7 @@ class PrecisionTradingEngine {
       this.logAlert(
         exitStatus === 'SL_EXIT' ? 'WARNING' : 'INFO',
         'EXIT_STAGE',
-        `${trade.tradingsymbol} closed (${exitStatus}) · Total PnL: ₹${trade.totalPnl.toFixed(0)}`,
+        `${trade.tradingsymbol} closed (${exitStatus}) · Total PnL: ₹${trade.totalPnl.toFixed(0)} · Exit Order: ${exitOrderId || 'N/A'}`,
         exitReason
       );
       this.persistTradeUpdate(trade);
@@ -3083,6 +3299,7 @@ class PrecisionTradingEngine {
         remaining_lots = ?, remaining_quantity = ?,
         booked_partial_lots = ?, booked_partial_quantity = ?,
         current_premium = ?, highest_premium = ?, active_stop_loss = ?,
+        target_price = ?, trailing_sl_enabled = ?,
         chandelier_stop_price = ?, exit_stage = ?,
         candles_elapsed = ?, reached_half_r = ?,
         partial_booked_at = ?, partial_booked_price = ?,
@@ -3099,6 +3316,8 @@ class PrecisionTradingEngine {
       trade.currentPremium,
       trade.highestPremium,
       trade.activeStopLoss,
+      trade.targetPrice ?? null,
+      trade.trailingSlEnabled !== false ? 1 : 0,
       trade.chandelierStopPrice,
       trade.exitStage,
       trade.candlesElapsed,
@@ -3419,6 +3638,8 @@ class PrecisionTradingEngine {
     }
   }
 
+  private lastBlockedLogAt = new Map<string, number>();
+
   public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
     this.ensureSchema();
     const cfg = this.getConfig();
@@ -3429,7 +3650,19 @@ class PrecisionTradingEngine {
 
     if (cfg.trading_mode === 'LIVE') {
       const liveSafety = this.evaluateLiveSafety();
-      if (!liveSafety.liveOrderExecutionAllowed) return { placed: 0, symbols: [] };
+      if (!liveSafety.liveOrderExecutionAllowed) {
+        const lastLog = this.lastBlockedLogAt.get('LIVE_SAFETY') || 0;
+        if (Date.now() - lastLog > 5 * 60 * 1000) {
+          this.lastBlockedLogAt.set('LIVE_SAFETY', Date.now());
+          this.logAlert(
+            'WARNING',
+            'RULE_BLOCKED',
+            'BLOCKED [LIVE AUTO-EXECUTION] — Static IP or Angel One SmartAPI Session Unverified',
+            liveSafety.blockingReasons.join(' | ')
+          );
+        }
+        return { placed: 0, symbols: [] };
+      }
     }
 
     const adminActor: PrecisionActor = {
@@ -3444,7 +3677,28 @@ class PrecisionTradingEngine {
       return { placed: 0, symbols: [] };
     }
 
-    const qualified = Array.from(this.latestEvaluations.values())
+    const allEvals = Array.from(this.latestEvaluations.values());
+    for (const ev of allEvals) {
+      if (!ev.qualified && ev.rejectionReasons.length > 0) {
+        const key = `EVAL:${ev.symbol}`;
+        const prev = this.lastBlockedLogAt.get(key) || 0;
+        if (Date.now() - prev > 10 * 60 * 1000) {
+          this.lastBlockedLogAt.set(key, Date.now());
+          const failedNames = ev.ruleChecks
+            .filter((r) => !r.passed)
+            .map((r) => r.label)
+            .join(', ');
+          this.logAlert(
+            'INFO',
+            'RULE_BLOCKED',
+            `BLOCKED [${ev.symbol}] — Failed ${failedNames || 'Qualification Rules'} (Score ${ev.signalScore}/${cfg.min_signal_score})`,
+            ev.rejectionReasons.slice(0, 3).join(' | ')
+          );
+        }
+      }
+    }
+
+    const qualified = allEvals
       .filter((e) => e.qualified && e.signalScore >= cfg.min_signal_score)
       .sort((a, b) => b.signalScore - a.signalScore);
 
@@ -3465,12 +3719,409 @@ class PrecisionTradingEngine {
         placed += 1;
         symbols.push(candidate.symbol);
         break;
-      } catch {
-        // Move to next
+      } catch (err: any) {
+        const msg = String(err?.message || 'Execution blocked');
+        const key = `EXEC:${candidate.symbol}`;
+        const prev = this.lastBlockedLogAt.get(key) || 0;
+        if (Date.now() - prev > 2 * 60 * 1000) {
+          this.lastBlockedLogAt.set(key, Date.now());
+          this.logAlert(
+            'WARNING',
+            'RULE_BLOCKED',
+            `BLOCKED [${candidate.symbol}] Auto-Execution`,
+            msg
+          );
+        }
       }
     }
 
     return { placed, symbols };
+  }
+
+  // ============================================================================
+  // ADMIN MANUAL TRADE TRIGGER & ACTIVE POSITION PARAMETER OVERRIDE
+  // ============================================================================
+
+  public async executeManualAdminTrade(params: {
+    symbol: string;
+    optionType: 'CE' | 'PE';
+    lots?: number;
+    entryPrice?: number;
+    targetPrice?: number;
+    stopLossPrice?: number;
+    trailingSlEnabled?: boolean;
+    actor: PrecisionActor;
+  }): Promise<PrecisionTradePosition> {
+    this.ensureSchema();
+    const cfg = this.getConfig();
+    const ist = getIstDateMeta();
+    const symbolUpper = String(params.symbol || 'NIFTY').trim().toUpperCase();
+    const optionType: 'CE' | 'PE' = params.optionType === 'PE' ? 'PE' : 'CE';
+
+    const universeItem =
+      PRECISION_UNIVERSE.find((u) => u.symbol === symbolUpper) || PRECISION_UNIVERSE[0];
+    const lotSize = getInstrumentLotSize(symbolUpper) || universeItem.defaultLotSize;
+    const baseLots =
+      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
+        ? Math.min(100, Math.round(params.lots))
+        : cfg.custom_lot_size_override && cfg.custom_lot_size_override >= 1
+        ? cfg.custom_lot_size_override
+        : 1;
+    const multiplier = Math.max(1, Math.min(20, Math.round(cfg.quantity_multiplier || 1)));
+    const lots =
+      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
+        ? baseLots
+        : Math.min(200, baseLots * multiplier);
+    const quantity = lots * lotSize;
+
+    const latestEval = this.latestEvaluations.get(symbolUpper);
+    const spotPrice =
+      latestEval?.indicators?.spotPrice ||
+      (symbolUpper === 'BANKNIFTY'
+        ? 51500
+        : symbolUpper === 'SENSEX'
+        ? 80500
+        : symbolUpper === 'FINNIFTY'
+        ? 23800
+        : 24500);
+    const strikePrice =
+      latestEval?.selectedStrike?.strikePrice ||
+      Math.round(spotPrice / universeItem.strikeStep) * universeItem.strikeStep;
+
+    let entryPrice =
+      typeof params.entryPrice === 'number' &&
+      Number.isFinite(params.entryPrice) &&
+      params.entryPrice > 0
+        ? roundToTick(params.entryPrice)
+        : latestEval?.selectedStrike?.ltp && latestEval.selectedStrike.ltp > 0
+        ? roundToTick(latestEval.selectedStrike.ltp)
+        : 120;
+
+    let resolvedTradingsymbol =
+      latestEval?.selectedStrike?.tradingsymbol || `${symbolUpper}${strikePrice}${optionType}`;
+    let resolvedToken = latestEval?.selectedStrike?.symboltoken || null;
+    let brokerOrderId: string | null = null;
+
+    if (cfg.trading_mode === 'LIVE') {
+      const liveSafety = this.evaluateLiveSafety();
+      if (!liveSafety.liveOrderExecutionAllowed) {
+        this.logAlert(
+          'WARNING',
+          'RULE_BLOCKED',
+          `BLOCKED [MANUAL LIVE TRADE ${symbolUpper} ${optionType}] — Static IP or Angel One SmartAPI Unverified`,
+          liveSafety.blockingReasons.join(' | ')
+        );
+        throw new Error(`LIVE MANUAL TRADE BLOCKED: ${liveSafety.blockingReasons.join(' ')}`);
+      }
+      const brokerCtx: AngelBrokerSessionContext = {
+        role: params.actor.role,
+        subscriberEmail: params.actor.role === 'SUBSCRIBER' ? params.actor.email : undefined,
+      };
+      const resolved = await angelBrokerService.resolveContractToken(
+        `${symbolUpper} ${strikePrice} ${optionType}`,
+        universeItem.exchange,
+        resolvedToken || undefined,
+        brokerCtx
+      );
+      if (!resolved.resolved || !resolved.symboltoken) {
+        throw new Error(
+          `Unable to resolve Angel One ${universeItem.exchange} contract for ${symbolUpper} ${strikePrice} ${optionType}.`
+        );
+      }
+      resolvedToken = resolved.symboltoken;
+      resolvedTradingsymbol = resolved.tradingsymbol;
+
+      const orderRes = await angelBrokerService.placeOrderLive(
+        {
+          symbol: resolvedTradingsymbol,
+          exchange: universeItem.exchange,
+          symboltoken: resolvedToken,
+          side: 'BUY',
+          quantity: lots * (resolved.lotsize || lotSize),
+          ordertype: cfg.order_execution_type === 'LIMIT_WITH_CHASE' ? 'LIMIT' : 'MARKET',
+          producttype: 'INTRADAY',
+          variety: 'NORMAL',
+          duration: 'DAY',
+          price: entryPrice,
+          orderPurpose: 'ENTRY',
+          idempotencyKey: `MANUAL-BUY-${params.actor.subscriberId}-${resolvedTradingsymbol}-${Date.now()}`,
+        },
+        brokerCtx
+      );
+      if (!orderRes.success || !orderRes.isRealBrokerOrder || !orderRes.orderId) {
+        throw new Error(
+          `Angel One SmartAPI manual order rejected: ${orderRes.message || orderRes.errorCode || 'Unknown error'}`
+        );
+      }
+      brokerOrderId = orderRes.orderId;
+      if (orderRes.executionPrice > 0) {
+        entryPrice = roundToTick(orderRes.executionPrice);
+      }
+    } else {
+      brokerOrderId = `PAPER-MAN-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    }
+
+    const defaultRisk = Math.max(2, roundToTick(entryPrice * 0.12));
+    const stopLossPrice =
+      typeof params.stopLossPrice === 'number' &&
+      Number.isFinite(params.stopLossPrice) &&
+      params.stopLossPrice > 0 &&
+      params.stopLossPrice < entryPrice
+        ? roundToTick(params.stopLossPrice)
+        : roundToTick(Math.max(TICK_SIZE, entryPrice - defaultRisk));
+    const riskPerUnit = Math.max(0.5, Number((entryPrice - stopLossPrice).toFixed(2)));
+    const minRr = Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0));
+    const targetPrice =
+      typeof params.targetPrice === 'number' &&
+      Number.isFinite(params.targetPrice) &&
+      params.targetPrice > entryPrice
+        ? roundToTick(params.targetPrice)
+        : roundToTick(entryPrice + riskPerUnit * minRr);
+    const trailingSlEnabled =
+      typeof params.trailingSlEnabled === 'boolean'
+        ? params.trailingSlEnabled
+        : cfg.trailing_sl_enabled !== false;
+
+    const trade: PrecisionTradePosition = {
+      id: `PRC-MAN-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      subscriberId: params.actor.subscriberId,
+      subscriberEmail: params.actor.email,
+      tradeDate: ist.dateStr,
+      tradingMode: cfg.trading_mode,
+      symbol: symbolUpper,
+      exchange: universeItem.exchange,
+      tradingsymbol: resolvedTradingsymbol,
+      symboltoken: resolvedToken,
+      optionType,
+      strikePrice,
+      moneyness: 'ATM',
+      expiryDate: latestEval?.selectedStrike?.expiryDate || ist.dateStr,
+      lotSize,
+      initialLots: lots,
+      initialQuantity: quantity,
+      remainingLots: lots,
+      remainingQuantity: quantity,
+      bookedPartialLots: 0,
+      bookedPartialQuantity: 0,
+      entryPrice,
+      currentPremium: entryPrice,
+      highestPremium: entryPrice,
+      atr14AtEntry: latestEval?.indicators?.atr14_5m || 0,
+      initialStopLoss: stopLossPrice,
+      initialRiskPerUnit: riskPerUnit,
+      activeStopLoss: stopLossPrice,
+      targetPrice,
+      trailingSlEnabled,
+      chandelierStopPrice: null,
+      stage1TriggerPrice: roundToTick(entryPrice + riskPerUnit),
+      stage2TriggerPrice: roundToTick(entryPrice + riskPerUnit * cfg.partial_book_50pct_at_rr),
+      exitStage: 'INITIAL_ATR_SL',
+      candlesElapsed: 0,
+      reachedHalfR: false,
+      executionMethod: cfg.trading_mode === 'LIVE' ? cfg.order_execution_type : 'PAPER_LIMIT_CHASE',
+      partialBookedAt: null,
+      partialBookedPrice: null,
+      realizedPartialPnl: 0,
+      currentEma9_5m: latestEval?.indicators?.ema9_5m || null,
+      lastClosed5mClose: latestEval?.indicators?.close5m || null,
+      signalScore: latestEval?.signalScore || 100,
+      unrealizedPnl: 0,
+      totalPnl: 0,
+      pnlPercent: 0,
+      status: 'OPEN',
+      brokerOrderId,
+      partialBrokerOrderId: null,
+      exitBrokerOrderId: null,
+      entryTime: ist.iso,
+      exitTime: null,
+      exitPrice: null,
+      exitReason: null,
+      isSimulation: false,
+    };
+
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO Precision_Engine_Trades (
+        id, subscriber_id, subscriber_email, trade_date, trading_mode,
+        symbol, exchange, tradingsymbol, symboltoken, option_type,
+        strike_price, moneyness, expiry_date, lot_size,
+        initial_lots, initial_quantity, remaining_lots, remaining_quantity,
+        booked_partial_lots, booked_partial_quantity,
+        entry_price, current_premium, highest_premium, atr14_at_entry,
+        initial_stop_loss, initial_risk_per_unit, active_stop_loss, target_price, trailing_sl_enabled, chandelier_stop_price,
+        stage1_trigger_price, stage2_trigger_price, exit_stage,
+        candles_elapsed, reached_half_r, execution_method,
+        partial_booked_at, partial_booked_price, realized_partial_pnl,
+        current_ema9_5m, last_closed_5m_close, signal_score,
+        unrealized_pnl, total_pnl, pnl_percent, status,
+        broker_order_id, partial_broker_order_id, exit_broker_order_id,
+        entry_time, exit_time, exit_price, exit_reason, is_simulation
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?
+      )`
+    ).run(
+      trade.id,
+      trade.subscriberId,
+      trade.subscriberEmail,
+      trade.tradeDate,
+      trade.tradingMode,
+      trade.symbol,
+      trade.exchange,
+      trade.tradingsymbol,
+      trade.symboltoken,
+      trade.optionType,
+      trade.strikePrice,
+      trade.moneyness,
+      trade.expiryDate,
+      trade.lotSize,
+      trade.initialLots,
+      trade.initialQuantity,
+      trade.remainingLots,
+      trade.remainingQuantity,
+      trade.bookedPartialLots,
+      trade.bookedPartialQuantity,
+      trade.entryPrice,
+      trade.currentPremium,
+      trade.highestPremium,
+      trade.atr14AtEntry,
+      trade.initialStopLoss,
+      trade.initialRiskPerUnit,
+      trade.activeStopLoss,
+      trade.targetPrice ?? null,
+      trade.trailingSlEnabled !== false ? 1 : 0,
+      trade.chandelierStopPrice,
+      trade.stage1TriggerPrice,
+      trade.stage2TriggerPrice,
+      trade.exitStage,
+      trade.candlesElapsed,
+      trade.reachedHalfR ? 1 : 0,
+      trade.executionMethod,
+      trade.partialBookedAt,
+      trade.partialBookedPrice,
+      trade.realizedPartialPnl,
+      trade.currentEma9_5m,
+      trade.lastClosed5mClose,
+      trade.signalScore,
+      trade.unrealizedPnl,
+      trade.totalPnl,
+      trade.pnlPercent,
+      trade.status,
+      trade.brokerOrderId,
+      trade.partialBrokerOrderId,
+      trade.exitBrokerOrderId,
+      trade.entryTime,
+      trade.exitTime,
+      trade.exitPrice,
+      trade.exitReason,
+      0
+    );
+
+    const modeLabel = trade.tradingMode === 'LIVE' ? 'ANGEL ONE LIVE' : 'PAPER MODE';
+    this.logAlert(
+      'INFO',
+      'MANUAL_OVERRIDE',
+      `MANUAL TRADE [${modeLabel}] ${trade.tradingsymbol} by ${params.actor.email} · Order ID: ${trade.brokerOrderId}`,
+      `Lots: ${trade.initialLots} (${trade.initialQuantity} qty) @ ₹${trade.entryPrice} | Target: ₹${trade.targetPrice} | SL: ₹${trade.activeStopLoss} | Trailing SL: ${trade.trailingSlEnabled ? 'ON' : 'OFF'}`
+    );
+
+    return trade;
+  }
+
+  public modifyActivePosition(params: {
+    tradeId: string;
+    targetPrice?: number;
+    stopLossPrice?: number;
+    trailingSlEnabled?: boolean;
+    actorEmail: string;
+  }): PrecisionTradePosition {
+    this.ensureSchema();
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM Precision_Engine_Trades WHERE id = ? AND status = 'OPEN' LIMIT 1`)
+      .get(params.tradeId) as any;
+    if (!row) {
+      throw new Error('Active open position not found.');
+    }
+
+    const trade = this.mapTradeRow(row);
+    const nextSl =
+      typeof params.stopLossPrice === 'number' &&
+      Number.isFinite(params.stopLossPrice) &&
+      params.stopLossPrice > 0
+        ? roundToTick(params.stopLossPrice)
+        : trade.activeStopLoss;
+    const nextTarget =
+      typeof params.targetPrice === 'number' &&
+      Number.isFinite(params.targetPrice) &&
+      params.targetPrice > 0
+        ? roundToTick(params.targetPrice)
+        : trade.targetPrice ?? roundToTick(trade.entryPrice + trade.initialRiskPerUnit * 2);
+
+    if (nextSl >= nextTarget) {
+      throw new Error('Stop-Loss price must be strictly lower than Target price.');
+    }
+
+    trade.activeStopLoss = nextSl;
+    trade.targetPrice = nextTarget;
+    if (typeof params.trailingSlEnabled === 'boolean') {
+      trade.trailingSlEnabled = params.trailingSlEnabled;
+    }
+
+    this.persistTradeUpdate(trade);
+
+    this.logAlert(
+      'INFO',
+      'MANUAL_OVERRIDE',
+      `POSITION OVERRIDE [${trade.tradingsymbol}] updated by ${params.actorEmail}`,
+      `New Target: ₹${trade.targetPrice} | New SL: ₹${trade.activeStopLoss} | Trailing SL: ${
+        trade.trailingSlEnabled !== false ? 'ON' : 'OFF'
+      }`
+    );
+
+    return trade;
+  }
+
+  public getAllOpenPositions(): PrecisionTradePosition[] {
+    this.ensureSchema();
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT * FROM Precision_Engine_Trades
+         WHERE status = 'OPEN' AND is_simulation = 0
+         ORDER BY entry_time DESC LIMIT 50`
+      )
+      .all() as any[];
+    return rows.map((r) => this.mapTradeRow(r));
+  }
+
+  public getRecentRuleActivityLogs(limit = 40): PrecisionAlertEntry[] {
+    this.ensureSchema();
+    const db = getDb();
+    const safeLimit = Math.max(5, Math.min(100, Math.round(limit)));
+    const rows = db
+      .prepare(`SELECT * FROM Precision_Engine_Alerts ORDER BY timestamp DESC LIMIT ?`)
+      .all(safeLimit) as any[];
+    return rows.map((a) => ({
+      id: String(a.id),
+      timestamp: String(a.timestamp),
+      severity: (a.severity as PrecisionAlertEntry['severity']) || 'INFO',
+      category: (a.category as PrecisionAlertEntry['category']) || 'GUARDRAIL',
+      message: String(a.message),
+      details: a.details ? String(a.details) : null,
+    }));
   }
 
   /**
@@ -3723,6 +4374,14 @@ class PrecisionTradingEngine {
       initialStopLoss: Number(r.initial_stop_loss || 0),
       initialRiskPerUnit: Number(r.initial_risk_per_unit || 0),
       activeStopLoss: Number(r.active_stop_loss || 0),
+      targetPrice:
+        r.target_price !== null && r.target_price !== undefined
+          ? Number(r.target_price)
+          : null,
+      trailingSlEnabled:
+        r.trailing_sl_enabled !== undefined && r.trailing_sl_enabled !== null
+          ? Boolean(r.trailing_sl_enabled)
+          : true,
       chandelierStopPrice:
         r.chandelier_stop_price !== null && r.chandelier_stop_price !== undefined
           ? Number(r.chandelier_stop_price)

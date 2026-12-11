@@ -5304,6 +5304,224 @@ async function startServer() {
   });
 
   // ============================================================================
+  // Manual Trade Execution, Active Position Overrides & Rule Activity Logs
+  // ============================================================================
+  app.get('/api/admin/manual-trade/active-positions', requireAdmin, (_req, res) => {
+    try {
+      const precisionOpen = precisionTradingEngine.getAllOpenPositions().map((p) => ({
+        id: p.id,
+        source: 'precision' as const,
+        symbol: p.symbol,
+        tradingsymbol: p.tradingsymbol,
+        exchange: p.exchange,
+        optionType: p.optionType,
+        side: 'BUY' as const,
+        lots: p.remainingLots || p.initialLots,
+        quantity: p.remainingQuantity || p.initialQuantity,
+        entryPrice: p.entryPrice,
+        currentPrice: p.currentPremium,
+        targetPrice:
+          p.targetPrice ?? Number((p.entryPrice + p.initialRiskPerUnit * 2).toFixed(2)),
+        stopLossPrice: p.activeStopLoss,
+        trailingSlEnabled: p.trailingSlEnabled !== false,
+        pnl: p.totalPnl,
+        pnlPercent: p.pnlPercent,
+        executionMode: p.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        brokerOrderId: p.brokerOrderId,
+        entryTime: p.entryTime,
+      }));
+
+      const algoState = algoEngine.getState();
+      const algoOpen = (algoState.activePositions || []).map((p) => {
+        const isOpt = p.instrumentType === 'ATM_OPTION';
+        return {
+          id: p.id,
+          source: 'algo' as const,
+          symbol: p.symbol,
+          tradingsymbol: p.optionSymbol || p.symbol,
+          exchange: p.exchange || 'NFO',
+          optionType: p.optionType || 'EQ',
+          side: p.side,
+          lots: p.numberOfLots || 1,
+          quantity: p.quantity,
+          entryPrice: isOpt ? p.optionPremium ?? p.entryPrice : p.entryPrice,
+          currentPrice: isOpt ? p.currentOptionPremium ?? p.currentPrice : p.currentPrice,
+          targetPrice: isOpt ? p.premiumTarget ?? p.targetPrice : p.targetPrice,
+          stopLossPrice: isOpt ? p.premiumStopLoss ?? p.stopLossPrice : p.stopLossPrice,
+          trailingSlEnabled: Boolean(algoState.trailingStopLossEnabled),
+          pnl: p.pnl,
+          pnlPercent: p.pnlPercent,
+          executionMode: p.executionMode === 'BROKER_LIVE' ? 'LIVE' : 'PAPER',
+          brokerOrderId: p.brokerOrderId || null,
+          entryTime: p.entryTime,
+        };
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        positions: [...precisionOpen, ...algoOpen],
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load active positions.',
+      });
+    }
+  });
+
+  app.post('/api/admin/manual-trade/execute', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const symbol = String(body.symbol || 'NIFTY').trim().toUpperCase();
+      if (!/^[A-Z0-9_-]{2,20}$/.test(symbol)) {
+        res.status(400).json({ success: false, error: 'Invalid symbol format.' });
+        return;
+      }
+      const optionType: 'CE' | 'PE' = body.optionType === 'PE' ? 'PE' : 'CE';
+      const lots =
+        body.lots !== undefined && body.lots !== '' && body.lots !== null
+          ? Number(body.lots)
+          : undefined;
+      const entryPrice =
+        body.entryPrice !== undefined && body.entryPrice !== '' && body.entryPrice !== null
+          ? Number(body.entryPrice)
+          : undefined;
+      const targetPrice =
+        body.targetPrice !== undefined && body.targetPrice !== '' && body.targetPrice !== null
+          ? Number(body.targetPrice)
+          : undefined;
+      const stopLossPrice =
+        body.stopLossPrice !== undefined && body.stopLossPrice !== '' && body.stopLossPrice !== null
+          ? Number(body.stopLossPrice)
+          : undefined;
+      const trailingSlEnabled =
+        typeof body.trailingSlEnabled === 'boolean' ? body.trailingSlEnabled : undefined;
+
+      const actor = buildSensexActor(admin);
+      const trade = await precisionTradingEngine.executeManualAdminTrade({
+        symbol,
+        optionType,
+        lots,
+        entryPrice,
+        targetPrice,
+        stopLossPrice,
+        trailingSlEnabled,
+        actor,
+      });
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'MANUAL_TRADE_EXECUTED',
+        entityType: 'Precision_Engine_Trades',
+        entityId: trade.id,
+        details: {
+          symbol: trade.symbol,
+          tradingsymbol: trade.tradingsymbol,
+          lots: trade.initialLots,
+          quantity: trade.initialQuantity,
+          entryPrice: trade.entryPrice,
+          targetPrice: trade.targetPrice,
+          stopLossPrice: trade.activeStopLoss,
+          brokerOrderId: trade.brokerOrderId,
+          mode: trade.tradingMode,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        trade,
+        message: `Manual trade placed: ${trade.tradingsymbol} (${trade.initialLots} lots / ${trade.initialQuantity} qty) · Order ID: ${trade.brokerOrderId}`,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to execute manual trade.',
+      });
+    }
+  });
+
+  app.post('/api/admin/manual-trade/modify-position', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const positionId = String(body.positionId || '').trim();
+      const source = body.source === 'algo' ? 'algo' : 'precision';
+      if (!positionId) {
+        res.status(400).json({ success: false, error: 'positionId is required.' });
+        return;
+      }
+      const targetPrice =
+        body.targetPrice !== undefined && body.targetPrice !== '' && body.targetPrice !== null
+          ? Number(body.targetPrice)
+          : undefined;
+      const stopLossPrice =
+        body.stopLossPrice !== undefined && body.stopLossPrice !== '' && body.stopLossPrice !== null
+          ? Number(body.stopLossPrice)
+          : undefined;
+      const trailingSlEnabled =
+        typeof body.trailingSlEnabled === 'boolean' ? body.trailingSlEnabled : undefined;
+
+      const updated =
+        source === 'algo'
+          ? algoEngine.modifyActivePosition({
+              positionId,
+              targetPrice,
+              stopLossPrice,
+              trailingSlEnabled,
+              actorEmail: admin.email,
+            })
+          : precisionTradingEngine.modifyActivePosition({
+              tradeId: positionId,
+              targetPrice,
+              stopLossPrice,
+              trailingSlEnabled,
+              actorEmail: admin.email,
+            });
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email,
+        actorRole: 'ADMIN',
+        action: 'ACTIVE_POSITION_MODIFIED',
+        entityType: source === 'algo' ? 'Algo_Position' : 'Precision_Engine_Trades',
+        entityId: positionId,
+        details: { targetPrice, stopLossPrice, trailingSlEnabled },
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        position: updated,
+        message: 'Active position parameters (Target / SL / Trailing SL) updated immediately.',
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to modify active position.',
+      });
+    }
+  });
+
+  app.get('/api/admin/rule-activity-logs', requireAdmin, (req, res) => {
+    try {
+      const limit = Math.max(5, Math.min(100, Number(req.query.limit || 40)));
+      const logs = precisionTradingEngine.getRecentRuleActivityLogs(limit);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, logs });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load rule activity logs.',
+      });
+    }
+  });
+
+  // ============================================================================
   // Admin Console Upgraded Precision Auto-Trading Ruleset Config (/api/admin/precision-engine/*)
   // ============================================================================
   app.get('/api/admin/precision-engine/config', requireAdmin, async (req, res) => {

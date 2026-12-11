@@ -28,6 +28,8 @@ import {
   NetworkProfile,
   SESSION_TERMINATED_EVENT,
   subscribeAdminEvents,
+  DEFAULT_AUTO_REFRESH_SEC,
+  AUTO_REFRESH_UPDATED_EVENT,
 } from './utils/authClient';
 import { useSubscriptionCountdown } from './utils/subscriptionCountdown';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
@@ -139,6 +141,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
+  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(DEFAULT_AUTO_REFRESH_SEC);
   const [activeTab, setActiveTabState] = useState<AppTab>(() => {
     if (typeof window !== 'undefined') {
       const param = new URLSearchParams(window.location.search).get('tab');
@@ -589,13 +592,47 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     fetchMarketData(false);
   }, [hasFullAccess, hasAcceptedDisclaimer, authSession?.subscriberId, authSession?.sessionId, fetchMarketData]);
 
-  // Adaptive 2G/3G/4G/5G visibility- and connectivity-aware live market polling
+  // Hydrate centralized auto-refresh interval (default 10s) from backend config & listen for live Settings updates
+  useEffect(() => {
+    if (!hasFullAccess) return;
+    let active = true;
+    authFetch('/api/system-trading-config')
+      .then((res) => (res.ok ? safeJsonResponse(res) : null))
+      .then((json) => {
+        if (!active || !json) return;
+        const sec = Number(json?.config?.auto_refresh_interval_sec);
+        if (Number.isFinite(sec) && sec >= 5 && sec <= 60) {
+          setAutoRefreshSec(Math.round(sec));
+        }
+      })
+      .catch(() => {
+        // Keep default 10s interval
+      });
+
+    const onIntervalUpdate = (evt: Event) => {
+      const custom = evt as CustomEvent<{ intervalSec?: number }>;
+      const sec = Number(custom.detail?.intervalSec);
+      if (Number.isFinite(sec) && sec >= 5 && sec <= 60) {
+        setAutoRefreshSec(Math.round(sec));
+      }
+    };
+    window.addEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
+    return () => {
+      active = false;
+      window.removeEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
+    };
+  }, [hasFullAccess]);
+
+  // Adaptive visibility- and connectivity-aware live market polling (10s default)
   useEffect(() => {
     if (!hasFullAccess || !hasAcceptedDisclaimer) return;
     if (activeTab === 'subscriptions' || activeTab === 'my-subscription') return;
     if (!networkProfile.isOnline) return;
 
-    const pollMs = networkProfile.recommendedPollMs;
+    const configuredMs = Math.max(5_000, Math.min(60_000, (autoRefreshSec || DEFAULT_AUTO_REFRESH_SEC) * 1000));
+    const pollMs = networkProfile.isSlow
+      ? Math.max(configuredMs, networkProfile.recommendedPollMs)
+      : configuredMs;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine !== false) {
         fetchMarketData(false);
@@ -623,7 +660,9 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
     hasAcceptedDisclaimer,
     activeTab,
     networkProfile.isOnline,
+    networkProfile.isSlow,
     networkProfile.recommendedPollMs,
+    autoRefreshSec,
     fetchMarketData,
   ]);
 
@@ -1322,6 +1361,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
         authSession={authSession}
         scannerState={scannerState}
         isRefreshing={isRefreshing}
+        autoRefreshSec={autoRefreshSec}
         onRefreshMarket={fetchMarketData}
         onPendingCountChange={setPendingSubscriptionsCount}
         soundEnabled={soundEnabled}

@@ -3,9 +3,17 @@ import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'subscriptions.db');
+const DATA_DIR = process.env.PROFITBULL_DATA_DIR
+  ? path.resolve(process.env.PROFITBULL_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.join(DATA_DIR, 'subscriptions.db');
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'server', 'migrations');
+
+export function getDatabasePath(): string {
+  return DB_PATH;
+}
 
 export const DEFAULT_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com').trim().toLowerCase();
 const DEFAULT_ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || 'Vinod@11130107';

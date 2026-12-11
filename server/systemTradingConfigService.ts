@@ -17,6 +17,8 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   // 1. Entry & Filters
   require_candle_close_confirmation: true,
   require_vwap_alignment: true,
+  sideways_market_filter_enabled: true,
+  min_risk_reward_ratio: 2.0,
   adx_period: 14,
   adx_min_threshold: 20,
   breakout_body_atr_multiplier: 1.2,
@@ -83,6 +85,14 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   drawdown_mode_enabled: false,
   drawdown_trade_count: 5,
   drawdown_lot_size: 1,
+  custom_lot_size_override: null,
+  quantity_multiplier: 1,
+
+  // 5. System & Polling Preferences
+  auto_refresh_interval_sec: 10,
+  notifications_audio_enabled: true,
+  notifications_vibration_enabled: true,
+  notifications_browser_enabled: false,
 
   // Metadata
   version: 1,
@@ -213,6 +223,16 @@ class SystemTradingConfigService {
         base.require_candle_close_confirmation
       ),
       require_vwap_alignment: sanitizeBool(patch.require_vwap_alignment, base.require_vwap_alignment),
+      sideways_market_filter_enabled: sanitizeBool(
+        patch.sideways_market_filter_enabled,
+        base.sideways_market_filter_enabled
+      ),
+      min_risk_reward_ratio: clampNum(
+        patch.min_risk_reward_ratio,
+        2.0,
+        10.0,
+        Math.max(2.0, base.min_risk_reward_ratio)
+      ),
       adx_period: clampNum(patch.adx_period, 7, 30, base.adx_period, true),
       adx_min_threshold: clampNum(patch.adx_min_threshold, 10, 45, base.adx_min_threshold),
       breakout_body_atr_multiplier: clampNum(
@@ -373,6 +393,40 @@ class SystemTradingConfigService {
         true
       ),
       drawdown_lot_size: clampNum(patch.drawdown_lot_size, 1, 100, base.drawdown_lot_size, true),
+      custom_lot_size_override:
+        patch.custom_lot_size_override === null || patch.custom_lot_size_override === '' as any
+          ? null
+          : patch.custom_lot_size_override !== undefined
+          ? clampNum(patch.custom_lot_size_override, 1, 100, 1, true)
+          : base.custom_lot_size_override,
+      quantity_multiplier: clampNum(
+        patch.quantity_multiplier,
+        1,
+        20,
+        base.quantity_multiplier || 1,
+        true
+      ),
+
+      // 5. System & Polling Preferences
+      auto_refresh_interval_sec: clampNum(
+        patch.auto_refresh_interval_sec,
+        5,
+        60,
+        base.auto_refresh_interval_sec || 10,
+        true
+      ),
+      notifications_audio_enabled: sanitizeBool(
+        patch.notifications_audio_enabled,
+        base.notifications_audio_enabled
+      ),
+      notifications_vibration_enabled: sanitizeBool(
+        patch.notifications_vibration_enabled,
+        base.notifications_vibration_enabled
+      ),
+      notifications_browser_enabled: sanitizeBool(
+        patch.notifications_browser_enabled,
+        base.notifications_browser_enabled
+      ),
 
       version: meta.version,
       updatedBy: meta.updatedBy,
@@ -436,11 +490,18 @@ class SystemTradingConfigService {
 
     // 2. Sync F&O Trading Engine
     try {
+      const effectiveFixedLots =
+        cfg.custom_lot_size_override !== null && cfg.custom_lot_size_override >= 1
+          ? Math.max(1, Math.round(cfg.custom_lot_size_override * (cfg.quantity_multiplier || 1)))
+          : Math.max(1, Math.round(cfg.quantity_multiplier || 1));
+
       foTradingEngine.updateStrategyConfig(
         {
           isAutoEnabled: cfg.auto_trading_enabled,
           scannerEnabled: cfg.scanner_enabled,
           trailingSlEnabled: cfg.trailing_sl_enabled,
+          riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
+          fixedLots: effectiveFixedLots,
           riskAmountPerTradeInr: cfg.max_risk_per_trade_inr,
           dailyLossLimitInr: cfg.daily_max_loss_inr,
           dailyProfitTargetInr: dailyProfitTriggerInr,
