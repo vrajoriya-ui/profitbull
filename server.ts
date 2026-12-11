@@ -28,9 +28,6 @@ import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
-import { systemConfigVaultService } from './server/systemConfigVaultService.ts';
-import { angelAutoSessionManager } from './server/angelAutoSessionManager.ts';
-import { unattendedMarketScheduler } from './server/unattendedMarketScheduler.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
@@ -294,35 +291,6 @@ async function startServer() {
       engine: 'NSE Smart Intraday Scanner v2.4',
       autonomousTrading: autonomousTradingDaemon.getPublicHealthSummary(),
     });
-  });
-
-  // Public non-secret operational state hydration (loads on every page mount even when logged out)
-  app.get('/api/config/public', async (_req, res) => {
-    try {
-      const summary = systemConfigVaultService.getPublicHydrationSummary();
-      const tradingMode = await tradingModeService.getStatus({ forceIpProbe: false });
-      const scheduler = unattendedMarketScheduler.getStatus();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        success: true,
-        auto_algo_enabled: summary.auto_algo_enabled,
-        static_ip_verified: summary.static_ip_verified,
-        verified_at: summary.verified_at,
-        broker_session_active: summary.broker_session_active,
-        tradingMode: tradingMode.tradingMode,
-        version: summary.version,
-        updatedAt: summary.updatedAt,
-        schedulerRunning: scheduler.running,
-        isNseSessionActive: scheduler.isNseSessionActive,
-        isMcxSessionActive: scheduler.isMcxSessionActive,
-        istTime: scheduler.istTime,
-      });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to hydrate public system configuration.',
-      });
-    }
   });
 
   // Google Cloud Scheduler 24/7 Heartbeat & Automatic Recovery Endpoint (No user login session required)
@@ -5266,179 +5234,19 @@ async function startServer() {
   });
 
   // ============================================================================
-  // Master Trading Control Panel & Persistent Vault API (/api/admin/config & /api/admin/system-trading-config)
-  // Stored permanently in SQLite `system_config` & `system_trading_config` tables; survives logout & restarts.
+  // Master Trading Control Panel — Persistent System Trading Config (/api/admin/system-trading-config)
+  // Stored in SQLite system_trading_config table; survives restarts & admin login/logout.
   // ============================================================================
-  const buildUnifiedAdminConfigPayload = async () => {
-    const unified = systemConfigVaultService.getUnifiedAdminConfig();
-    const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
-    const schedulerStatus = unattendedMarketScheduler.getStatus();
-    return {
-      success: true,
-      config: unified.config,
-      auto_algo_enabled: unified.auto_algo_enabled,
-      brokerVault: unified.brokerVault,
-      static_ip_verified: unified.static_ip_verified,
-      verified_at: unified.verified_at,
-      version: unified.version,
-      updatedBy: unified.updatedBy,
-      updatedAt: unified.updatedAt,
-      schedulerStatus,
-      globalTradingModeStatus,
-    };
-  };
-
-  app.get('/api/admin/config', requireAdmin, async (_req, res) => {
+  app.get('/api/admin/system-trading-config', requireAdmin, async (_req, res) => {
     try {
-      const payload = await buildUnifiedAdminConfigPayload();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(payload);
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to load persistent system configuration.',
-      });
-    }
-  });
-
-  app.post('/api/admin/config', requireAdmin, async (req, res) => {
-    try {
-      const admin = (req as any).authSession;
-      const body = req.body && typeof req.body === 'object' ? req.body : {};
-
-      // Separate strategy config fields from optional Broker & Static IP Vault fields
-      const { brokerVault, auto_algo_enabled, ...strategyPatch } = body;
-
-      if (typeof auto_algo_enabled === 'boolean' && strategyPatch.auto_trading_enabled === undefined) {
-        strategyPatch.auto_trading_enabled = auto_algo_enabled;
-      }
-
-      const updatedConfig = systemTradingConfigService.saveAndApplyAll(strategyPatch, admin.email);
-      systemConfigVaultService.syncStrategyConfigSnapshot(updatedConfig, admin.email);
-
-      const resolvedAutoAlgo =
-        typeof auto_algo_enabled === 'boolean'
-          ? auto_algo_enabled
-          : updatedConfig.auto_trading_enabled;
-      systemConfigVaultService.setAutoAlgoEnabled(resolvedAutoAlgo, admin.email);
-
-      try {
-        if (resolvedAutoAlgo) {
-          autonomousTradingDaemon.enable(admin.email);
-        } else {
-          autonomousTradingDaemon.disable(admin.email);
-        }
-      } catch {
-        // Non-fatal daemon state sync
-      }
-
-      let vaultUpdated = false;
-      if (brokerVault && typeof brokerVault === 'object') {
-        systemConfigVaultService.saveVaultCredentials(brokerVault, admin.email);
-        angelAutoSessionManager.bootstrapFromDatabase();
-        vaultUpdated = true;
-      }
-
-      const publicVault = systemConfigVaultService.getPublicVault();
-      subscriptionService.logAudit({
-        actorEmail: admin.email,
-        actorRole: 'ADMIN',
-        action: 'SYSTEM_CONFIG_UPDATED',
-        entityType: 'System_Config',
-        entityId: 'global',
-        details: {
-          version: updatedConfig.version,
-          auto_algo_enabled: resolvedAutoAlgo,
-          vaultUpdated,
-          static_ip_verified: publicVault.staticIpVerified,
-          verified_static_ipv4: publicVault.verifiedStaticIpv4 || null,
-          adx_min_threshold: updatedConfig.adx_min_threshold,
-          breakout_body_atr_multiplier: updatedConfig.breakout_body_atr_multiplier,
-          max_bid_ask_spread_pct: updatedConfig.max_bid_ask_spread_pct,
-          initial_sl_atr_multiplier: updatedConfig.initial_sl_atr_multiplier,
-          partial_book_rr: updatedConfig.partial_book_rr,
-          risk_per_trade_pct: updatedConfig.risk_per_trade_pct,
-          daily_max_loss_inr: updatedConfig.daily_max_loss_inr,
-          drawdown_mode_enabled: updatedConfig.drawdown_mode_enabled,
-        },
-        ipAddress: req.ip,
-      });
-
-      const payload = await buildUnifiedAdminConfigPayload();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ...payload,
-        message: vaultUpdated
-          ? 'All trading rules and Broker & Static IP Vault credentials saved permanently to database.'
-          : 'All trading rules saved permanently to database and applied across Paper & Live engines.',
-      });
-    } catch (err: any) {
-      res.status(400).json({
-        success: false,
-        error: err?.message || 'Failed to save system configuration.',
-      });
-    }
-  });
-
-  // Trigger on-demand TOTP Auto-Login from stored Broker & Static IP Vault
-  app.post('/api/admin/broker-vault/auto-login', requireAdmin, async (req, res) => {
-    try {
-      const admin = (req as any).authSession;
-      const result = await angelAutoSessionManager.autoLoginFromVault(`ADMIN_MANUAL:${admin.email}`);
-      subscriptionService.logAudit({
-        actorEmail: admin.email,
-        actorRole: 'ADMIN',
-        action: result.success ? 'BROKER_VAULT_AUTO_LOGIN_SUCCESS' : 'BROKER_VAULT_AUTO_LOGIN_FAILED',
-        entityType: 'System_Config',
-        entityId: 'global',
-        details: {
-          clientId: result.clientId,
-          reason: result.reason,
-          message: result.message,
-        },
-        ipAddress: req.ip,
-      });
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(result.success ? 200 : 400).json({
-        success: result.success,
-        message: result.message,
-        clientId: result.clientId,
-        sessionUpdatedAt: result.sessionUpdatedAt,
-        brokerVault: result.vault,
-        schedulerStatus: unattendedMarketScheduler.getStatus(),
-      });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Auto-Session Manager login attempt failed.',
-      });
-    }
-  });
-
-  // Canonical Persistent Subscribers Lifecycle Table inspection endpoint (Admin-only)
-  app.get('/api/admin/subscribers/lifecycle', requireAdmin, (_req, res) => {
-    try {
-      const subscribers = subscriptionService.getPersistentSubscribersList();
+      const config = systemTradingConfigService.getConfig();
+      const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        subscribers,
-        count: subscribers.length,
+        config,
+        globalTradingModeStatus,
       });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to load persistent subscriber lifecycle records.',
-      });
-    }
-  });
-
-  // Backward-compatible alias routes for /api/admin/system-trading-config
-  app.get('/api/admin/system-trading-config', requireAdmin, async (_req, res) => {
-    try {
-      const payload = await buildUnifiedAdminConfigPayload();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(payload);
     } catch (err: any) {
       res.status(500).json({
         success: false,
@@ -5451,16 +5259,7 @@ async function startServer() {
     try {
       const admin = (req as any).authSession;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const { brokerVault, auto_algo_enabled, ...strategyPatch } = body;
-      if (typeof auto_algo_enabled === 'boolean' && strategyPatch.auto_trading_enabled === undefined) {
-        strategyPatch.auto_trading_enabled = auto_algo_enabled;
-      }
-      const updatedConfig = systemTradingConfigService.saveAndApplyAll(strategyPatch, admin.email);
-      systemConfigVaultService.syncStrategyConfigSnapshot(updatedConfig, admin.email);
-      if (brokerVault && typeof brokerVault === 'object') {
-        systemConfigVaultService.saveVaultCredentials(brokerVault, admin.email);
-        angelAutoSessionManager.bootstrapFromDatabase();
-      }
+      const updatedConfig = systemTradingConfigService.saveAndApplyAll(body, admin.email);
 
       subscriptionService.logAudit({
         actorEmail: admin.email,
@@ -5488,10 +5287,12 @@ async function startServer() {
         ipAddress: req.ip,
       });
 
-      const payload = await buildUnifiedAdminConfigPayload();
+      const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        ...payload,
+        success: true,
+        config: updatedConfig,
+        globalTradingModeStatus,
         message: 'All settings saved to database and applied across Paper & Live engines.',
       });
     } catch (err: any) {
@@ -6013,18 +5814,14 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 NSE Smart Intraday Scanner Server running on http://0.0.0.0:${PORT}`);
-    // Synchronize all trading modules to the single centralized Global Trading Mode and persisted System Config on boot
+    // Synchronize all trading modules to the single centralized Global Trading Mode and persisted System Trading Config on boot
     tradingModeService.syncAllEngines('system-boot');
     drawdownTradeSettingsService.ensureSchema();
     systemTradingConfigService.bootstrapAndSyncAllEngines('system-boot');
-    systemConfigVaultService.ensureSchema();
-    angelAutoSessionManager.bootstrapFromDatabase();
-    subscriptionService.ensurePersistentSubscribersTableAndSync();
     sensexOptionsEngine.startBackgroundScheduler();
     highVolumeOptionsEngine.startBackgroundScheduler();
     precisionTradingEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
-    unattendedMarketScheduler.start();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;

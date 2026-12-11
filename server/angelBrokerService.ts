@@ -693,10 +693,6 @@ export class AngelBrokerService {
   private staticIpVerificationStatus: StaticIpVerificationStatus = 'PENDING';
   private ipMismatchErrorDetails: string | null = null;
   private ipCircuitBreakerTripped = false;
-  private vaultStaticIpVerified = false;
-  private vaultStaticIp: string | null = null;
-  private vaultStaticIpVerifiedAt: string | null = null;
-  private vaultAutoLoginCallback: ((reason: string) => Promise<boolean>) | null = null;
   private staticIpMonitorTimer: NodeJS.Timeout | null = null;
   private readonly STATIC_IP_MONITOR_INTERVAL_MS = 60_000; // Periodic 1-minute static outbound IP watchdog
 
@@ -1841,71 +1837,8 @@ export class AngelBrokerService {
     return this.getRegisteredPrimaryIp() || '127.0.0.1';
   }
 
-  public setVaultAutoLoginCallback(cb: (reason: string) => Promise<boolean>): void {
-    this.vaultAutoLoginCallback = cb;
-  }
-
-  public hydrateFromVault(vault: {
-    clientId: string;
-    apiKey: string;
-    mpin: string;
-    totpSecret: string;
-    verifiedStaticIpv4: string;
-    staticIpVerified: boolean;
-    verifiedAt: string | null;
-    jwtToken: string | null;
-    refreshToken: string | null;
-    feedToken: string | null;
-    sessionUpdatedAt: string | null;
-  }): void {
-    if (vault.clientId) this.clientCode = vault.clientId.trim().toUpperCase();
-    if (vault.apiKey) this.apiKey = vault.apiKey.trim();
-    if (vault.mpin) this.mpin = vault.mpin.trim();
-    if (vault.totpSecret) this.totpSecret = vault.totpSecret.trim();
-
-    if (vault.verifiedStaticIpv4 && this.isValidIpv4(vault.verifiedStaticIpv4)) {
-      this.persistedPrimaryIp = vault.verifiedStaticIpv4;
-      this.vaultStaticIp = vault.verifiedStaticIpv4;
-      if (!this.approvedOutboundIps.includes(vault.verifiedStaticIpv4)) {
-        this.approvedOutboundIps = [vault.verifiedStaticIpv4, ...this.approvedOutboundIps];
-      }
-      if (vault.staticIpVerified) {
-        this.vaultStaticIpVerified = true;
-        this.vaultStaticIpVerifiedAt = vault.verifiedAt || new Date().toISOString();
-        this.staticIpVerificationStatus = 'VERIFIED';
-        this.ipCircuitBreakerTripped = false;
-        this.ipMismatchErrorDetails = null;
-        if (!this.detectedPublicIp) {
-          this.detectedPublicIp = vault.verifiedStaticIpv4;
-        }
-      }
-    }
-
-    if (
-      vault.jwtToken &&
-      vault.jwtToken.length > 20 &&
-      !vault.jwtToken.startsWith('mock-token-') &&
-      !vault.jwtToken.startsWith('live-jwt-token-')
-    ) {
-      this.jwtToken = vault.jwtToken;
-      this.refreshToken = vault.refreshToken || this.refreshToken;
-      this.feedToken = vault.feedToken || this.feedToken;
-      this.isConnected = true;
-      this.isRealSessionAuthenticated = true;
-      this.lastAuthError = null;
-      this.lastLoginTime = vault.sessionUpdatedAt || this.lastLoginTime || new Date().toISOString();
-      this.lastSuccessfulApiConnectionAt = Date.now();
-      this.accountName = this.clientCode
-        ? `Angel One (${this.clientCode})`
-        : 'Angel One SmartAPI';
-    }
-  }
-
   public isStaticIpVerified(): boolean {
     if (this.ipCircuitBreakerTripped) return false;
-    if (this.vaultStaticIpVerified && this.vaultStaticIp && this.isValidIpv4(this.vaultStaticIp)) {
-      return true;
-    }
     const reserved = this.getReservedStaticIpInfo().ip;
     if (!reserved) return false;
     return Boolean(
@@ -3749,7 +3682,7 @@ export class AngelBrokerService {
       return result;
     }
 
-    // Auto-recover expired JWT session (HTTP 401 / AG8001 / AG8002 / AB1010 / Invalid Token)
+    // Auto-recover expired JWT session
     if (
       result.status === 401 ||
       errCode === 'AG8001' ||
@@ -3761,11 +3694,6 @@ export class AngelBrokerService {
       if (!refreshed && ctx?.role === 'SUBSCRIBER' && ctx.subscriberEmail) {
         this.clearSubscriberSession(ctx.subscriberEmail);
         refreshed = await this.ensureSubscriberSessionLive(ctx.subscriberEmail);
-      }
-      if (!refreshed && ctx?.role !== 'SUBSCRIBER' && this.vaultAutoLoginCallback) {
-        refreshed = await this.vaultAutoLoginCallback(
-          errCode ? `AUTO_RECOVERY_${errCode}` : 'AUTO_RECOVERY_INVALID_TOKEN'
-        ).catch(() => false);
       }
       if (refreshed) {
         auth = this.resolveActiveSessionAuth(ctx);

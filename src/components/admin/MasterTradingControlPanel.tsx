@@ -5,9 +5,7 @@ import {
   Clock,
   Crosshair,
   Database,
-  KeyRound,
   Link2,
-  Lock,
   Network,
   RefreshCw,
   RotateCcw,
@@ -18,21 +16,17 @@ import {
   TrendingDown,
   TrendingUp,
   X,
-  Zap,
 } from 'lucide-react';
 import {
-  BrokerStaticIpVaultInput,
-  BrokerStaticIpVaultPublic,
   GlobalTradingMode,
   GlobalTradingModeStatus,
   SystemTradingConfig,
-  UnattendedSchedulerStatus,
 } from '../../types/scanner';
 import { authFetch, safeJsonResponse } from '../../utils/authClient';
 import { TradingModeBadge } from '../TradingModeBadge';
 import { ToggleSwitch, formatDateTimeShort } from './AdminConsoleShared';
 
-export type MasterControlTab = 'entry' | 'strike' | 'exits' | 'risk' | 'vault';
+export type MasterControlTab = 'entry' | 'strike' | 'exits' | 'risk';
 
 interface MasterTradingControlPanelProps {
   isModal?: boolean;
@@ -56,7 +50,6 @@ const TABS: Array<{ id: MasterControlTab; label: string; icon: React.ComponentTy
   { id: 'strike', label: 'Strike & Execution', icon: Crosshair },
   { id: 'exits', label: 'Exits & Trailing', icon: TrendingUp },
   { id: 'risk', label: 'Risk & Capital', icon: ShieldAlert },
-  { id: 'vault', label: 'Broker & Static IP Vault', icon: KeyRound },
 ];
 
 export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps> = ({
@@ -82,17 +75,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [saving, setSaving] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
-  const [brokerVault, setBrokerVault] = useState<BrokerStaticIpVaultPublic | null>(null);
-  const [schedulerStatus, setSchedulerStatus] = useState<UnattendedSchedulerStatus | null>(null);
-  const [vaultDraft, setVaultDraft] = useState<BrokerStaticIpVaultInput>({
-    clientId: '',
-    apiKey: '',
-    mpin: '',
-    totpSecret: '',
-    verifiedStaticIpv4: '',
-    markStaticIpVerified: true,
-  });
-  const [runningAutoLogin, setRunningAutoLogin] = useState(false);
 
   // Standalone mode fallback when opened as modal outside System Settings
   const [internalModeStatus, setInternalModeStatus] = useState<GlobalTradingModeStatus | null>(null);
@@ -108,28 +90,13 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLoading(true);
     setLocalError(null);
     try {
-      const res = await authFetch('/api/admin/config');
+      const res = await authFetch('/api/admin/system-trading-config');
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success || !json.config) {
         throw new Error(json?.error || 'Failed to load Master Trading Control Panel.');
       }
       setSavedConfig(json.config);
       setDraft(json.config);
-      if (json.brokerVault) {
-        setBrokerVault(json.brokerVault);
-        setVaultDraft((prev) => ({
-          ...prev,
-          clientId: json.brokerVault.clientId || '',
-          verifiedStaticIpv4: json.brokerVault.verifiedStaticIpv4 || '',
-          apiKey: '',
-          mpin: '',
-          totpSecret: '',
-          markStaticIpVerified: true,
-        }));
-      }
-      if (json.schedulerStatus) {
-        setSchedulerStatus(json.schedulerStatus);
-      }
       if (json.globalTradingModeStatus) {
         setInternalModeStatus(json.globalTradingModeStatus);
       }
@@ -160,29 +127,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isModal, onClose]);
 
-  const hasUnsavedVaultChanges = useMemo(() => {
-    if (!brokerVault) {
-      return Boolean(
-        vaultDraft.clientId?.trim() ||
-          vaultDraft.apiKey?.trim() ||
-          vaultDraft.mpin?.trim() ||
-          vaultDraft.totpSecret?.trim() ||
-          vaultDraft.verifiedStaticIpv4?.trim()
-      );
-    }
-    return Boolean(
-      (vaultDraft.clientId || '').trim().toUpperCase() !== (brokerVault.clientId || '').trim().toUpperCase() ||
-        (vaultDraft.verifiedStaticIpv4 || '').trim() !== (brokerVault.verifiedStaticIpv4 || '').trim() ||
-        Boolean(vaultDraft.apiKey?.trim()) ||
-        Boolean(vaultDraft.mpin?.trim()) ||
-        Boolean(vaultDraft.totpSecret?.trim())
-    );
-  }, [brokerVault, vaultDraft]);
-
   const hasUnsavedChanges = useMemo(() => {
-    if (!savedConfig || !draft) return hasUnsavedVaultChanges;
-    return JSON.stringify(savedConfig) !== JSON.stringify(draft) || hasUnsavedVaultChanges;
-  }, [savedConfig, draft, hasUnsavedVaultChanges]);
+    if (!savedConfig || !draft) return false;
+    return JSON.stringify(savedConfig) !== JSON.stringify(draft);
+  }, [savedConfig, draft]);
 
   const updateField = <K extends keyof SystemTradingConfig>(
     key: K,
@@ -245,25 +193,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLocalError(null);
     setLocalSuccess(null);
     try {
-      const payload: Record<string, unknown> = {
-        ...draft,
-        auto_algo_enabled: draft.auto_trading_enabled,
-      };
-      if (hasUnsavedVaultChanges) {
-        payload.brokerVault = {
-          clientId: vaultDraft.clientId?.trim() || undefined,
-          apiKey: vaultDraft.apiKey?.trim() || undefined,
-          mpin: vaultDraft.mpin?.trim() || undefined,
-          totpSecret: vaultDraft.totpSecret?.trim() || undefined,
-          verifiedStaticIpv4: vaultDraft.verifiedStaticIpv4?.trim() || undefined,
-          markStaticIpVerified: true,
-        };
-      }
-
-      const res = await authFetch('/api/admin/config', {
+      const res = await authFetch('/api/admin/system-trading-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(draft),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success || !json.config) {
@@ -271,20 +204,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       }
       setSavedConfig(json.config);
       setDraft(json.config);
-      if (json.brokerVault) {
-        setBrokerVault(json.brokerVault);
-        setVaultDraft({
-          clientId: json.brokerVault.clientId || '',
-          verifiedStaticIpv4: json.brokerVault.verifiedStaticIpv4 || '',
-          apiKey: '',
-          mpin: '',
-          totpSecret: '',
-          markStaticIpVerified: true,
-        });
-      }
-      if (json.schedulerStatus) {
-        setSchedulerStatus(json.schedulerStatus);
-      }
       if (json.globalTradingModeStatus) {
         setInternalModeStatus(json.globalTradingModeStatus);
       }
@@ -303,62 +222,17 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     }
   };
 
-  const handleRunTotpAutoLogin = async () => {
-    if (runningAutoLogin) return;
-    setRunningAutoLogin(true);
-    setLocalError(null);
-    setLocalSuccess(null);
-    try {
-      const res = await authFetch('/api/admin/broker-vault/auto-login', {
-        method: 'POST',
-      });
-      const json = await safeJsonResponse(res);
-      if (json?.brokerVault) {
-        setBrokerVault(json.brokerVault);
-      }
-      if (json?.schedulerStatus) {
-        setSchedulerStatus(json.schedulerStatus);
-      }
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.message || json?.error || 'TOTP Auto-Login failed.');
-      }
-      const msg = json.message || 'Angel One SmartAPI session refreshed via TOTP.';
-      setLocalSuccess(msg);
-      onNotify?.('success', msg);
-      onVerifyApiAndIp?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to run TOTP auto-login.';
-      setLocalError(msg);
-      onNotify?.('error', msg);
-    } finally {
-      setRunningAutoLogin(false);
-    }
-  };
-
   const handleResetUnsaved = () => {
     if (savedConfig) {
       setDraft(savedConfig);
+      setLocalError(null);
+      setLocalSuccess(null);
     }
-    if (brokerVault) {
-      setVaultDraft({
-        clientId: brokerVault.clientId || '',
-        verifiedStaticIpv4: brokerVault.verifiedStaticIpv4 || '',
-        apiKey: '',
-        mpin: '',
-        totpSecret: '',
-        markStaticIpVerified: true,
-      });
-    }
-    setLocalError(null);
-    setLocalSuccess(null);
   };
 
   const liveReadiness = modeStatus?.liveReadiness;
-  const angelReady = Boolean(
-    (liveReadiness?.angelConnected && liveReadiness?.angelAuthenticated) ||
-      brokerVault?.hasActiveSessionTokens
-  );
-  const ipReady = Boolean(liveReadiness?.staticIpVerified || brokerVault?.staticIpVerified);
+  const angelReady = Boolean(liveReadiness?.angelConnected && liveReadiness?.angelAuthenticated);
+  const ipReady = Boolean(liveReadiness?.staticIpVerified);
 
   const computedRiskInr = useMemo(() => {
     if (!draft) return 0;
@@ -1616,259 +1490,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </label>
                     </div>
                   </div>
-                </div>
-              </div>
-            )}
-
-            {/* ===============================================================
-                TAB 5: BROKER & STATIC IP VAULT + UNATTENDED AUTO-SESSION
-            =============================================================== */}
-            {activeTab === 'vault' && (
-              <div className="space-y-5">
-                {/* One-Time Static IP & Auto-Session Summary Strip */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        One-Time Static IP
-                      </span>
-                      <Network
-                        size={14}
-                        className={brokerVault?.staticIpVerified ? 'text-emerald-400' : 'text-amber-400'}
-                      />
-                    </div>
-                    <div className="mt-1.5 text-sm font-mono font-bold text-white tabular-nums">
-                      {brokerVault?.verifiedStaticIpv4 || 'Not Configured'}
-                    </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
-                      {brokerVault?.staticIpVerified
-                        ? `Verified permanently ${
-                            brokerVault.verifiedAt
-                              ? `(${formatDateTimeShort(brokerVault.verifiedAt)})`
-                              : ''
-                          }`
-                        : 'Save IPv4 once to persist verification across logins'}
-                    </div>
-                  </div>
-
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        SmartAPI Auto-Session
-                      </span>
-                      <KeyRound
-                        size={14}
-                        className={
-                          brokerVault?.hasActiveSessionTokens ? 'text-emerald-400' : 'text-slate-500'
-                        }
-                      />
-                    </div>
-                    <div className="mt-1.5 text-sm font-mono font-bold text-white">
-                      {brokerVault?.hasActiveSessionTokens ? 'Active JWT Persisted' : 'Awaiting Login'}
-                    </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
-                      Daily auto-login: <strong className="text-slate-200">08:55 IST (Mon–Fri)</strong>
-                    </div>
-                  </div>
-
-                  <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        Unattended Worker
-                      </span>
-                      <Zap
-                        size={14}
-                        className={
-                          schedulerStatus?.running && draft.auto_trading_enabled
-                            ? 'text-emerald-400'
-                            : 'text-slate-500'
-                        }
-                      />
-                    </div>
-                    <div className="mt-1.5 text-sm font-mono font-bold text-white">
-                      {draft.auto_trading_enabled ? '24/7 Auto-Run ON' : 'Paused'}
-                    </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
-                      NSE 09:15–15:15 · MCX 09:00–23:15 IST
-                    </div>
-                  </div>
-                </div>
-
-                {/* Encrypted Angel One SmartAPI Credentials & Static IPv4 Form */}
-                <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-                    <div className="flex items-center gap-2">
-                      <Lock size={14} className="text-orange-400" />
-                      <div>
-                        <h3 className="text-xs font-semibold text-white">
-                          Angel One SmartAPI &amp; Static IP Vault
-                        </h3>
-                        <p className="text-[11px] text-slate-400">
-                          Save once. Credentials are encrypted in the database and auto-refresh daily at 08:55 IST or on token expiry (AG8001).
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleRunTotpAutoLogin}
-                      disabled={runningAutoLogin}
-                      className="h-8 px-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-semibold text-emerald-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-                    >
-                      <RefreshCw size={12} className={runningAutoLogin ? 'animate-spin' : ''} />
-                      <span>{runningAutoLogin ? 'Authenticating...' : 'Run TOTP Auto-Login Now'}</span>
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Angel One Client ID
-                      </span>
-                      <input
-                        type="text"
-                        placeholder="e.g. A123456"
-                        value={vaultDraft.clientId || ''}
-                        onChange={(e) =>
-                          setVaultDraft((prev) => ({ ...prev, clientId: e.target.value.toUpperCase() }))
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        SmartAPI Key{' '}
-                        {brokerVault?.hasApiKey && (
-                          <span className="text-[10px] font-mono text-emerald-400 ml-1">
-                            Saved ({brokerVault.apiKeyMasked})
-                          </span>
-                        )}
-                      </span>
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={
-                          brokerVault?.hasApiKey ? 'Leave blank to keep saved key' : 'Enter SmartAPI Key'
-                        }
-                        value={vaultDraft.apiKey || ''}
-                        onChange={(e) => setVaultDraft((prev) => ({ ...prev, apiKey: e.target.value }))}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        MPIN{' '}
-                        {brokerVault?.hasMpin && (
-                          <span className="text-[10px] font-mono text-emerald-400 ml-1">Saved</span>
-                        )}
-                      </span>
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={brokerVault?.hasMpin ? 'Leave blank to keep saved MPIN' : '4-digit MPIN'}
-                        value={vaultDraft.mpin || ''}
-                        onChange={(e) => setVaultDraft((prev) => ({ ...prev, mpin: e.target.value }))}
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block md:col-span-2">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        TOTP Secret Key (Base32){' '}
-                        {brokerVault?.hasTotpSecret && (
-                          <span className="text-[10px] font-mono text-emerald-400 ml-1">
-                            Saved ({brokerVault.totpSecretMasked})
-                          </span>
-                        )}
-                      </span>
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={
-                          brokerVault?.hasTotpSecret
-                            ? 'Leave blank to keep saved Base32 TOTP secret'
-                            : 'Base32 TOTP secret string from Angel One authenticator setup'
-                        }
-                        value={vaultDraft.totpSecret || ''}
-                        onChange={(e) =>
-                          setVaultDraft((prev) => ({ ...prev, totpSecret: e.target.value.toUpperCase() }))
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-300 mb-1">
-                        Verified Static IPv4
-                      </span>
-                      <input
-                        type="text"
-                        placeholder="e.g. 34.93.120.45"
-                        value={vaultDraft.verifiedStaticIpv4 || ''}
-                        onChange={(e) =>
-                          setVaultDraft((prev) => ({
-                            ...prev,
-                            verifiedStaticIpv4: e.target.value.trim(),
-                            markStaticIpVerified: true,
-                          }))
-                        }
-                        className="w-full h-9 px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-sm font-mono tabular-nums text-white placeholder:text-slate-600 focus:outline-none focus:border-orange-500"
-                      />
-                    </label>
-                  </div>
-
-                  {/* Last Auto-Login Status Readout */}
-                  {brokerVault && (
-                    <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span>
-                          Last Auto-Login:{' '}
-                          <strong
-                            className={
-                              brokerVault.lastAutoLoginStatus === 'SUCCESS'
-                                ? 'text-emerald-400'
-                                : brokerVault.lastAutoLoginStatus === 'FAILED'
-                                ? 'text-rose-400'
-                                : 'text-slate-300'
-                            }
-                          >
-                            {brokerVault.lastAutoLoginStatus}
-                          </strong>
-                        </span>
-                        {brokerVault.lastAutoLoginAt && (
-                          <span className="font-mono">
-                            {formatDateTimeShort(brokerVault.lastAutoLoginAt)}
-                          </span>
-                        )}
-                        {brokerVault.lastAutoLoginError && (
-                          <span className="text-rose-300">{brokerVault.lastAutoLoginError}</span>
-                        )}
-                      </div>
-                      {schedulerStatus && (
-                        <span className="font-mono text-slate-500">
-                          Worker ticks: {schedulerStatus.totalBackgroundTicks} · {schedulerStatus.istTime}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Unattended Background Execution Schedule */}
-                <div className="rounded-lg border border-slate-800 bg-[#070D19] p-4 flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <div className="text-xs font-semibold text-white">
-                      Unattended Market-Hours Execution (Runs While Logged Out)
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      Server worker automatically refreshes SmartAPI at 08:55 IST, scans NSE (09:15 IST) &amp; MCX (09:00 IST), and squares off open intraday positions at 15:15 IST (NSE) / 23:15 IST (MCX) even when all browser tabs are closed.
-                    </div>
-                  </div>
-                  <ToggleSwitch
-                    checked={draft.auto_trading_enabled}
-                    onChange={(v) => updateField('auto_trading_enabled', v)}
-                    label="Unattended Auto-Algo Engine"
-                  />
                 </div>
               </div>
             )}
