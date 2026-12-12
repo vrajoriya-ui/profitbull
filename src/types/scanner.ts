@@ -2334,6 +2334,7 @@ export interface PrecisionTradingConfig {
   trading_mode: PrecisionTradingMode;
   auto_trading_enabled: boolean;
   max_trades_per_day: number;
+  max_concurrent_trades?: number;
   max_consecutive_losses: number;
   max_risk_per_trade_inr: number;
   account_capital_inr: number;
@@ -2568,6 +2569,11 @@ export interface PrecisionTradePosition {
   exitPrice: number | null;
   exitReason: string | null;
   isSimulation?: boolean;
+  tranche_stage?: 1 | 2 | 3;
+  active_lots?: number;
+  reserve_lots?: number;
+  weighted_avg_price?: number;
+  tranche_completed_keys?: string[];
 }
 
 export interface PrecisionCooldownItem {
@@ -2719,6 +2725,7 @@ export interface SystemTradingConfig {
   max_risk_per_trade_inr: number;
   max_trades_per_day: number;
   max_open_positions: number;
+  max_concurrent_trades?: number;
   max_consecutive_losses: number;
   cooldown_after_2_losses_min: number;
   daily_max_loss_inr: number;

@@ -1690,13 +1690,24 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         />
                       </label>
                       <label className="space-y-1 block">
-                        <span className="text-[11px] text-slate-400">Max Open Positions</span>
+                        <span className="text-[11px] text-slate-400">Max Concurrent Trades</span>
                         <input
                           type="number"
                           min={1}
                           max={10}
-                          value={draft.max_open_positions}
-                          onChange={(e) => updateField('max_open_positions', Number(e.target.value))}
+                          value={draft.max_concurrent_trades ?? draft.max_open_positions}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    max_concurrent_trades: val,
+                                    max_open_positions: val,
+                                  }
+                                : prev
+                            );
+                          }}
                           className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
                         />
                       </label>

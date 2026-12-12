@@ -76,7 +76,8 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   risk_per_trade_pct: 1.0,
   max_risk_per_trade_inr: 1000,
   max_trades_per_day: 3,
-  max_open_positions: 3,
+  max_open_positions: 2,
+  max_concurrent_trades: 2,
   max_consecutive_losses: 2,
   cooldown_after_2_losses_min: 60,
   daily_max_loss_inr: 1500,
@@ -235,6 +236,12 @@ class SystemTradingConfigService {
       patch.max_risk_per_trade_inr !== undefined
         ? clampNum(patch.max_risk_per_trade_inr, 200, 100000, computedRiskInr, true)
         : computedRiskInr;
+    const rawConcurrentInput =
+      patch.max_concurrent_trades !== undefined
+        ? patch.max_concurrent_trades
+        : patch.max_open_positions;
+    const baseConcurrent = base.max_concurrent_trades ?? base.max_open_positions ?? 2;
+    const maxConcurrentTrades = clampNum(rawConcurrentInput, 1, 10, baseConcurrent, true);
 
     return {
       // 1. Entry & Filters
@@ -374,7 +381,8 @@ class SystemTradingConfigService {
       risk_per_trade_pct: riskPct,
       max_risk_per_trade_inr: maxRiskInr,
       max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 15, base.max_trades_per_day, true),
-      max_open_positions: clampNum(patch.max_open_positions, 1, 10, base.max_open_positions, true),
+      max_open_positions: maxConcurrentTrades,
+      max_concurrent_trades: maxConcurrentTrades,
       max_consecutive_losses: clampNum(
         patch.max_consecutive_losses,
         1,
@@ -505,9 +513,24 @@ class SystemTradingConfigService {
       (dailyProfitTriggerInr * cfg.daily_profit_lock_protect_pct) / 100
     );
 
+    const effectiveMaxConcurrent = clampNum(
+      cfg.max_concurrent_trades ?? cfg.max_open_positions,
+      1,
+      10,
+      2,
+      true
+    );
+
     // 1. Sync Upgraded Precision Engine
     try {
-      precisionTradingEngine.applySystemTradingConfig(cfg, actorEmail);
+      precisionTradingEngine.applySystemTradingConfig(
+        {
+          ...cfg,
+          max_concurrent_trades: effectiveMaxConcurrent,
+          max_open_positions: effectiveMaxConcurrent,
+        },
+        actorEmail
+      );
     } catch {
       // Non-fatal
     }
@@ -530,7 +553,7 @@ class SystemTradingConfigService {
           dailyLossLimitInr: cfg.daily_max_loss_inr,
           dailyProfitTargetInr: dailyProfitTriggerInr,
           maxNormalTrades: cfg.max_trades_per_day,
-          maxOpenPositions: cfg.max_open_positions,
+          maxOpenPositions: effectiveMaxConcurrent,
           noRecoveryAveraging: cfg.no_recovery_averaging,
           squareOffTime: cfg.auto_square_off_time_ist,
           instruments: {
@@ -550,7 +573,7 @@ class SystemTradingConfigService {
     try {
       algoEngine.setAlgoEnabled(cfg.auto_trading_enabled);
       algoEngine.updateRiskSettings({
-        maxOpenPositions: cfg.max_open_positions,
+        maxOpenPositions: effectiveMaxConcurrent,
         trailingStopLossEnabled: cfg.trailing_sl_enabled,
       });
     } catch {
@@ -577,7 +600,7 @@ class SystemTradingConfigService {
       highVolumeOptionsEngine.updateConfig(
         {
           autoExecuteEnabled: cfg.auto_trading_enabled,
-          maxOpenPositions: cfg.max_open_positions,
+          maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
         },
@@ -592,7 +615,7 @@ class SystemTradingConfigService {
       directionalMomentumEngine.updateConfig(
         {
           autoExecuteEnabled: cfg.auto_trading_enabled,
-          maxOpenPositions: cfg.max_open_positions,
+          maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
           minVolumeSurgeRatio: cfg.volume_surge_multiplier,

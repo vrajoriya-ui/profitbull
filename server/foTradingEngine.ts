@@ -18,6 +18,18 @@ import {
   evaluateStrikeTrailingSl,
   getStrikeTrailingSlPoints,
 } from '../src/utils/trailingSlRules';
+import {
+  DEFAULT_MAX_CONCURRENT_TRADES,
+  STAGED_MAX_LOTS_PER_TRADE,
+  TRANCHE_1_INITIAL_LOTS,
+  applyTrancheFill,
+  canOpenNewConcurrentTrade,
+  clampMaxConcurrentTrades,
+  createInitialTrancheState,
+  evaluateNextTrancheScale,
+  normalizeTrancheState,
+  type StagedTrancheState,
+} from './stagedLotScalingRules';
 import type {
   AdminFOMonitorOverview,
   AdminSubscriberFOMonitorRow,
@@ -102,6 +114,7 @@ class FOTradingEngine {
   private profitTargetSquareOffInFlight: Set<string> = new Set();
   private profitTargetRetryAfter: Map<string, number> = new Map();
   private slSyncInFlightTradeIds: Set<string> = new Set();
+  private inFlightTrancheKeys: Set<string> = new Set();
   private lastSlSyncAt: Map<string, number> = new Map();
   private lastSweepTradingDate: string = '';
   private autoExitCooldownUntil: Map<string, { until: number; lastReason: string }> = new Map();
@@ -2865,8 +2878,10 @@ class FOTradingEngine {
       }
     }
 
-    // 1b. Enforce Configurable Maximum Open Positions (default 2, up to 6 for Paper practice)
-    const maxConcurrent = isForcedPaper ? Math.max(6, config.maxOpenPositions) : Math.max(1, config.maxOpenPositions || this.MAX_CONCURRENT_ACTIVE_TRADES);
+    // 1b. Enforce Configurable Maximum Concurrent Trades (default = 2, strictly active_open_trades < max_concurrent_trades)
+    const maxConcurrent = clampMaxConcurrentTrades(
+      config.maxOpenPositions ?? this.MAX_CONCURRENT_ACTIVE_TRADES ?? DEFAULT_MAX_CONCURRENT_TRADES
+    );
     const activeOpenCount = (
       dbCheck
         .prepare(
@@ -2876,9 +2891,11 @@ class FOTradingEngine {
         )
         .get(params.subscriberId, tradingDate, config.executionMode) as { cnt: number }
     ).cnt;
-    if (activeOpenCount >= maxConcurrent) {
+    const concurrentGate = canOpenNewConcurrentTrade(activeOpenCount, maxConcurrent);
+    if (!concurrentGate.allowed) {
       const err: any = new Error(
-        `Maximum ${maxConcurrent} active ${isForcedPaper ? 'paper' : ''} open position(s) reached. Close an active trade before opening another.`
+        concurrentGate.reason ||
+          `Maximum ${maxConcurrent} active open position(s) reached. Close an active trade before opening another.`
       );
       err.statusCode = 409;
       err.errorCode = 'MAX_ACTIVE_TRADES_REACHED';
@@ -3019,12 +3036,23 @@ class FOTradingEngine {
     }
 
     const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
+    // Staged 2 + 1 + 1 Lot Scaling: Tranche 1 opens with 2 Lots (holding 2 Lots in reserve, hard max 4 Lots per trade_id)
+    const stagedTranche1Lots =
+      !isFuturesContract && tradeSide === 'BUY'
+        ? TRANCHE_1_INITIAL_LOTS
+        : currentSession.lockedLots || config.fixedLots || 1;
     const enforcedLots =
       drawdownLots !== null
-        ? drawdownLots
+        ? Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, drawdownLots))
         : isForcedPaper
-        ? Math.max(1, Math.min(20, Math.floor(Number(params.requestedLots || config.fixedLots || 1))))
-        : currentSession.lockedLots || config.fixedLots || 1;
+        ? Math.max(
+            1,
+            Math.min(
+              STAGED_MAX_LOTS_PER_TRADE,
+              Math.floor(Number(params.requestedLots || stagedTranche1Lots))
+            )
+          )
+        : Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, stagedTranche1Lots));
     if (
       drawdownLots === null &&
       !isForcedPaper &&
@@ -3033,7 +3061,7 @@ class FOTradingEngine {
       Math.floor(params.requestedLots) > enforcedLots
     ) {
       const err: any = new Error(
-        `Risk rule violation: Martingale or lot-size increases are forbidden. Fixed quantity is locked at ${enforcedLots} lot(s).`
+        `Risk rule violation: Initial entry quantity is capped at Tranche 1 (${enforcedLots} lots, max ${STAGED_MAX_LOTS_PER_TRADE} lots staged).`
       );
       err.statusCode = 400;
       err.errorCode = 'MARTINGALE_BLOCKED';
@@ -3236,7 +3264,7 @@ class FOTradingEngine {
         throw err;
       }
 
-      // Step 3: Calculate order quantity from configured Risk Amount Per Trade
+      // Step 3: Validate risk budget and apply Tranche 1 staged entry lots (2 Lots initial, 2 Lots reserve)
       const riskSizing = this.calculateRiskBasedLots({
         entryPrice: finalEntryPrice,
         lotSize: verifiedLotSize,
@@ -3244,19 +3272,26 @@ class FOTradingEngine {
         riskAmountPerTradeInr: config.riskAmountPerTradeInr,
         maxLotsCeiling: enforcedLots,
       });
+      const targetTranche1Lots =
+        !isFuturesContract && tradeSide === 'BUY' && drawdownLots === null
+          ? Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, enforcedLots))
+          : riskSizing.lots;
+      const targetTranche1Qty = targetTranche1Lots * verifiedLotSize;
+      const estimatedTranche1RiskInr =
+        Math.max(0.5, finalEntryPrice * (effectiveSlPct / 100)) * targetTranche1Qty;
       const remainingDailyLossBudget = Math.max(
         0,
         config.dailyLossLimitInr + Math.min(0, currentSession.liveNetPnl)
       );
-      if (riskSizing.totalRiskInr > remainingDailyLossBudget * 1.15 && remainingDailyLossBudget > 0) {
-        const msg = `Risk validation blocked ${resolvedContract.tradingsymbol}: estimated SL risk ₹${riskSizing.totalRiskInr.toFixed(0)} exceeds remaining daily loss budget ₹${remainingDailyLossBudget.toFixed(0)}.`;
+      if (estimatedTranche1RiskInr > remainingDailyLossBudget * 1.15 && remainingDailyLossBudget > 0) {
+        const msg = `Risk validation blocked ${resolvedContract.tradingsymbol}: estimated SL risk ₹${estimatedTranche1RiskInr.toFixed(0)} exceeds remaining daily loss budget ₹${remainingDailyLossBudget.toFixed(0)}.`;
         this.logOrderExecutionEvent({
           tradeId,
           subscriberId: params.subscriberId,
           optionSymbol: resolvedContract.tradingsymbol,
           exchange: resolvedContract.exchange,
           side: tradeSide,
-          requestedQty: riskSizing.quantity,
+          requestedQty: targetTranche1Qty,
           averagePrice: finalEntryPrice,
           orderStatus: 'BLOCKED',
           eventType: 'RISK_LIMIT_BLOCKED',
@@ -3267,8 +3302,8 @@ class FOTradingEngine {
         err.errorCode = 'RISK_BUDGET_EXCEEDED';
         throw err;
       }
-      effectiveLotsUsed = riskSizing.lots;
-      finalQuantity = riskSizing.quantity;
+      effectiveLotsUsed = targetTranche1Lots;
+      finalQuantity = targetTranche1Qty;
 
       // Step 4: Validate available funds & margin on Angel One RMS
       const funds = await angelBrokerService.fetchRMSBalance(brokerCtx);
@@ -3658,6 +3693,12 @@ class FOTradingEngine {
     );
     const entryTimestampIso = new Date().toISOString();
 
+    const initialTrancheState = createInitialTrancheState(
+      finalEntryPrice,
+      spotPrice,
+      effectiveLotsUsed
+    );
+
     const trade = tradeHistoryService.recordTrade({
       id: tradeId,
       subscriberId: params.subscriberId,
@@ -3710,9 +3751,18 @@ class FOTradingEngine {
         tradeBookExecutedQty,
         tradeBookAvgPrice,
         protectiveSlOrderId,
+        tranche_stage: initialTrancheState.tranche_stage,
+        active_lots: initialTrancheState.active_lots,
+        reserve_lots: initialTrancheState.reserve_lots,
+        weighted_avg_price: initialTrancheState.weighted_avg_price,
+        tranche1_entry_price: initialTrancheState.tranche1_entry_price,
+        spot_price_at_entry: initialTrancheState.spot_price_at_entry,
+        completed_tranche_keys: initialTrancheState.completed_tranche_keys,
+        trancheState: initialTrancheState,
         matchedCriteria: [
           `Automated F&O (${category})`,
           `${tradeSide} ${brokerTradingSymbol || optionSymbol}`,
+          `Staged 2+1+1 Tranche 1 (${initialTrancheState.active_lots} active / ${initialTrancheState.reserve_lots} reserve lots)`,
           `1:${config.riskRewardRatio} R:R (SL ₹${finalRiskLevels.stopLossPrice} / TGT ₹${finalRiskLevels.targetPrice})`,
           params.signal.isTop2HighVolume
             ? `Top #${params.signal.volumeRank || 1} High-Volume Qualifying Trade`
@@ -4589,6 +4639,21 @@ class FOTradingEngine {
         );
       }
 
+      // Staged 2 + 1 + 1 Win-Side Pyramiding (Tranche 2 & Tranche 3) for open BUY options
+      if (
+        !preState.wasProtectionActive &&
+        side === 'BUY' &&
+        (r.option_type === 'CE' || r.option_type === 'PE') &&
+        meta.contractType !== 'FUTURE'
+      ) {
+        void this.tryScaleOpenOptionPosition({
+          tradeId: String(r.id),
+          currentPremium: val.currentPrice,
+          liveSpot: typeof liveSpot === 'number' && liveSpot > 0 ? liveSpot : null,
+          tradingDate: ist.dateStr,
+        });
+      }
+
       // Queue standard individual Target / SL exits only when NOT already in Daily Profit Protection Mode
       if (!preState.wasProtectionActive) {
         const isTarget =
@@ -4720,6 +4785,286 @@ class FOTradingEngine {
 
     // Automatic Signal-to-Order Dispatch (STRICTLY ONLY when Auto-Enabled + BROKER_LIVE + Real SmartAPI JWT Verified + Live NSE Hours)
     this.triggerAutonomousFOExecutionIfEligible(state, quoteLtpMap);
+  }
+
+  /**
+   * Staged 2 + 1 + 1 Win-Side Lot Scaling (Tranche 2 & Tranche 3) for open F&O BUY options.
+   * Re-reads persisted SQLite metadata inside an idempotency lock so polling loops and
+   * server restarts can never duplicate `{trade_id}_T2` or `{trade_id}_T3` orders.
+   */
+  public async tryScaleOpenOptionPosition(params: {
+    tradeId: string;
+    currentPremium: number;
+    liveSpot?: number | null;
+    atr14Underlying?: number | null;
+    trendValid?: boolean;
+    momentumActive?: boolean;
+    tradingDate?: string;
+  }): Promise<{ scaled: boolean; stage?: 2 | 3; activeLots?: number; stopLossPrice?: number; weightedAvgPrice?: number }> {
+    const db = getDb();
+    const freshRow = db
+      .prepare(
+        `SELECT * FROM Subscriber_Trade_History WHERE id = ? AND trade_status = 'OPEN' LIMIT 1`
+      )
+      .get(params.tradeId) as any;
+    if (!freshRow) return { scaled: false };
+    if (freshRow.trade_type === 'SELL') return { scaled: false };
+    const optionType: 'CE' | 'PE' | null =
+      freshRow.option_type === 'CE' ? 'CE' : freshRow.option_type === 'PE' ? 'PE' : null;
+    if (!optionType) return { scaled: false };
+
+    const meta = parseJsonSafe<Record<string, any>>(freshRow.metadata_json) || {};
+    if (meta.contractType === 'FUTURE') return { scaled: false };
+
+    const lotSize = Math.max(1, Number(meta.lotSize || getOptionLotSize(freshRow.symbol, Number(meta.underlyingSpotPrice || 0)) || 1));
+    const currentActiveLots = Math.max(
+      1,
+      Math.round(Number(meta.active_lots ?? meta.numberOfLots ?? Math.round(Number(freshRow.quantity || lotSize) / lotSize)))
+    );
+    const persistedTranche = normalizeTrancheState(
+      (meta.trancheState as Partial<StagedTrancheState> | undefined) ?? {
+        tranche_stage: meta.tranche_stage,
+        active_lots: meta.active_lots,
+        reserve_lots: meta.reserve_lots,
+        weighted_avg_price: meta.weighted_avg_price,
+        tranche1_entry_price: meta.tranche1_entry_price,
+        spot_price_at_entry: meta.spot_price_at_entry,
+        completed_tranche_keys: meta.completed_tranche_keys,
+      },
+      Number(freshRow.entry_price || 0),
+      currentActiveLots,
+      Number(meta.underlyingSpotPrice || 0) || null
+    );
+
+    const currentSl = Number(meta.stopLossPrice ?? Number(freshRow.entry_price || 0) * 0.85);
+    const currentPremium = Number(params.currentPremium || 0);
+    if (!Number.isFinite(currentPremium) || currentPremium <= 0) return { scaled: false };
+
+    // Estimate underlying ATR(14) from cached spot candles when not explicitly provided
+    let atr14Underlying =
+      typeof params.atr14Underlying === 'number' && params.atr14Underlying > 0
+        ? params.atr14Underlying
+        : null;
+    if (!atr14Underlying) {
+      const candles = this.spotCandleHistory.get(String(freshRow.symbol || '').toUpperCase()) || [];
+      if (candles.length >= 2) {
+        const slice = candles.slice(-14);
+        let sumTr = 0;
+        for (let i = 0; i < slice.length; i++) {
+          const c = slice[i];
+          const prevClose = i > 0 ? slice[i - 1].close : c.open;
+          const tr = Math.max(
+            c.high - c.low,
+            Math.abs(c.high - prevClose),
+            Math.abs(c.low - prevClose)
+          );
+          sumTr += tr;
+        }
+        atr14Underlying = sumTr / slice.length;
+      } else if (persistedTranche.spot_price_at_entry && persistedTranche.spot_price_at_entry > 0) {
+        atr14Underlying = persistedTranche.spot_price_at_entry * 0.003;
+      }
+    }
+
+    const highWater = Math.max(Number(meta.trailingHighWaterMark ?? currentPremium), currentPremium);
+    const spotAligned =
+      params.liveSpot && persistedTranche.spot_price_at_entry
+        ? optionType === 'CE'
+          ? params.liveSpot >= persistedTranche.spot_price_at_entry
+          : params.liveSpot <= persistedTranche.spot_price_at_entry
+        : true;
+    const trendValid =
+      typeof params.trendValid === 'boolean'
+        ? params.trendValid
+        : currentPremium > persistedTranche.tranche1_entry_price && spotAligned;
+    const momentumActive =
+      typeof params.momentumActive === 'boolean'
+        ? params.momentumActive
+        : trendValid && currentPremium >= highWater * 0.985;
+
+    const decision = evaluateNextTrancheScale({
+      tradeId: String(freshRow.id),
+      state: persistedTranche,
+      currentPremium,
+      optionType,
+      currentSpotPrice: params.liveSpot ?? null,
+      atr14Underlying,
+      trendValid,
+      momentumActive,
+      currentStopLoss: currentSl,
+    });
+
+    if (
+      !decision.shouldAdd ||
+      !decision.idempotencyKey ||
+      !decision.addLots ||
+      !decision.nextStage
+    ) {
+      return { scaled: false };
+    }
+
+    const idemKey = decision.idempotencyKey;
+    if (this.inFlightTrancheKeys.has(idemKey)) {
+      return { scaled: false };
+    }
+
+    this.inFlightTrancheKeys.add(idemKey);
+    try {
+      // Re-verify persisted DB state inside lock before executing order
+      const recheckRow = db
+        .prepare(
+          `SELECT * FROM Subscriber_Trade_History WHERE id = ? AND trade_status = 'OPEN' LIMIT 1`
+        )
+        .get(params.tradeId) as any;
+      if (!recheckRow) return { scaled: false };
+      const recheckMeta = parseJsonSafe<Record<string, any>>(recheckRow.metadata_json) || {};
+      const recheckState = normalizeTrancheState(
+        (recheckMeta.trancheState as Partial<StagedTrancheState> | undefined) ?? {
+          tranche_stage: recheckMeta.tranche_stage,
+          active_lots: recheckMeta.active_lots,
+          reserve_lots: recheckMeta.reserve_lots,
+          weighted_avg_price: recheckMeta.weighted_avg_price,
+          tranche1_entry_price: recheckMeta.tranche1_entry_price,
+          spot_price_at_entry: recheckMeta.spot_price_at_entry,
+          completed_tranche_keys: recheckMeta.completed_tranche_keys,
+        },
+        Number(recheckRow.entry_price || 0),
+        currentActiveLots,
+        Number(recheckMeta.underlyingSpotPrice || 0) || null
+      );
+
+      if (
+        recheckState.completed_tranche_keys.includes(idemKey) ||
+        recheckState.active_lots + decision.addLots > STAGED_MAX_LOTS_PER_TRADE
+      ) {
+        return { scaled: false };
+      }
+
+      const addQty = decision.addLots * lotSize;
+      let fillPrice = currentPremium;
+      let addOrderId: string | null = `PAPER-ADD-${idemKey}`;
+
+      if (recheckRow.execution_mode === 'BROKER_LIVE') {
+        const token = String(recheckMeta.brokerSymbolToken || '').trim();
+        const brokerSym = String(recheckMeta.brokerTradingSymbol || recheckRow.option_symbol || '').trim();
+        const exchange = String(recheckMeta.exchange || 'NFO') as 'NFO' | 'BFO' | 'MCX' | 'NSE';
+        if (!token || !brokerSym) {
+          return { scaled: false };
+        }
+        const brokerCtx = this.buildBrokerContextForAccount({
+          subscriberId: String(recheckRow.subscriber_id),
+          subscriberEmail: String(recheckRow.subscriber_email || ''),
+        });
+        const orderRes = await angelBrokerService
+          .placeOrderLive(
+            {
+              symbol: brokerSym,
+              exchange,
+              symboltoken: token,
+              side: 'BUY',
+              quantity: addQty,
+              ordertype: 'MARKET',
+              producttype: (recheckMeta.productType as any) || 'INTRADAY',
+              variety: 'NORMAL',
+              duration: 'DAY',
+              price: currentPremium,
+              orderPurpose: 'ENTRY',
+              idempotencyKey: idemKey,
+            },
+            brokerCtx
+          )
+          .catch(() => null);
+
+        if (!orderRes?.success || !orderRes.isRealBrokerOrder || !orderRes.orderId) {
+          return { scaled: false };
+        }
+        addOrderId = orderRes.orderId;
+        if (orderRes.executionPrice > 0) {
+          fillPrice = Number(orderRes.executionPrice.toFixed(2));
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const { nextState, newStopLoss } = applyTrancheFill(
+        recheckState,
+        decision,
+        fillPrice,
+        addOrderId,
+        Number(recheckMeta.stopLossPrice ?? currentSl),
+        nowIso
+      );
+
+      const nextQty = nextState.active_lots * lotSize;
+      const nextStopLoss = Math.max(Number(recheckMeta.stopLossPrice ?? currentSl), newStopLoss);
+      const updatedMeta: Record<string, any> = {
+        ...recheckMeta,
+        numberOfLots: nextState.active_lots,
+        executedQuantity: nextQty,
+        optionPremium: nextState.weighted_avg_price,
+        stopLossPrice: nextStopLoss,
+        trailingStopActivated: true,
+        tranche_stage: nextState.tranche_stage,
+        active_lots: nextState.active_lots,
+        reserve_lots: nextState.reserve_lots,
+        weighted_avg_price: nextState.weighted_avg_price,
+        tranche1_entry_price: nextState.tranche1_entry_price,
+        spot_price_at_entry: nextState.spot_price_at_entry,
+        completed_tranche_keys: nextState.completed_tranche_keys,
+        trancheState: nextState,
+      };
+
+      db.prepare(
+        `UPDATE Subscriber_Trade_History
+         SET quantity = ?, entry_price = ?, metadata_json = ?, updated_at = ?
+         WHERE id = ? AND trade_status = 'OPEN'`
+      ).run(
+        nextQty,
+        nextState.weighted_avg_price,
+        JSON.stringify(updatedMeta),
+        nowIso,
+        recheckRow.id
+      );
+
+      if (recheckRow.execution_mode === 'BROKER_LIVE') {
+        const updatedRowForSl = {
+          ...recheckRow,
+          quantity: nextQty,
+          entry_price: nextState.weighted_avg_price,
+          metadata_json: JSON.stringify(updatedMeta),
+        };
+        this.syncPositionTrailingSlWithBroker(
+          updatedRowForSl,
+          updatedMeta,
+          nextStopLoss,
+          params.tradingDate || String(recheckRow.trade_date)
+        );
+      }
+
+      this.logOrderExecutionEvent({
+        tradeId: String(recheckRow.id),
+        subscriberId: String(recheckRow.subscriber_id),
+        optionSymbol: String(recheckRow.option_symbol),
+        exchange: String(recheckMeta.exchange || 'NFO'),
+        side: 'BUY',
+        requestedQty: addQty,
+        executedQty: addQty,
+        averagePrice: fillPrice,
+        brokerOrderId: addOrderId || undefined,
+        orderStatus: 'COMPLETE',
+        eventType: `TRANCHE_${nextState.tranche_stage}_ADD_ON`,
+        message: `Staged 2+1+1 Tranche ${nextState.tranche_stage} (+${decision.addLots} Lot -> ${nextState.active_lots} Lots, ${nextState.reserve_lots} reserve) [${idemKey}] @ ₹${fillPrice}. Weighted Avg: ₹${nextState.weighted_avg_price}, SL shifted to ₹${nextStopLoss}.`,
+      });
+
+      return {
+        scaled: true,
+        stage: decision.nextStage,
+        activeLots: nextState.active_lots,
+        stopLossPrice: nextStopLoss,
+        weightedAvgPrice: nextState.weighted_avg_price,
+      };
+    } finally {
+      this.inFlightTrancheKeys.delete(idemKey);
+    }
   }
 
   /**
