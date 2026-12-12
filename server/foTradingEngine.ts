@@ -30,6 +30,11 @@ import {
   normalizeTrancheState,
   type StagedTrancheState,
 } from './stagedLotScalingRules';
+import {
+  SYMBOL_SL_REENTRY_COOLDOWN_MIN,
+  applyProfitLockLotReduction,
+  evaluateDailyKillSwitchAndProfitSizing,
+} from './tradingSafeguardsRules';
 import type {
   AdminFOMonitorOverview,
   AdminSubscriberFOMonitorRow,
@@ -119,6 +124,7 @@ class FOTradingEngine {
   private lastSweepTradingDate: string = '';
   private autoExitCooldownUntil: Map<string, { until: number; lastReason: string }> = new Map();
   private autoDispatchCooldownUntil: Map<string, { until: number; lastError: string }> = new Map();
+  private symbolSlCooldownUntil: Map<string, { until: number; symbol: string }> = new Map();
   private lastQuoteLtpMap: Map<string, number> = new Map();
   private spotTickHistory: Map<string, Array<{ ts: number; price: number; volume: number }>> = new Map();
   private spotCandleHistory: Map<
@@ -3035,13 +3041,53 @@ class FOTradingEngine {
       throw err;
     }
 
+    // 4a. Enforce 15-minute symbol/strike re-entry cooldown after a Stop-Loss hit
+    if (!isForcedPaper) {
+      const slCdKeySym = `${params.subscriberId}:${cleanSymbol}:${optionType}`;
+      const slCdKeyExact = params.signal.strikePrice
+        ? `${params.subscriberId}:${cleanSymbol}:${params.signal.strikePrice}:${optionType}`
+        : null;
+      const activeSlCd =
+        this.symbolSlCooldownUntil.get(slCdKeySym) ||
+        (slCdKeyExact ? this.symbolSlCooldownUntil.get(slCdKeyExact) : undefined);
+      if (activeSlCd && Date.now() < activeSlCd.until) {
+        const remMin = Math.max(1, Math.ceil((activeSlCd.until - Date.now()) / 60000));
+        const err: any = new Error(
+          `Re-entry blocked for ${cleanSymbol} ${optionType}: ${SYMBOL_SL_REENTRY_COOLDOWN_MIN}-minute post-SL cooldown active (${remMin}m remaining).`
+        );
+        err.statusCode = 409;
+        err.errorCode = 'SYMBOL_SL_COOLDOWN_ACTIVE';
+        throw err;
+      }
+    }
+
+    // 4b. Unified Profit-Lock 50% Sizing Reduction once daily realized profit >= +4% of allocated capital
+    let allocatedCapitalInr = 100000;
+    try {
+      const capRow = dbCheck
+        .prepare('SELECT account_capital_inr FROM Precision_Engine_Config WHERE id = 1')
+        .get() as { account_capital_inr?: number } | undefined;
+      if (capRow?.account_capital_inr && Number.isFinite(capRow.account_capital_inr)) {
+        allocatedCapitalInr = Math.max(10000, Number(capRow.account_capital_inr));
+      }
+    } catch {
+      allocatedCapitalInr = 100000;
+    }
+    const profitSizingCheck = evaluateDailyKillSwitchAndProfitSizing({
+      accountCapitalInr: allocatedCapitalInr,
+      dailyRealizedPnl: currentSession.realizedNetPnl,
+      dailyMtmPnl: currentSession.liveNetPnl,
+      configuredMaxLossInr: config.dailyLossLimitInr,
+      consecutiveLosses: 0,
+    });
+
     const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
     // Staged 2 + 1 + 1 Lot Scaling: Tranche 1 opens with 2 Lots (holding 2 Lots in reserve, hard max 4 Lots per trade_id)
     const stagedTranche1Lots =
       !isFuturesContract && tradeSide === 'BUY'
         ? TRANCHE_1_INITIAL_LOTS
         : currentSession.lockedLots || config.fixedLots || 1;
-    const enforcedLots =
+    const rawEnforcedLots =
       drawdownLots !== null
         ? Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, drawdownLots))
         : isForcedPaper
@@ -3053,6 +3099,10 @@ class FOTradingEngine {
             )
           )
         : Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, stagedTranche1Lots));
+    const enforcedLots = applyProfitLockLotReduction(
+      rawEnforcedLots,
+      !isForcedPaper && profitSizingCheck.reducePositionSizeBy50Pct
+    );
     if (
       drawdownLots === null &&
       !isForcedPaper &&
@@ -6037,6 +6087,101 @@ class FOTradingEngine {
       });
 
       this.autoExitCooldownUntil.delete(row.id);
+
+      // Unified Post-SL 15-Min Symbol/Strike Cooldown & Daily Kill-Switch (2.5% capital loss OR 2 consecutive SLs -> auto-pause Live -> Paper)
+      try {
+        const cleanSym = String(row.symbol || '').toUpperCase();
+        const optType = String(row.option_type || 'CE').toUpperCase();
+        if (status === 'SL_HIT' || netPnl < 0) {
+          const cdUntil = Date.now() + SYMBOL_SL_REENTRY_COOLDOWN_MIN * 60 * 1000;
+          this.symbolSlCooldownUntil.set(`${row.subscriber_id}:${cleanSym}:${optType}`, {
+            until: cdUntil,
+            symbol: cleanSym,
+          });
+          if (row.strike_price) {
+            this.symbolSlCooldownUntil.set(
+              `${row.subscriber_id}:${cleanSym}:${row.strike_price}:${optType}`,
+              { until: cdUntil, symbol: cleanSym }
+            );
+          }
+        }
+
+        const todayClosed = db
+          .prepare(
+            `SELECT trade_status, pnl FROM Subscriber_Trade_History
+             WHERE subscriber_id = ? AND trade_date = ? AND trade_status != 'OPEN'
+               AND is_archived_pre_reset = 0 AND instrument_type = 'ATM_OPTION'
+             ORDER BY updated_at DESC`
+          )
+          .all(row.subscriber_id, row.trade_date) as Array<{ trade_status: string; pnl: number }>;
+        let consecSls = 0;
+        let totalRealizedToday = 0;
+        for (const c of todayClosed) {
+          totalRealizedToday += Number(c.pnl || 0);
+        }
+        for (const c of todayClosed) {
+          if (c.trade_status === 'SL_HIT' || Number(c.pnl || 0) < 0) {
+            consecSls += 1;
+          } else {
+            break;
+          }
+        }
+        const cfgCheck = this.getStrategyConfig(row.subscriber_id);
+        let allocatedCapitalForKs = 100000;
+        try {
+          const capRow = db
+            .prepare('SELECT account_capital_inr FROM Precision_Engine_Config WHERE id = 1')
+            .get() as { account_capital_inr?: number } | undefined;
+          if (capRow?.account_capital_inr && Number.isFinite(capRow.account_capital_inr)) {
+            allocatedCapitalForKs = Math.max(10000, Number(capRow.account_capital_inr));
+          }
+        } catch {
+          allocatedCapitalForKs = 100000;
+        }
+        const cb = evaluateDailyKillSwitchAndProfitSizing({
+          accountCapitalInr: allocatedCapitalForKs,
+          dailyRealizedPnl: totalRealizedToday,
+          dailyMtmPnl: totalRealizedToday,
+          configuredMaxLossInr: cfgCheck.dailyLossLimitInr,
+          consecutiveLosses: consecSls,
+        });
+        if (cb.shouldAutoPauseLiveToPaper && row.execution_mode === 'BROKER_LIVE') {
+          db.prepare(
+            `UPDATE FO_Strategy_Config SET execution_mode = 'PAPER_TRADING', updated_at = ? WHERE execution_mode = 'BROKER_LIVE'`
+          ).run(exitTimestampIso);
+          try {
+            db.prepare(
+              `UPDATE Global_Trading_Mode SET trading_mode = 'PAPER', updated_by = 'kill_switch', updated_at = ? WHERE id = 1`
+            ).run(exitTimestampIso);
+          } catch {
+            // ignore if table not created yet
+          }
+          try {
+            db.prepare(
+              `UPDATE Precision_Engine_Config SET trading_mode = 'PAPER_FIRST_5_DAYS', updated_by = 'kill_switch', updated_at = ? WHERE id = 1`
+            ).run(exitTimestampIso);
+          } catch {
+            // ignore if table not created yet
+          }
+          this.logOrderExecutionEvent({
+            subscriberId: row.subscriber_id,
+            tradeId: row.id,
+            exchange: rowExchangeForCharges,
+            optionSymbol: row.option_symbol || row.symbol,
+            side: side === 'BUY' ? 'SELL' : 'BUY',
+            requestedQty: qty,
+            executedQty: qty,
+            averagePrice: finalExit,
+            brokerOrderId: exitBrokerOrderId,
+            orderStatus: 'PAUSED_TO_PAPER',
+            eventType: 'KILL_SWITCH_TRIGGERED',
+            message: cb.killSwitchReason || 'Daily Kill-Switch triggered: Live Trading auto-paused to Paper Mode.',
+          });
+        }
+      } catch {
+        // Non-fatal kill-switch telemetry
+      }
+
       try {
         db.prepare(
           `UPDATE Broker_Position_Alerts SET is_resolved = 1, resolved_at = ? WHERE id = ? AND is_resolved = 0`

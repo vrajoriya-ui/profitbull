@@ -6549,7 +6549,7 @@ export class AngelBrokerService {
       positionSide: 'BUY' | 'SELL';
       quantity: number;
       lots?: number;
-      exchange?: 'NFO' | 'MCX';
+      exchange?: 'NFO' | 'BFO' | 'MCX';
       stopLossPrice: number;
       targetPrice: number;
       producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
@@ -6576,7 +6576,8 @@ export class AngelBrokerService {
     }
 
     const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
-    const slExchange: 'NFO' | 'MCX' = params.exchange === 'MCX' ? 'MCX' : 'NFO';
+    const slExchange: 'NFO' | 'BFO' | 'MCX' =
+      params.exchange === 'MCX' ? 'MCX' : params.exchange === 'BFO' ? 'BFO' : 'NFO';
     const cachedMeta = this.nfoByTradingSymbol.get(String(params.tradingsymbol || '').toUpperCase());
     const tick = cachedMeta?.tickSize && cachedMeta.tickSize >= 0.01 ? cachedMeta.tickSize : 0.05;
     const roundTick = (val: number) => Number(Math.max(tick, Math.round(val / tick) * tick).toFixed(2));
@@ -6750,7 +6751,7 @@ export class AngelBrokerService {
       positionSide: 'BUY' | 'SELL';
       quantity: number;
       lots?: number;
-      exchange?: 'NFO' | 'MCX';
+      exchange?: 'NFO' | 'BFO' | 'MCX';
       stopLossPrice: number;
       targetPrice: number;
       producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
@@ -6768,7 +6769,8 @@ export class AngelBrokerService {
     message: string;
   }> {
     const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
-    const slExchange: 'NFO' | 'MCX' = params.exchange === 'MCX' ? 'MCX' : 'NFO';
+    const slExchange: 'NFO' | 'BFO' | 'MCX' =
+      params.exchange === 'MCX' ? 'MCX' : params.exchange === 'BFO' ? 'BFO' : 'NFO';
     const cachedMeta = this.nfoByTradingSymbol.get(String(params.tradingsymbol || '').toUpperCase());
     const tick = cachedMeta?.tickSize && cachedMeta.tickSize >= 0.01 ? cachedMeta.tickSize : 0.05;
     const roundTick = (val: number) => Number(Math.max(tick, Math.round(val / tick) * tick).toFixed(2));

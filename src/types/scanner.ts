@@ -2435,6 +2435,15 @@ export interface PrecisionIndicatorSnapshot {
   avg10Volume: number;
   candleCount5m: number;
   candleCount15m: number;
+  ema50_15m?: number;
+  supertrend15m?: 'GREEN' | 'RED' | 'NEUTRAL';
+  adx14_15m?: number;
+  atrSqueezeRatio?: number;
+  inNoTradeDeadZone?: boolean;
+  opposingOiChange?: number;
+  opposingOiUnwinding?: boolean;
+  atmIv?: number;
+  ivCrushDetected?: boolean;
 }
 
 export interface PrecisionStrikeCandidate {
@@ -2574,6 +2583,7 @@ export interface PrecisionTradePosition {
   reserve_lots?: number;
   weighted_avg_price?: number;
   tranche_completed_keys?: string[];
+  protectiveSlOrderId?: string | null;
 }
 
 export interface PrecisionCooldownItem {
@@ -2612,6 +2622,9 @@ export interface PrecisionDailyGuardrailState {
   autoTradingLocked: boolean;
   lockReason: string | null;
   activeCooldowns: PrecisionCooldownItem[];
+  capitalLossKillSwitchInr?: number;
+  profitSizingReduced50Pct?: boolean;
+  liveAutoPausedToPaper?: boolean;
 }
 
 export interface PrecisionAlertEntry {
