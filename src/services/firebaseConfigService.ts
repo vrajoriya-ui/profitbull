@@ -163,12 +163,7 @@ export async function signInFirebaseAdminWithGoogle(): Promise<User> {
 export async function fetchGlobalAdminSettingsFromFirestore(): Promise<PersistedGlobalSettingsSnapshot | null> {
   const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
   try {
-    let snap;
-    try {
-      snap = await getDocFromServer(ref);
-    } catch {
-      snap = await getDoc(ref);
-    }
+    const snap = await getDoc(ref);
     if (!snap.exists()) {
       return null;
     }
@@ -302,13 +297,9 @@ export async function saveGlobalAdminSettingsToFirestore(
 
   let existingSnap = null;
   try {
-    existingSnap = await getDocFromServer(ref);
+    existingSnap = await getDoc(ref);
   } catch {
-    try {
-      existingSnap = await getDoc(ref);
-    } catch {
-      existingSnap = null;
-    }
+    existingSnap = null;
   }
 
   const existingVersion =
