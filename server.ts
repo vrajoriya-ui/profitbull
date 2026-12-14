@@ -29,10 +29,15 @@ import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
+import {
+  FirestorePersistenceError,
+  mergeAdminConsoleStateInFirestore,
+} from './server/firebaseAdminFirestore.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
 import {
   createRateLimiter,
+  encryptSensitivePayload,
   extractBearerToken,
   extractEventStreamToken,
 } from './server/security.ts';
@@ -635,13 +640,27 @@ async function startServer() {
   });
 
   // Direct Admin-controlled single-device subscriber login via registered mobile number (no OTP)
-  app.post('/api/auth/mobile-login', authRateLimiter, (req, res) => {
+  app.post('/api/auth/mobile-login', authRateLimiter, async (req, res) => {
     try {
       const { mobileNumber, identifier, fullName, inviteCode, deviceId, deviceLabel, preferredLanguage } = req.body || {};
       const resolvedDeviceId =
         typeof deviceId === 'string' && deviceId.trim()
           ? deviceId.trim()
           : extractDeviceIdHeader(req) || undefined;
+
+      // On cold Cloud Run instances, sync the latest subscribers from Firestore before authenticating
+      try {
+        await subscriptionService.syncSubscribersFromFirestoreStrict('subscriber-login-sync');
+      } catch (syncErr: any) {
+        if (syncErr instanceof FirestorePersistenceError) {
+          return res.status(syncErr.statusCode).json({
+            success: false,
+            errorCode: syncErr.errorCode,
+            error: 'Unable to verify subscriber access with Firestore right now. Please retry.',
+          });
+        }
+      }
+
       const result = subscriptionService.loginSubscriberByMobile({
         mobileNumber,
         identifier,
@@ -659,6 +678,17 @@ async function startServer() {
           error: 'Please use the dedicated Admin Login page to access the Admin Console.',
         });
       }
+
+      // Persist updated registered device ID & session metadata to Firestore `subscribers`
+      await subscriptionService
+        .persistSubscriberToFirestoreStrict(
+          result.session.mobileNumber || result.session.email,
+          result.session.email
+        )
+        .catch((err) =>
+          console.warn('[Firestore] Failed to persist subscriber device ID on login:', err?.message || err)
+        );
+
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.json({
         success: true,
@@ -1475,10 +1505,10 @@ async function startServer() {
     requireActiveSubscriptionOrAdmin
   );
 
-  // Read-only Global Trading Mode status for Dashboard & Live Trading read-only indicators
+  // Read-only Global Trading Mode status directly from Firestore app_config
   app.get('/api/trading-mode', async (_req, res) => {
     try {
-      const status = await tradingModeService.getStatus({ forceIpProbe: false });
+      const status = await tradingModeService.getStatusFromFirestoreStrict({ forceIpProbe: false });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
@@ -1488,30 +1518,27 @@ async function startServer() {
         updatedAt: status.updatedAt,
       });
     } catch (err: any) {
-      res.status(500).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to read global trading mode.',
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to read global trading mode from Firestore.',
       });
     }
   });
 
-  // Read-only persisted Master Trading Control Panel config (active 24/7 even when admin is logged out)
-  app.get('/api/system-trading-config', async (req, res) => {
+  // Read-only persisted Master Trading Control Panel config directly from Firestore app_config
+  app.get('/api/system-trading-config', async (_req, res) => {
     try {
-      const localCfg = systemTradingConfigService.getConfig();
-      const shouldSyncCloud =
-        req.query.syncCloud === 'true' ||
-        (localCfg.version <= 1 && localCfg.updatedBy === 'system');
-      if (shouldSyncCloud) {
-        await systemTradingConfigService.hydrateFromFirestoreCloud('cloud-sync');
-      }
-      const config = systemTradingConfigService.getConfig();
+      const { config } = await systemTradingConfigService.readLatestFromFirestoreStrict('cloud-sync');
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, config });
     } catch (err: any) {
-      res.status(500).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to read system trading configuration.',
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to read system trading configuration from Firestore.',
       });
     }
   });
@@ -2157,6 +2184,41 @@ async function startServer() {
         algoEngine.syncRealBrokerMargin();
         const adminSubId = resolveAccountSubscriberId(session);
         foTradingEngine.reconcileBrokerOrderBook(adminSubId, { role: 'ADMIN' }).catch(() => {});
+
+        // Persist encrypted Admin broker credentials & status in server-only Firestore app_config/admin_console_state
+        const brokerStatusSnapshot = angelBrokerService.getStatus();
+        const connSnapshot = angelBrokerService.getConnectivityStatus();
+        const nowIso = new Date().toISOString();
+        await mergeAdminConsoleStateInFirestore(
+          {
+            brokerVault: {
+              clientId: String(clientCode || '').trim().toUpperCase().slice(0, 40),
+              apiKeyEnc:
+                typeof apiKey === 'string' && apiKey.trim()
+                  ? encryptSensitivePayload(apiKey.trim())
+                  : null,
+              mpinEnc:
+                typeof mpin === 'string' && mpin.trim()
+                  ? encryptSensitivePayload(mpin.trim())
+                  : null,
+              totpSecretEnc:
+                typeof totpSecret === 'string' && totpSecret.trim()
+                  ? encryptSensitivePayload(totpSecret.trim().toUpperCase().replace(/[\s-]/g, ''))
+                  : null,
+              verifiedStaticIpv4: String(
+                connSnapshot.reservedStaticIp || connSnapshot.registeredStaticIp || ''
+              ).trim(),
+              staticIpVerified: connSnapshot.staticIpVerificationStatus === 'VERIFIED',
+              verifiedAt: connSnapshot.lastVerifiedAt || null,
+              isConnected: Boolean(brokerStatusSnapshot.isConnected),
+              accountName: brokerStatusSnapshot.accountName || null,
+              lastConnectedAt: nowIso,
+              updatedBy: session.email,
+              updatedAt: nowIso,
+            },
+          },
+          session.email
+        );
       }
       res.status(result.success ? 200 : 400).json({
         ...result,
@@ -2165,44 +2227,80 @@ async function startServer() {
         algoState: buildScopedAlgoState(algoEngine.getState(), session),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to connect Angel One SmartAPI',
       });
     }
   });
 
-  app.post(['/api/algo/angel/disconnect', '/api/algo/angel/clear-credentials'], (req, res) => {
-    const session = (req as any).authSession;
-    if (session?.role !== 'ADMIN') {
-      subscriptionService.deleteSubscriberBrokerApi(session.email, req.ip);
-      const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
-      return res.json({
+  app.post(['/api/algo/angel/disconnect', '/api/algo/angel/clear-credentials'], async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      if (session?.role !== 'ADMIN') {
+        subscriptionService.deleteSubscriberBrokerApi(session.email, req.ip);
+        const scopedState = buildScopedAlgoState(algoEngine.getState(), session);
+        return res.json({
+          success: true,
+          message: 'Your personal Angel One SmartAPI credentials have been removed.',
+          brokerStatus: scopedState.brokerStatus,
+          algoState: scopedState,
+        });
+      }
+
+      angelBrokerService.clearCredentials();
+      algoEngine.setUseRealMoney(false);
+      tradingModeService.forceSafePaperFallback(
+        session.email,
+        'Angel One SmartAPI credentials cleared by Administrator'
+      );
+
+      const connSnapshot = angelBrokerService.getConnectivityStatus();
+      const nowIso = new Date().toISOString();
+      await mergeAdminConsoleStateInFirestore(
+        {
+          brokerVault: {
+            clientId: '',
+            apiKeyEnc: null,
+            mpinEnc: null,
+            totpSecretEnc: null,
+            verifiedStaticIpv4: String(
+              connSnapshot.reservedStaticIp || connSnapshot.registeredStaticIp || ''
+            ).trim(),
+            staticIpVerified: connSnapshot.staticIpVerificationStatus === 'VERIFIED',
+            verifiedAt: connSnapshot.lastVerifiedAt || null,
+            isConnected: false,
+            accountName: 'Angel One (Not Connected)',
+            lastConnectedAt: null,
+            updatedBy: session.email,
+            updatedAt: nowIso,
+          },
+        },
+        session.email
+      );
+
+      algoEngine.addSessionLog(
+        'SYSTEM',
+        'EVALUATING',
+        'ANGEL ONE CREDENTIALS CLEARED: Disconnected from broker.',
+        'API key and login credentials wiped. Global Trading Mode returned safely to PAPER TRADING.'
+      );
+      res.json({
         success: true,
-        message: 'Your personal Angel One SmartAPI credentials have been removed.',
-        brokerStatus: scopedState.brokerStatus,
-        algoState: scopedState,
+        message: 'Angel One SmartAPI credentials cleared. Account disconnected.',
+        brokerStatus: angelBrokerService.getStatus(),
+        algoState: algoEngine.getState(),
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
+        success: false,
+        errorCode: err?.errorCode,
+        error: err?.message || 'Failed to clear Angel One credentials in Firestore.',
       });
     }
-
-    angelBrokerService.clearCredentials();
-    algoEngine.setUseRealMoney(false);
-    tradingModeService.forceSafePaperFallback(
-      session.email,
-      'Angel One SmartAPI credentials cleared by Administrator'
-    );
-    algoEngine.addSessionLog(
-      'SYSTEM',
-      'EVALUATING',
-      'ANGEL ONE CREDENTIALS CLEARED: Disconnected from broker.',
-      'API key and login credentials wiped. Global Trading Mode returned safely to PAPER TRADING.'
-    );
-    res.json({
-      success: true,
-      message: 'Angel One SmartAPI credentials cleared. Account disconnected.',
-      brokerStatus: angelBrokerService.getStatus(),
-      algoState: algoEngine.getState(),
-    });
   });
 
   app.post('/api/algo/angel/set-key', (req, res) => {
@@ -3555,7 +3653,7 @@ async function startServer() {
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
 
-  app.post('/api/admin/nifty50-sector-options/config', requireAdmin, (req, res) => {
+  app.post('/api/admin/nifty50-sector-options/config', requireAdmin, async (req, res) => {
     try {
       const session = (req as any).authSession;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -3581,27 +3679,53 @@ async function startServer() {
         },
         session?.email || 'admin'
       );
+      await mergeAdminConsoleStateInFirestore(
+        { nifty50SectorOptionsConfig: config as unknown as Record<string, unknown> },
+        session?.email || 'admin'
+      );
       res.setHeader('Cache-Control', 'no-store');
       res.json({ success: true, config });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Unable to update Nifty 50 Sector Options config.',
       });
     }
   });
 
-  // Lightweight Admin summary counts for fast navigation badge sync (ETag 304 supported)
-  app.get('/api/admin/summary', (req, res) => {
-    return sendJsonWithEtag(req, res, {
-      success: true,
-      summary: subscriptionService.getAdminSummaryCounts(),
-      apiHealth: foTradingEngine.getApiHealthStatus(),
-    });
+  // Lightweight Admin summary counts read directly from Firestore `subscribers`
+  app.get('/api/admin/summary', async (req, res) => {
+    try {
+      const summary = await subscriptionService.getAdminSummaryCountsFromFirestoreStrict();
+      return sendJsonWithEtag(req, res, {
+        success: true,
+        summary,
+        apiHealth: foTradingEngine.getApiHealthStatus(),
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        success: false,
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to read subscriber summary from Firestore.',
+      });
+    }
   });
 
-  app.get('/api/admin/subscriptions', (req, res) => {
-    return sendJsonWithEtag(req, res, subscriptionService.getAdminDashboardData());
+  app.get('/api/admin/subscriptions', async (req, res) => {
+    try {
+      const dashboard = await subscriptionService.getAdminDashboardDataFromFirestoreStrict();
+      return sendJsonWithEtag(req, res, dashboard);
+    } catch (err: any) {
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        success: false,
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to read subscribers from Firestore.',
+      });
+    }
   });
 
   app.post('/api/admin/approved-emails', async (req, res) => {
@@ -3649,6 +3773,9 @@ async function startServer() {
         });
       }
 
+      // Immediately persist subscriber to Firestore `subscribers` and await confirmation
+      await subscriptionService.persistSubscriberToFirestoreStrict(record.id, session.email);
+
       res.status(201).json({
         success: true,
         record,
@@ -3656,14 +3783,16 @@ async function startServer() {
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to save subscriber record.',
       });
     }
   });
 
-  app.patch('/api/admin/approved-emails/:id', (req, res) => {
+  app.patch('/api/admin/approved-emails/:id', async (req, res) => {
     try {
       const session = (req as any).authSession;
       const { mobileNumber, fullName, email, notes, status, isActive } = req.body || {};
@@ -3678,14 +3807,19 @@ async function startServer() {
         isActive: typeof isActive === 'boolean' ? isActive : undefined,
         ipAddress: req.ip,
       });
+
+      await subscriptionService.persistSubscriberToFirestoreStrict(record.id, session.email);
+
       res.json({
         success: true,
         record,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to update subscriber record.',
       });
     }
@@ -3700,20 +3834,27 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/admin/approved-emails/:id', (req, res) => {
+  app.delete('/api/admin/approved-emails/:id', async (req, res) => {
     try {
       const session = (req as any).authSession;
       const deleted = subscriptionService.removeApprovedEmail(session.email, req.params.id, req.ip);
       if (!deleted) {
         return res.status(404).json({ success: false, error: 'Approved subscriber record not found.' });
       }
+      // Immediately delete from Firestore `subscribers` and await confirmation
+      await subscriptionService.deleteSubscriberRecordFromFirestoreStrict(
+        req.params.id,
+        session.email
+      );
       res.json({
         success: true,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to remove approved subscriber.',
       });
     }
@@ -3757,13 +3898,20 @@ async function startServer() {
         actorEmail: session.email,
         ipAddress: req.ip,
       });
+      const lookupKey =
+        result.subscription?.email || result.request?.mobileNumber || result.request?.email || '';
+      if (lookupKey) {
+        await subscriptionService.persistSubscriberToFirestoreStrict(lookupKey, session.email);
+      }
       res.json({
         success: true,
         ...result,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(statusCode).json({
         success: false,
         errorCode: err?.errorCode || 'APPROVAL_FAILED',
         error: err?.message || 'Failed to approve subscription request.',
@@ -3771,7 +3919,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/subscription-requests/:id/reject', (req, res) => {
+  app.post('/api/admin/subscription-requests/:id/reject', async (req, res) => {
     try {
       const session = (req as any).authSession;
       const { reason } = req.body || {};
@@ -3781,13 +3929,19 @@ async function startServer() {
         actorEmail: session.email,
         ipAddress: req.ip,
       });
+      const lookupKey = request.mobileNumber || request.email || '';
+      if (lookupKey) {
+        await subscriptionService.persistSubscriberToFirestoreStrict(lookupKey, session.email);
+      }
       res.json({
         success: true,
         request,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(statusCode).json({
         success: false,
         errorCode: err?.errorCode || 'REJECTION_FAILED',
         error: err?.message || 'Failed to reject subscription request.',
@@ -3807,13 +3961,16 @@ async function startServer() {
         actorEmail: session.email,
         ipAddress: req.ip,
       });
+      await subscriptionService.persistSubscriberToFirestoreStrict(req.params.id, session.email);
       res.json({
         success: true,
         ...result,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(statusCode).json({
         success: false,
         errorCode: err?.errorCode || 'APPROVAL_FAILED',
         error: err?.message || 'Failed to approve subscriber with plan.',
@@ -3839,14 +3996,20 @@ async function startServer() {
         notes,
         ipAddress: req.ip,
       });
+      await subscriptionService.persistSubscriberToFirestoreStrict(
+        subscription.email || subscription.mobileNumber || '',
+        session.email
+      );
       res.status(201).json({
         success: true,
         subscription,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to assign subscription.',
       });
     }
@@ -3864,14 +4027,20 @@ async function startServer() {
         planCode: planCode === 'QUARTERLY' || planCode === 'MONTHLY' ? planCode : undefined,
         ipAddress: req.ip,
       });
+      await subscriptionService.persistSubscriberToFirestoreStrict(
+        subscription.email || subscription.mobileNumber || '',
+        session.email
+      );
       res.json({
         success: true,
         subscription,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to update subscription.',
       });
     }
@@ -3901,7 +4070,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/subscribers/logout', (req, res) => {
+  app.post('/api/admin/subscribers/logout', async (req, res) => {
     try {
       const admin = (req as any).authSession;
       const { email, approvedId, mobileNumber, all } = req.body || {};
@@ -3917,14 +4086,24 @@ async function startServer() {
             mobileNumber: mobileNumber ? String(mobileNumber) : undefined,
             ipAddress: req.ip,
           });
+      if (all) {
+        await subscriptionService.persistAllSubscribersToFirestoreStrict(admin.email);
+      } else {
+        const key = String(approvedId || email || mobileNumber || '').trim();
+        if (key) {
+          await subscriptionService.persistSubscriberToFirestoreStrict(key, admin.email);
+        }
+      }
       res.json({
         success: true,
         ...result,
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to log out subscriber(s).',
       });
     }
@@ -4125,7 +4304,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/fo/config', (req, res) => {
+  app.post('/api/admin/fo/config', async (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
@@ -4147,6 +4326,22 @@ async function startServer() {
       );
       if (!sanitizedBody.subscriberId) {
         algoEngine.setAlgoEnabled(Boolean(config.isAutoEnabled && !config.emergencyStopActive));
+        await systemTradingConfigService.saveAndApplyAllPersistent(
+          {
+            auto_trading_enabled: Boolean(config.isAutoEnabled),
+            scanner_enabled: Boolean(config.scannerEnabled),
+            trailing_sl_enabled: Boolean(config.trailingSlEnabled),
+            min_risk_reward_ratio: Math.max(2.0, Number(config.riskRewardRatio || 2.0)),
+            max_risk_per_trade_inr: Number(config.riskAmountPerTradeInr || 1000),
+            daily_max_loss_inr: Number(config.dailyLossLimitInr || 1500),
+            max_trades_per_day: Number(config.maxNormalTrades || 3),
+            max_open_positions: Number(config.maxOpenPositions || 2),
+            max_concurrent_trades: Number(config.maxOpenPositions || 2),
+            no_recovery_averaging: Boolean(config.noRecoveryAveraging),
+            auto_square_off_time_ist: config.squareOffTime || '15:15',
+          },
+          admin.email
+        );
       }
       subscriptionService.logAudit({
         actorEmail: admin.email,
@@ -4177,8 +4372,10 @@ async function startServer() {
         overview,
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to update F&O strategy configuration.',
       });
     }
@@ -4194,16 +4391,18 @@ async function startServer() {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
       const forceIpProbe = String(req.query.refresh || '').trim() === '1';
-      const status = await tradingModeService.getStatus({ forceIpProbe });
+      const status = await tradingModeService.getStatusFromFirestoreStrict({ forceIpProbe });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
         status,
       });
     } catch (err: any) {
-      res.status(500).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to fetch Global Trading Mode.',
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to fetch Global Trading Mode from Firestore.',
       });
     }
   });
@@ -4273,9 +4472,15 @@ async function startServer() {
         overview,
       });
     } catch (err: any) {
-      const fallbackStatus = await tradingModeService.getStatus({ forceIpProbe: false }).catch(() => null);
-      res.status(err?.statusCode || 400).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      const fallbackStatus =
+        err instanceof FirestorePersistenceError
+          ? null
+          : await tradingModeService.getStatus({ forceIpProbe: false }).catch(() => null);
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Unable to change Global Trading Mode.',
         status: fallbackStatus,
       });
@@ -4285,12 +4490,13 @@ async function startServer() {
   // ============================================================================
   // ADMIN-ONLY DRAWDOWN TRADE SETTINGS
   // ============================================================================
-  app.get('/api/admin/drawdown-trade-settings', requireAdmin, (req, res) => {
+  app.get('/api/admin/drawdown-trade-settings', requireAdmin, async (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
+      await systemTradingConfigService.readLatestFromFirestoreStrict('admin-drawdown-fetch');
       const settings = drawdownTradeSettingsService.getSettings();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -4298,14 +4504,16 @@ async function startServer() {
         settings,
       });
     } catch (err: any) {
-      res.status(500).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to load Drawdown Trade Settings.',
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error: err?.message || 'Failed to load Drawdown Trade Settings from Firestore.',
       });
     }
   });
 
-  app.post('/api/admin/drawdown-trade-settings', requireAdmin, (req, res) => {
+  app.post('/api/admin/drawdown-trade-settings', requireAdmin, async (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
@@ -4341,6 +4549,16 @@ async function startServer() {
         actorEmail: admin.email,
       });
 
+      // Immediately persist Drawdown settings to Firestore `app_config` & await confirmation
+      await systemTradingConfigService.saveAndApplyAllPersistent(
+        {
+          drawdown_mode_enabled: settings.is_enabled,
+          drawdown_trade_count: settings.drawdown_trade_count,
+          drawdown_lot_size: settings.drawdown_lot_size,
+        },
+        admin.email
+      );
+
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
@@ -4367,9 +4585,12 @@ async function startServer() {
           : 'Drawdown Trade Settings saved (currently paused).',
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 400).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Unable to save Drawdown Trade Settings.',
+        errorCode: err?.errorCode,
+        error: err?.message || 'Failed to update Drawdown Trade Settings.',
       });
     }
   });
@@ -4646,6 +4867,31 @@ async function startServer() {
         actorEmail: admin.email,
       });
       foTradingEngine.syncStaticIpMismatchAlert();
+
+      const brokerStatusSnap = angelBrokerService.getStatus();
+      const nowIso = new Date().toISOString();
+      await mergeAdminConsoleStateInFirestore(
+        {
+          brokerVault: {
+            clientId: String(brokerStatusSnap.clientCode || '').trim().toUpperCase(),
+            apiKeyEnc: null,
+            mpinEnc: null,
+            totpSecretEnc: null,
+            verifiedStaticIpv4: String(
+              connectivity.reservedStaticIp || connectivity.registeredStaticIp || ''
+            ).trim(),
+            staticIpVerified: connectivity.staticIpVerificationStatus === 'VERIFIED',
+            verifiedAt: connectivity.lastVerifiedAt || null,
+            isConnected: Boolean(brokerStatusSnap.isConnected),
+            accountName: brokerStatusSnap.accountName || null,
+            lastConnectedAt: brokerStatusSnap.lastLoginTime || null,
+            updatedBy: admin.email,
+            updatedAt: nowIso,
+          },
+        },
+        admin.email
+      );
+
       subscriptionService.logAudit({
         actorEmail: admin.email,
         actorRole: 'ADMIN',
@@ -4670,8 +4916,10 @@ async function startServer() {
         overview,
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
+        errorCode: err?.errorCode,
         error: err?.message || 'Failed to update Registered Static IP configuration.',
       });
     }
@@ -5418,19 +5666,16 @@ async function startServer() {
 
   // ============================================================================
   // Master Trading Control Panel — Persistent System Trading Config (/api/admin/system-trading-config)
-  // Centralized in Firestore (/app_config/global_admin_settings) + local cache; survives restarts & logout.
+  // Always reads/writes directly to Firestore `/app_config/global_admin_settings` & `/app_config/admin_console_state`.
   // ============================================================================
-  app.get('/api/admin/system-trading-config', requireAdmin, async (req, res) => {
+  app.get('/api/admin/system-trading-config', requireAdmin, async (_req, res) => {
     try {
-      const localCfg = systemTradingConfigService.getConfig();
-      const shouldSyncCloud =
-        req.query.syncCloud === 'true' ||
-        (localCfg.version <= 1 && localCfg.updatedBy === 'system');
-      if (shouldSyncCloud) {
-        await systemTradingConfigService.hydrateFromFirestoreCloud('admin-cloud-sync');
-      }
-      const config = systemTradingConfigService.getConfig();
-      const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+      const { config } = await systemTradingConfigService.readLatestFromFirestoreStrict(
+        'admin-cloud-sync'
+      );
+      const globalTradingModeStatus = await tradingModeService.getStatusFromFirestoreStrict({
+        forceIpProbe: false,
+      });
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
@@ -5438,9 +5683,13 @@ async function startServer() {
         globalTradingModeStatus,
       });
     } catch (err: any) {
-      res.status(500).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to load Master Trading Control Panel configuration.',
+        errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
+        error:
+          err?.message ||
+          'Failed to load Master Trading Control Panel configuration from Firestore.',
       });
     }
   });
@@ -5453,9 +5702,11 @@ async function startServer() {
         body.version !== undefined && Number.isFinite(Number(body.version)) && Number(body.version) >= 1
           ? Math.round(Number(body.version))
           : undefined;
-      const updatedConfig = systemTradingConfigService.saveAndApplyAll(body, admin.email, {
-        explicitVersion,
-      });
+      const updatedConfig = await systemTradingConfigService.saveAndApplyAllPersistent(
+        body,
+        admin.email,
+        { explicitVersion }
+      );
 
       subscriptionService.logAudit({
         actorEmail: admin.email,
@@ -5489,12 +5740,16 @@ async function startServer() {
         success: true,
         config: updatedConfig,
         globalTradingModeStatus,
-        message: 'All settings saved to database and applied across Paper & Live engines.',
+        message: 'All settings saved to Firestore and applied across Paper & Live engines.',
       });
     } catch (err: any) {
-      res.status(400).json({
+      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to save Master Trading Control Panel configuration.',
+        errorCode: err?.errorCode,
+        error:
+          err?.message ||
+          'Failed to save Master Trading Control Panel configuration to Firestore.',
       });
     }
   });
@@ -6226,13 +6481,49 @@ async function startServer() {
     });
   });
 
-  // Always hydrate persistent Admin Settings from Firestore BEFORE starting HTTP listener & trading engines
+  // Always hydrate persistent Admin Settings (`app_config`) & Subscribers (`subscribers`)
+  // directly from Google Cloud Firestore BEFORE starting HTTP listener & trading engines
   drawdownTradeSettingsService.ensureSchema();
   try {
-    await systemTradingConfigService.bootstrapAndSyncAllEnginesAsync('system-boot');
+    const bootCloud = await systemTradingConfigService.bootstrapAndSyncAllEnginesAsync('system-boot');
+    tradingModeService.applyPersistedModeFromFirestore({
+      tradingMode: bootCloud.globalTradingMode,
+      ...(bootCloud.adminConsoleState?.tradingMode || {}),
+    });
+    if (
+      bootCloud.adminConsoleState?.nifty50SectorOptionsConfig &&
+      typeof bootCloud.adminConsoleState.nifty50SectorOptionsConfig === 'object'
+    ) {
+      nifty50SectorOptionsEngine.updateConfig(
+        bootCloud.adminConsoleState.nifty50SectorOptionsConfig as any,
+        'system-boot'
+      );
+    }
+    if (
+      bootCloud.adminConsoleState?.brokerVault?.verifiedStaticIpv4 &&
+      !angelBrokerService.getConnectivityStatus().reservedStaticIp
+    ) {
+      await angelBrokerService
+        .updateRegisteredStaticIps({
+          reservedStaticIp: bootCloud.adminConsoleState.brokerVault.verifiedStaticIpv4,
+          explicitAdminAuthorization: true,
+          actorEmail: 'system-boot',
+        })
+        .catch(() => {});
+    }
+    console.log(
+      `[Boot] Hydrated Admin Console config from Firestore (v${bootCloud.config.version}, mode=${bootCloud.globalTradingMode}).`
+    );
   } catch (err: any) {
-    console.warn('[Boot] Falling back to local persisted config:', err?.message || err);
+    console.error('[Boot] Firestore app_config startup hydration failed:', err?.message || err);
     systemTradingConfigService.bootstrapAndSyncAllEngines('system-boot');
+  }
+
+  try {
+    const syncedSubscribers = await subscriptionService.syncSubscribersFromFirestoreStrict('system-boot');
+    console.log(`[Boot] Hydrated ${syncedSubscribers} subscriber(s) from Firestore.`);
+  } catch (err: any) {
+    console.error('[Boot] Firestore subscribers startup hydration failed:', err?.message || err);
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {

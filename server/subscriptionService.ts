@@ -14,6 +14,14 @@ import {
 } from './security';
 import { emailService } from './emailService';
 import { angelBrokerService, generateTOTPFromSecret } from './angelBrokerService';
+import {
+  deleteSubscriberFromFirestore,
+  listSubscribersFromFirestore,
+  mergeAdminConsoleStateInFirestore,
+  readAdminConsoleStateFromFirestore,
+  upsertSubscriberInFirestore,
+  type FirestoreSubscriberDoc,
+} from './firebaseAdminFirestore';
 import type {
   ApprovedEmailRecord,
   ApprovedEmailStatus,
@@ -6750,6 +6758,389 @@ class SubscriptionService {
         updated_at: String(r.updated_at),
       };
     });
+  }
+
+  // ==========================================================================
+  // DEDICATED FIRESTORE `subscribers` COLLECTION PERSISTENCE (CLOUD RUN SAFE)
+  // Persists all subscriber details (name, email/ID, plan, start/expiry dates,
+  // active/blocked status, registered device ID) directly in Google Cloud Firestore.
+  // ==========================================================================
+
+  public buildFirestoreSubscriberDoc(approvedIdOrEmailOrMobile: string): FirestoreSubscriberDoc | null {
+    const db = getDb();
+    const raw = String(approvedIdOrEmailOrMobile || '').trim();
+    if (!raw) return null;
+
+    let row = db
+      .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
+      .get(raw) as any;
+
+    if (!row) {
+      const rec = this.getApprovedEmailRecord(raw);
+      if (rec) {
+        row = db.prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1').get(rec.id) as any;
+      }
+    }
+    if (!row) return null;
+
+    const cleanEmail = normalizeEmail(row.email);
+    if (cleanEmail === DEFAULT_ADMIN_EMAIL) {
+      return null;
+    }
+
+    const approved = this.mapApprovedRow(row);
+    const userRow = db
+      .prepare(
+        `SELECT id, email, full_name, phone, active_device_id, active_device_label
+         FROM Users
+         WHERE email = ? OR (phone IS NOT NULL AND phone = ?)
+         LIMIT 1`
+      )
+      .get(cleanEmail, approved.mobileNumber || '__NONE__') as any;
+
+    const subs = this.querySubscriberSubscriptions(cleanEmail, approved.mobileNumber);
+    const latestSub = subs[0] || null;
+    const nowMs = Date.now();
+
+    let status: FirestoreSubscriberDoc['status'] = 'PENDING';
+    if (approved.status === 'BLOCKED' || !approved.isActive) {
+      status = 'BLOCKED';
+    } else if (approved.status === 'REJECTED') {
+      status = 'REJECTED';
+    } else if (approved.status === 'APPROVED') {
+      if (latestSub && latestSub.status === 'EXPIRED') {
+        status = 'EXPIRED';
+      } else if (
+        latestSub &&
+        latestSub.expiry_date &&
+        Date.parse(latestSub.expiry_date) <= nowMs
+      ) {
+        status = 'EXPIRED';
+      } else {
+        status = 'ACTIVE';
+      }
+    }
+
+    const planCode: 'MONTHLY' | 'QUARTERLY' | null =
+      latestSub?.plan_code === 'QUARTERLY'
+        ? 'QUARTERLY'
+        : latestSub?.plan_code === 'MONTHLY'
+        ? 'MONTHLY'
+        : null;
+
+    const validityMonths: 1 | 3 | null =
+      latestSub?.validity_months === 3
+        ? 3
+        : latestSub?.validity_months === 1
+        ? 1
+        : planCode === 'QUARTERLY'
+        ? 3
+        : planCode === 'MONTHLY'
+        ? 1
+        : null;
+
+    const subStatus: FirestoreSubscriberDoc['subscriptionStatus'] =
+      latestSub?.status === 'ACTIVE' ||
+      latestSub?.status === 'EXPIRED' ||
+      latestSub?.status === 'SUSPENDED' ||
+      latestSub?.status === 'CANCELLED'
+        ? latestSub.status
+        : null;
+
+    return {
+      id: approved.id,
+      subscriberId: userRow?.id || null,
+      name: approved.fullName || userRow?.full_name || null,
+      email: cleanEmail,
+      mobileNumber: approved.mobileNumber || userRow?.phone || null,
+      subscriptionPlan: planCode,
+      subscriptionPlanName: latestSub?.plan_name || null,
+      validityMonths,
+      subscriptionId: latestSub?.id || null,
+      subscriptionStatus: subStatus,
+      startDate: latestSub?.start_date || null,
+      expiryDate: latestSub?.expiry_date || null,
+      approvalStatus: approved.status,
+      isActive: approved.isActive,
+      status,
+      registeredDeviceId: userRow?.active_device_id || null,
+      registeredDeviceLabel: userRow?.active_device_label || null,
+      approvedAt: approved.approvedAt || null,
+      addedBy: approved.addedBy || 'admin',
+      notes: approved.notes || null,
+      amountPaid: Number(latestSub?.amount_paid || 0),
+      transactionId: latestSub?.transaction_id || null,
+      createdAt: approved.createdAt,
+      updatedAt: approved.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  public async persistSubscriberToFirestoreStrict(
+    approvedIdOrEmailOrMobile: string,
+    actorEmail = 'admin'
+  ): Promise<FirestoreSubscriberDoc | null> {
+    const docPayload = this.buildFirestoreSubscriberDoc(approvedIdOrEmailOrMobile);
+    if (!docPayload) return null;
+    const saved = await upsertSubscriberInFirestore(docPayload);
+    await mergeAdminConsoleStateInFirestore({ subscribersInitialized: true }, actorEmail).catch(
+      () => {}
+    );
+    return saved;
+  }
+
+  public async persistAllSubscribersToFirestoreStrict(actorEmail = 'admin'): Promise<number> {
+    const db = getDb();
+    const rows = db
+      .prepare('SELECT id FROM Approved_Emails WHERE email != ?')
+      .all(DEFAULT_ADMIN_EMAIL) as Array<{ id: string }>;
+    let count = 0;
+    for (const r of rows) {
+      const docPayload = this.buildFirestoreSubscriberDoc(r.id);
+      if (!docPayload) continue;
+      await upsertSubscriberInFirestore(docPayload);
+      count += 1;
+    }
+    await mergeAdminConsoleStateInFirestore({ subscribersInitialized: true }, actorEmail);
+    return count;
+  }
+
+  public async deleteSubscriberRecordFromFirestoreStrict(
+    approvedId: string,
+    actorEmail = 'admin'
+  ): Promise<void> {
+    await deleteSubscriberFromFirestore(approvedId);
+    await mergeAdminConsoleStateInFirestore({ subscribersInitialized: true }, actorEmail).catch(
+      () => {}
+    );
+  }
+
+  /**
+   * Reads the latest subscribers directly from the dedicated Firestore `subscribers`
+   * collection and reconciles local SQLite cache tables (`Approved_Emails`, `Users`,
+   * `User_Subscriptions`, `subscribers`). Throws `FirestorePersistenceError` (HTTP 503/500)
+   * on Firestore read failure instead of silently returning empty defaults.
+   */
+  public async syncSubscribersFromFirestoreStrict(actorEmail = 'firestore-sync'): Promise<number> {
+    const [remoteSubscribers, consoleState] = await Promise.all([
+      listSubscribersFromFirestore(),
+      readAdminConsoleStateFromFirestore(),
+    ]);
+
+    const db = getDb();
+    const isInitialized = Boolean(consoleState.data?.subscribersInitialized);
+
+    // One-time migration if Firestore `subscribers` has never been initialized yet
+    if (remoteSubscribers.length === 0 && !isInitialized) {
+      const localNonAdminRows = db
+        .prepare('SELECT id FROM Approved_Emails WHERE email != ?')
+        .all(DEFAULT_ADMIN_EMAIL) as Array<{ id: string }>;
+      if (localNonAdminRows.length > 0) {
+        return this.persistAllSubscribersToFirestoreStrict(actorEmail);
+      }
+      await mergeAdminConsoleStateInFirestore({ subscribersInitialized: true }, actorEmail);
+      return 0;
+    }
+
+    const nowIso = new Date().toISOString();
+    const plansByCode = new Map(this.getPlans().map((p) => [p.code, p]));
+    const remoteIds = new Set<string>();
+
+    for (const sub of remoteSubscribers) {
+      const cleanEmail = normalizeEmail(sub.email);
+      if (!cleanEmail || cleanEmail === DEFAULT_ADMIN_EMAIL) continue;
+      remoteIds.add(sub.id);
+
+      const effectiveApprovalStatus: ApprovedEmailStatus =
+        sub.approvalStatus === 'APPROVED' ||
+        sub.approvalStatus === 'BLOCKED' ||
+        sub.approvalStatus === 'REJECTED'
+          ? sub.approvalStatus
+          : 'PENDING';
+      const effectiveIsActive =
+        effectiveApprovalStatus === 'BLOCKED' || effectiveApprovalStatus === 'REJECTED'
+          ? 0
+          : sub.isActive
+          ? 1
+          : 0;
+
+      // 1. Upsert Approved_Emails by id (handling any conflicting email row cleanly)
+      const existingByEmail = db
+        .prepare('SELECT id FROM Approved_Emails WHERE email = ? LIMIT 1')
+        .get(cleanEmail) as { id: string } | undefined;
+      if (existingByEmail && existingByEmail.id !== sub.id) {
+        db.prepare('DELETE FROM Approved_Emails WHERE id = ?').run(existingByEmail.id);
+      }
+
+      db.prepare(
+        `INSERT INTO Approved_Emails
+         (id, email, mobile_number, full_name, status, is_active, approved_at, added_by, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           mobile_number = excluded.mobile_number,
+           full_name = excluded.full_name,
+           status = excluded.status,
+           is_active = excluded.is_active,
+           approved_at = excluded.approved_at,
+           added_by = excluded.added_by,
+           notes = excluded.notes,
+           updated_at = excluded.updated_at`
+      ).run(
+        sub.id,
+        cleanEmail,
+        sub.mobileNumber || null,
+        sub.name || null,
+        effectiveApprovalStatus,
+        effectiveIsActive,
+        sub.approvedAt || null,
+        sub.addedBy || 'admin',
+        sub.notes || null,
+        sub.createdAt || nowIso,
+        sub.updatedAt || nowIso
+      );
+
+      // 2. Upsert Users record & registered device ID
+      const existingUser = db
+        .prepare('SELECT id, active_device_id, active_device_label FROM Users WHERE email = ? LIMIT 1')
+        .get(cleanEmail) as
+        | { id: string; active_device_id: string | null; active_device_label: string | null }
+        | undefined;
+      const resolvedUserId = existingUser?.id || sub.subscriberId || `usr_${sub.id}`;
+
+      if (existingUser) {
+        db.prepare(
+          `UPDATE Users
+           SET full_name = COALESCE(?, full_name),
+               phone = COALESCE(?, phone),
+               active_device_id = COALESCE(?, active_device_id),
+               active_device_label = COALESCE(?, active_device_label),
+               updated_at = ?
+           WHERE id = ?`
+        ).run(
+          sub.name || null,
+          sub.mobileNumber || null,
+          sub.registeredDeviceId || null,
+          sub.registeredDeviceLabel || null,
+          sub.updatedAt || nowIso,
+          existingUser.id
+        );
+      } else {
+        const displayName =
+          sub.name ||
+          (isSyntheticMobileEmail(cleanEmail)
+            ? sub.mobileNumber || 'Subscriber'
+            : cleanEmail.split('@')[0]);
+        db.prepare(
+          `INSERT INTO Users
+           (id, email, full_name, phone, email_verified, active_device_id, active_device_label, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`
+        ).run(
+          resolvedUserId,
+          cleanEmail,
+          displayName,
+          sub.mobileNumber || null,
+          sub.registeredDeviceId || null,
+          sub.registeredDeviceLabel || null,
+          sub.createdAt || nowIso,
+          sub.updatedAt || nowIso
+        );
+      }
+
+      // 3. Upsert latest User_Subscriptions record if a plan is assigned
+      if (sub.subscriptionPlan && sub.startDate && sub.expiryDate) {
+        const planMeta = plansByCode.get(sub.subscriptionPlan);
+        const subRowId = sub.subscriptionId || `sub_fs_${sub.id}`;
+        const validityMonths = sub.validityMonths || (sub.subscriptionPlan === 'QUARTERLY' ? 3 : 1);
+        const planName =
+          sub.subscriptionPlanName ||
+          planMeta?.name ||
+          (sub.subscriptionPlan === 'QUARTERLY' ? '3 Months Plan' : '1 Month Plan');
+        const planId = planMeta?.id || (sub.subscriptionPlan === 'QUARTERLY' ? 'plan_quarterly' : 'plan_monthly');
+        const effectiveSubStatus: UserSubscriptionStatus =
+          sub.subscriptionStatus ||
+          (Date.parse(sub.expiryDate) > Date.now() ? 'ACTIVE' : 'EXPIRED');
+
+        db.prepare(
+          `INSERT INTO User_Subscriptions
+           (id, user_id, email, mobile_number, plan_id, plan_code, plan_name, validity_months, status,
+            start_date, expiry_date, amount_paid, transaction_id, created_by, approval_date, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             user_id = excluded.user_id,
+             email = excluded.email,
+             mobile_number = excluded.mobile_number,
+             plan_id = excluded.plan_id,
+             plan_code = excluded.plan_code,
+             plan_name = excluded.plan_name,
+             validity_months = excluded.validity_months,
+             status = excluded.status,
+             start_date = excluded.start_date,
+             expiry_date = excluded.expiry_date,
+             amount_paid = excluded.amount_paid,
+             transaction_id = excluded.transaction_id,
+             approval_date = excluded.approval_date,
+             notes = excluded.notes,
+             updated_at = excluded.updated_at`
+        ).run(
+          subRowId,
+          resolvedUserId,
+          cleanEmail,
+          sub.mobileNumber || null,
+          planId,
+          sub.subscriptionPlan,
+          planName,
+          validityMonths,
+          effectiveSubStatus,
+          sub.startDate,
+          sub.expiryDate,
+          Number(sub.amountPaid || 0),
+          sub.transactionId || null,
+          sub.addedBy || 'admin',
+          sub.approvedAt || sub.startDate,
+          sub.notes || null,
+          sub.createdAt || nowIso,
+          sub.updatedAt || nowIso
+        );
+
+        const expMs = Date.parse(sub.expiryDate);
+        const apprMs = Date.parse(sub.approvedAt || sub.startDate);
+        this.upsertPersistentSubscriberRecord({
+          userId: resolvedUserId,
+          email: cleanEmail,
+          mobileNumber: sub.mobileNumber || null,
+          fullName: sub.name || null,
+          planType: planCodeToPersistentPlanType(sub.subscriptionPlan, validityMonths),
+          status:
+            effectiveSubStatus === 'ACTIVE' && Number.isFinite(expMs) && expMs > Date.now()
+              ? 'approved'
+              : 'expired',
+          approvedAtMs: Number.isFinite(apprMs) ? apprMs : null,
+          expiresAtMs: Number.isFinite(expMs) ? expMs : null,
+        });
+      }
+    }
+
+    // 4. Remove local non-admin subscriber entries deleted in Firestore
+    const localRows = db
+      .prepare('SELECT id, email FROM Approved_Emails WHERE email != ?')
+      .all(DEFAULT_ADMIN_EMAIL) as Array<{ id: string; email: string }>;
+    for (const local of localRows) {
+      if (!remoteIds.has(local.id)) {
+        db.prepare('DELETE FROM Approved_Emails WHERE id = ?').run(local.id);
+      }
+    }
+
+    return remoteSubscribers.length;
+  }
+
+  public async getAdminDashboardDataFromFirestoreStrict(): Promise<AdminDashboardData> {
+    await this.syncSubscribersFromFirestoreStrict('admin-dashboard-fetch');
+    return this.getAdminDashboardData();
+  }
+
+  public async getAdminSummaryCountsFromFirestoreStrict() {
+    await this.syncSubscribersFromFirestoreStrict('admin-summary-fetch');
+    return this.getAdminSummaryCounts();
   }
 }
 

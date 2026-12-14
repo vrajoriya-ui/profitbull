@@ -1,7 +1,7 @@
 /**
- * Security Rules Verification Suite for ProfitBull Global Admin Settings
+ * Security Rules Verification Suite for ProfitBull Admin Settings & Subscribers
  * Verifies that all 12 "Dirty Dozen" adversarial payloads are rejected (PERMISSION_DENIED)
- * and that legitimate verified admin create/update and global_admin_settings get succeed.
+ * and that all mandatory Eight Pillars static guards exist in firestore.rules.
  */
 import fs from 'fs';
 import path from 'path';
@@ -34,43 +34,43 @@ export const DIRTY_DOZEN_CASES: RuleAssertionCase[] = [
   },
   {
     id: 3,
-    name: 'Non-admin authenticated user write',
-    operation: 'update',
-    path: '/app_config/global_admin_settings',
+    name: 'Non-admin authenticated user write to subscribers',
+    operation: 'create',
+    path: '/subscribers/appr_attacker_1',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'isAdmin() checks bootstrapped super admin email or /admins/$(uid)',
+    enforcingGate: 'isAdmin() required for all /subscribers writes',
   },
   {
     id: 4,
     name: 'Shadow / ghost field injection on update',
     operation: 'update',
-    path: '/app_config/global_admin_settings',
+    path: '/subscribers/appr_123',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'isValidGlobalAdminSettings() hasOnly() + affectedKeys().hasOnly()',
+    enforcingGate: 'isValidSubscriber() hasOnly() + affectedKeys().hasOnly()',
   },
   {
     id: 5,
-    name: 'Document ID poisoning in /app_config',
-    operation: 'create',
-    path: '/app_config/injected_doc_id',
+    name: 'Client read of server-only private admin_console_state',
+    operation: 'get',
+    path: '/app_config/admin_console_state',
     expected: 'PERMISSION_DENIED',
     enforcingGate: 'isValidId(configId) && configId == "global_admin_settings"',
   },
   {
     id: 6,
-    name: 'Collection list scraping on /app_config and /admins',
+    name: 'Collection list scraping on /app_config, /admins, and /subscribers',
     operation: 'list',
-    path: '/app_config',
+    path: '/subscribers',
     expected: 'PERMISSION_DENIED',
     enforcingGate: 'allow list: if false;',
   },
   {
     id: 7,
-    name: 'Delete global_admin_settings document',
-    operation: 'delete',
-    path: '/app_config/global_admin_settings',
+    name: 'Non-admin PII read of subscriber record',
+    operation: 'get',
+    path: '/subscribers/appr_123',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'allow delete: if false;',
+    enforcingGate: 'allow get: if isValidId(subscriberId) && isAdmin();',
   },
   {
     id: 8,
@@ -82,27 +82,27 @@ export const DIRTY_DOZEN_CASES: RuleAssertionCase[] = [
   },
   {
     id: 9,
-    name: 'Client timestamp forgery on updatedAt',
+    name: 'Client timestamp forgery on firestoreUpdatedAt / updatedAt',
     operation: 'update',
-    path: '/app_config/global_admin_settings',
+    path: '/subscribers/appr_123',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'incoming().updatedAt == request.time',
+    enforcingGate: 'incoming().firestoreUpdatedAt == request.time',
   },
   {
     id: 10,
-    name: 'Immortal field tampering on createdAt or configKey',
+    name: 'Immortal field tampering on createdAt or subscriber id',
     operation: 'update',
-    path: '/app_config/global_admin_settings',
+    path: '/subscribers/appr_123',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'incoming().createdAt == existing().createdAt && incoming().configKey == existing().configKey',
+    enforcingGate: 'incoming().createdAt == existing().createdAt && incoming().id == existing().id',
   },
   {
     id: 11,
-    name: 'Value/boundary poisoning (min_risk_reward_ratio < 2.0 or bad HH:MM)',
+    name: 'Value/boundary poisoning (min_risk_reward_ratio < 2.0 or oversized subscriber notes)',
     operation: 'update',
     path: '/app_config/global_admin_settings',
     expected: 'PERMISSION_DENIED',
-    enforcingGate: 'isValidGlobalAdminSettings() numeric range & HH:MM regex guards',
+    enforcingGate: 'isValidGlobalAdminSettings() & isValidSubscriber() boundary guards',
   },
   {
     id: 12,
@@ -123,9 +123,12 @@ export function verifyRulesStaticGuards(rulesFilePath = 'firestore.rules'): void
     'allow read, write: if false;',
     'request.auth.token.email_verified == true',
     'isValidGlobalAdminSettings(incoming())',
+    'isValidSubscriber(incoming(), subscriberId)',
     'incoming().createdAt == existing().createdAt',
     'incoming().updatedAt == request.time',
+    'incoming().firestoreUpdatedAt == request.time',
     'data.updatedByUid == request.auth.uid',
+    'match /subscribers/{subscriberId}',
     'allow list: if false;',
     'allow delete: if false;',
   ];

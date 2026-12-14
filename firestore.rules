@@ -33,6 +33,10 @@ service cloud.firestore {
       return val is string && val.size() == 5 && val.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
     }
 
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
     function isBootstrappedSuperAdmin() {
       return isVerifiedEmail() && request.auth.token.email == 'vrajoriya@gmail.com';
     }
@@ -307,7 +311,122 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function requiredSubscriberKeys() {
+      return [
+        'id',
+        'email',
+        'approvalStatus',
+        'isActive',
+        'status',
+        'addedBy',
+        'amountPaid',
+        'createdAt',
+        'updatedAt',
+        'firestoreUpdatedAt'
+      ];
+    }
+
+    function allowedSubscriberKeys() {
+      return [
+        'id',
+        'subscriberId',
+        'name',
+        'email',
+        'mobileNumber',
+        'subscriptionPlan',
+        'subscriptionPlanName',
+        'validityMonths',
+        'subscriptionId',
+        'subscriptionStatus',
+        'startDate',
+        'expiryDate',
+        'approvalStatus',
+        'isActive',
+        'status',
+        'registeredDeviceId',
+        'registeredDeviceLabel',
+        'approvedAt',
+        'addedBy',
+        'notes',
+        'amountPaid',
+        'transactionId',
+        'createdAt',
+        'updatedAt',
+        'firestoreUpdatedAt'
+      ];
+    }
+
+    function mutableSubscriberKeys() {
+      return [
+        'subscriberId',
+        'name',
+        'email',
+        'mobileNumber',
+        'subscriptionPlan',
+        'subscriptionPlanName',
+        'validityMonths',
+        'subscriptionId',
+        'subscriptionStatus',
+        'startDate',
+        'expiryDate',
+        'approvalStatus',
+        'isActive',
+        'status',
+        'registeredDeviceId',
+        'registeredDeviceLabel',
+        'approvedAt',
+        'addedBy',
+        'notes',
+        'amountPaid',
+        'transactionId',
+        'updatedAt',
+        'firestoreUpdatedAt'
+      ];
+    }
+
+    function isValidSubscriberCore(data, subscriberId) {
+      return isValidId(data.id) &&
+        data.id == subscriberId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        data.approvalStatus is string && data.approvalStatus.size() <= 32 &&
+        (data.approvalStatus == 'APPROVED' || data.approvalStatus == 'PENDING' || data.approvalStatus == 'BLOCKED' || data.approvalStatus == 'REJECTED') &&
+        data.isActive is bool &&
+        data.status is string && data.status.size() <= 32 &&
+        (data.status == 'ACTIVE' || data.status == 'BLOCKED' || data.status == 'PENDING' || data.status == 'REJECTED' || data.status == 'EXPIRED') &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 160 &&
+        data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= 10000000 &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64 &&
+        data.firestoreUpdatedAt is timestamp;
+    }
+
+    function isValidSubscriberOptionals(data) {
+      return (!('subscriberId' in data) || isOptionalString(data.subscriberId, 128)) &&
+        (!('name' in data) || isOptionalString(data.name, 160)) &&
+        (!('mobileNumber' in data) || isOptionalString(data.mobileNumber, 32)) &&
+        (!('subscriptionPlan' in data) || data.subscriptionPlan == null || (data.subscriptionPlan is string && data.subscriptionPlan.size() <= 32 && (data.subscriptionPlan == 'MONTHLY' || data.subscriptionPlan == 'QUARTERLY'))) &&
+        (!('subscriptionPlanName' in data) || isOptionalString(data.subscriptionPlanName, 120)) &&
+        (!('validityMonths' in data) || data.validityMonths == null || (data.validityMonths is number && (data.validityMonths == 1 || data.validityMonths == 3))) &&
+        (!('subscriptionId' in data) || isOptionalString(data.subscriptionId, 128)) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus == null || (data.subscriptionStatus is string && data.subscriptionStatus.size() <= 32 && (data.subscriptionStatus == 'ACTIVE' || data.subscriptionStatus == 'EXPIRED' || data.subscriptionStatus == 'SUSPENDED' || data.subscriptionStatus == 'CANCELLED'))) &&
+        (!('startDate' in data) || isOptionalString(data.startDate, 64)) &&
+        (!('expiryDate' in data) || isOptionalString(data.expiryDate, 64)) &&
+        (!('registeredDeviceId' in data) || isOptionalString(data.registeredDeviceId, 160)) &&
+        (!('registeredDeviceLabel' in data) || isOptionalString(data.registeredDeviceLabel, 160)) &&
+        (!('approvedAt' in data) || isOptionalString(data.approvedAt, 64)) &&
+        (!('notes' in data) || isOptionalString(data.notes, 500)) &&
+        (!('transactionId' in data) || isOptionalString(data.transactionId, 160));
+    }
+
+    function isValidSubscriber(data, subscriberId) {
+      return data.keys().hasAll(requiredSubscriberKeys()) &&
+        data.keys().hasOnly(allowedSubscriberKeys()) &&
+        isValidSubscriberCore(data, subscriberId) &&
+        isValidSubscriberOptionals(data);
+    }
+
     // Single Centralized Global Configuration Document (Non-PII)
+    // Server-only private docs (e.g. admin_console_state) remain default-denied to client SDKs.
     match /app_config/{configId} {
       allow get: if isValidId(configId) && configId == 'global_admin_settings';
       allow list: if false;
@@ -342,6 +461,26 @@ service cloud.firestore {
         isBootstrappedSuperAdmin();
       allow update: if false;
       allow delete: if isValidId(adminUid) && isBootstrappedSuperAdmin();
+    }
+
+    // Persistent Subscribers Collection (Strict PII Isolation — Verified Admin Only)
+    match /subscribers/{subscriberId} {
+      allow get: if isValidId(subscriberId) && isAdmin();
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriber(incoming(), subscriberId) &&
+        incoming().firestoreUpdatedAt == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriber(incoming(), subscriberId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().firestoreUpdatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableSubscriberKeys()) &&
+        isAdmin();
+      allow delete: if isValidId(subscriberId) && isAdmin();
     }
   }
 }

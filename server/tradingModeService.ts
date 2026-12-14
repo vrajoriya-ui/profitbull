@@ -7,6 +7,14 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { precisionTradingEngine } from './precisionTradingEngine';
 import { autonomousTradingDaemon } from './autonomousTradingDaemon';
+import { systemTradingConfigService } from './systemTradingConfigService';
+import {
+  mergeAdminConsoleStateInFirestore,
+  readAdminConsoleStateFromFirestore,
+  readGlobalAdminSettingsFromFirestore,
+  writeGlobalAdminSettingsToFirestore,
+  type FirestoreAdminConsoleTradingModeState,
+} from './firebaseAdminFirestore';
 import type { GlobalTradingMode, GlobalTradingModeStatus } from '../src/types/scanner';
 
 const MODE_SWITCH_GUARD_MS = 2_500;
@@ -199,6 +207,71 @@ class TradingModeService {
     };
   }
 
+  public applyPersistedModeFromFirestore(
+    modeState: Partial<FirestoreAdminConsoleTradingModeState> & { tradingMode: GlobalTradingMode }
+  ): GlobalTradingMode {
+    this.ensureSchema();
+    const targetMode: GlobalTradingMode = modeState.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER';
+    const currentRow = this.getRow();
+    const nowIso = modeState.updatedAt || new Date().toISOString();
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO Global_Trading_Mode (
+        id, trading_mode, previous_mode, updated_by, updated_at, switch_count, last_switch_reason
+      ) VALUES ('global', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        trading_mode = excluded.trading_mode,
+        previous_mode = excluded.previous_mode,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at,
+        switch_count = excluded.switch_count,
+        last_switch_reason = excluded.last_switch_reason`
+    ).run(
+      targetMode,
+      modeState.previousMode ?? currentRow.previous_mode,
+      modeState.updatedBy || currentRow.updated_by || 'firestore-sync',
+      nowIso,
+      Number.isFinite(Number(modeState.switchCount))
+        ? Math.max(0, Math.round(Number(modeState.switchCount)))
+        : Number(currentRow.switch_count || 0),
+      modeState.lastSwitchReason ?? currentRow.last_switch_reason
+    );
+    return this.syncAllEngines(modeState.updatedBy || 'firestore-sync');
+  }
+
+  public async getStatusFromFirestoreStrict(options?: {
+    forceIpProbe?: boolean;
+  }): Promise<GlobalTradingModeStatus> {
+    const [globalDoc, consoleStateDoc] = await Promise.all([
+      readGlobalAdminSettingsFromFirestore(),
+      readAdminConsoleStateFromFirestore(),
+    ]);
+
+    const firestoreModeState = consoleStateDoc.data?.tradingMode;
+    const resolvedMode: GlobalTradingMode =
+      firestoreModeState?.tradingMode === 'LIVE' || globalDoc.globalTradingMode === 'LIVE'
+        ? 'LIVE'
+        : 'PAPER';
+
+    this.applyPersistedModeFromFirestore({
+      tradingMode: resolvedMode,
+      previousMode: firestoreModeState?.previousMode ?? null,
+      updatedBy:
+        firestoreModeState?.updatedBy ||
+        (typeof globalDoc.data?.updatedByUid === 'string'
+          ? globalDoc.data.updatedByUid
+          : 'firestore-sync'),
+      updatedAt:
+        firestoreModeState?.updatedAt ||
+        globalDoc.updatedAt ||
+        new Date().toISOString(),
+      switchCount: firestoreModeState?.switchCount,
+      lastSwitchReason: firestoreModeState?.lastSwitchReason ?? null,
+    });
+
+    return this.getStatus(options);
+  }
+
   public async getStatus(options?: { forceIpProbe?: boolean }): Promise<GlobalTradingModeStatus> {
     if (options?.forceIpProbe) {
       try {
@@ -301,6 +374,27 @@ class TradingModeService {
           ? params.reason.trim().slice(0, 240)
           : `Switched from ${currentMode} to ${params.targetMode} via Settings`;
 
+      // Persist directly to Firestore app_config and await confirmation BEFORE updating local state
+      const currentSysConfig = systemTradingConfigService.getConfig();
+      await writeGlobalAdminSettingsToFirestore(
+        currentSysConfig,
+        params.targetMode,
+        params.actorEmail
+      );
+      await mergeAdminConsoleStateInFirestore(
+        {
+          tradingMode: {
+            tradingMode: params.targetMode,
+            previousMode: currentMode,
+            updatedBy: params.actorEmail,
+            updatedAt: nowIso,
+            switchCount: nextCount,
+            lastSwitchReason: reason,
+          },
+        },
+        params.actorEmail
+      );
+
       const db = getDb();
       db.prepare(
         `INSERT INTO Global_Trading_Mode (
@@ -359,6 +453,25 @@ class TradingModeService {
         reason.slice(0, 240)
       );
       this.lastSwitchCompletedAtMs = Date.now();
+      const nowIso = new Date().toISOString();
+      const nextCount = Number(row.switch_count || 0) + 1;
+      const currentSysConfig = systemTradingConfigService.getConfig();
+      writeGlobalAdminSettingsToFirestore(currentSysConfig, 'PAPER', actorEmail).catch((err) =>
+        console.warn('[TradingMode] Background Firestore PAPER fallback sync failed:', err?.message || err)
+      );
+      mergeAdminConsoleStateInFirestore(
+        {
+          tradingMode: {
+            tradingMode: 'PAPER',
+            previousMode: current,
+            updatedBy: actorEmail,
+            updatedAt: nowIso,
+            switchCount: nextCount,
+            lastSwitchReason: reason.slice(0, 240),
+          },
+        },
+        actorEmail
+      ).catch(() => {});
     }
     return this.syncAllEngines(actorEmail);
   }

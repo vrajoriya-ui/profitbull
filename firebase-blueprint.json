@@ -162,16 +162,64 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "role", "createdAt"]
+    },
+    "SubscriberRecord": {
+      "title": "Subscriber Record",
+      "description": "Persistent subscriber profile, plan validity, active/blocked status, and registered device ID stored in the dedicated subscribers collection. Contains PII; strictly restricted to Administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subscriberId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 180 },
+        "mobileNumber": { "type": "string", "maxLength": 32 },
+        "subscriptionPlan": { "type": "string", "enum": ["MONTHLY", "QUARTERLY"], "maxLength": 32 },
+        "subscriptionPlanName": { "type": "string", "maxLength": 120 },
+        "validityMonths": { "type": "number" },
+        "subscriptionId": { "type": "string", "maxLength": 128 },
+        "subscriptionStatus": { "type": "string", "enum": ["ACTIVE", "EXPIRED", "SUSPENDED", "CANCELLED"], "maxLength": 32 },
+        "startDate": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "expiryDate": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "approvalStatus": { "type": "string", "enum": ["APPROVED", "PENDING", "BLOCKED", "REJECTED"], "maxLength": 32 },
+        "isActive": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ACTIVE", "BLOCKED", "PENDING", "REJECTED", "EXPIRED"], "maxLength": 32 },
+        "registeredDeviceId": { "type": "string", "maxLength": 160 },
+        "registeredDeviceLabel": { "type": "string", "maxLength": 160 },
+        "approvedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "addedBy": { "type": "string", "maxLength": 160 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "amountPaid": { "type": "number" },
+        "transactionId": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "firestoreUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "email",
+        "approvalStatus",
+        "isActive",
+        "status",
+        "addedBy",
+        "amountPaid",
+        "createdAt",
+        "updatedAt",
+        "firestoreUpdatedAt"
+      ]
     }
   },
   "firestore": {
     "/app_config/{configId}": {
       "schema": { "$ref": "#/entities/GlobalAdminSettings" },
-      "description": "Single centralized global configuration document at /app_config/global_admin_settings (non-PII trading rules, risk parameters, manual lot settings, and polling preferences)."
+      "description": "Centralized Admin Console configuration documents in app_config (global_admin_settings for non-PII strategy/risk/mode settings; admin_console_state is server-only Admin SDK private vault state)."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRegistryEntry" },
       "description": "Trusted administrator UID allowlist for RBAC verification."
+    },
+    "/subscribers/{subscriberId}": {
+      "schema": { "$ref": "#/entities/SubscriberRecord" },
+      "description": "Dedicated persistent collection storing all ProfitBull subscriber records (PII isolated strictly to verified Administrators)."
     }
   }
 }

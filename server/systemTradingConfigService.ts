@@ -6,8 +6,14 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { precisionTradingEngine } from './precisionTradingEngine';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
-import firebaseAppletConfig from '../firebase-applet-config.json';
-import type { SystemTradingConfig } from '../src/types/scanner';
+import {
+  mergeAdminConsoleStateInFirestore,
+  readAdminConsoleStateFromFirestore,
+  readGlobalAdminSettingsFromFirestore,
+  writeGlobalAdminSettingsToFirestore,
+  type FirestoreAdminConsoleStateDoc,
+} from './firebaseAdminFirestore';
+import type { GlobalTradingMode, SystemTradingConfig } from '../src/types/scanner';
 
 // ============================================================================
 // DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
@@ -124,24 +130,6 @@ function clampNum(
 
 function sanitizeBool(val: unknown, fallback: boolean): boolean {
   return typeof val === 'boolean' ? val : fallback;
-}
-
-function decodeFirestoreRestValue(field: any): unknown {
-  if (!field || typeof field !== 'object') return undefined;
-  if ('booleanValue' in field) return Boolean(field.booleanValue);
-  if ('integerValue' in field) return Number(field.integerValue);
-  if ('doubleValue' in field) return Number(field.doubleValue);
-  if ('stringValue' in field) return String(field.stringValue);
-  if ('timestampValue' in field) return String(field.timestampValue);
-  if ('nullValue' in field) return null;
-  if ('mapValue' in field && field.mapValue?.fields) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(field.mapValue.fields)) {
-      out[k] = decodeFirestoreRestValue(v);
-    }
-    return out;
-  }
-  return undefined;
 }
 
 class SystemTradingConfigService {
@@ -502,6 +490,78 @@ class SystemTradingConfigService {
   }
 
   /**
+   * Awaits confirmation from Google Cloud Firestore (`/app_config/global_admin_settings`
+   * and `/app_config/admin_console_state`) BEFORE updating the local SQLite cache and
+   * active trading engines, guaranteeing settings survive Cloud Run restarts & scaling.
+   */
+  public async saveAndApplyAllPersistent(
+    patch: Partial<SystemTradingConfig>,
+    actorEmail: string,
+    options?: {
+      explicitVersion?: number;
+      updatedAtIso?: string;
+      globalTradingMode?: GlobalTradingMode;
+    }
+  ): Promise<SystemTradingConfig> {
+    this.ensureSchema();
+    const cur = this.getConfig();
+    const nowIso = options?.updatedAtIso || new Date().toISOString();
+    const nextVersion =
+      options?.explicitVersion && Number.isFinite(options.explicitVersion)
+        ? Math.max(Number(cur.version || 1), Math.round(options.explicitVersion))
+        : Number(cur.version || 0) + 1;
+    const cleanActor = String(actorEmail || 'admin').slice(0, 120);
+
+    const candidate = this.mergeAndSanitize(patch, cur, {
+      version: nextVersion,
+      updatedBy: cleanActor,
+      updatedAt: nowIso,
+    });
+
+    // Resolve current global trading mode if not explicitly provided
+    let effectiveMode: GlobalTradingMode = options?.globalTradingMode === 'LIVE' ? 'LIVE' : 'PAPER';
+    if (!options?.globalTradingMode) {
+      try {
+        const db = getDb();
+        const modeRow = db
+          .prepare(`SELECT trading_mode FROM Global_Trading_Mode WHERE id = 'global' LIMIT 1`)
+          .get() as { trading_mode?: string } | undefined;
+        if (modeRow?.trading_mode === 'LIVE') {
+          effectiveMode = 'LIVE';
+        }
+      } catch {
+        effectiveMode = 'PAPER';
+      }
+    }
+
+    // Write directly to Firestore and await confirmation BEFORE returning success
+    const persisted = await writeGlobalAdminSettingsToFirestore(
+      candidate,
+      effectiveMode,
+      cleanActor
+    );
+    await mergeAdminConsoleStateInFirestore(
+      {
+        drawdownTradeSettings: {
+          is_enabled: candidate.drawdown_mode_enabled,
+          drawdown_trade_count: candidate.drawdown_trade_count,
+          drawdown_lot_size: candidate.drawdown_lot_size,
+          updatedBy: cleanActor,
+          updatedAt: persisted.updatedAt,
+        },
+        version: persisted.version,
+      },
+      cleanActor
+    );
+
+    this.lastCloudHydratedAt = persisted.updatedAt;
+    return this.saveAndApplyAll(candidate, cleanActor, {
+      explicitVersion: persisted.version,
+      updatedAtIso: persisted.updatedAt,
+    });
+  }
+
+  /**
    * Propagates the persistent DB config to every active Paper and Live engine.
    * Called both on server boot AND immediately upon saving in the Master Control Panel.
    */
@@ -645,80 +705,103 @@ class SystemTradingConfigService {
   }
 
   /**
+   * Reads the latest Admin Console configuration directly from Google Cloud Firestore
+   * (`/app_config/global_admin_settings` and `/app_config/admin_console_state`).
+   * Throws `FirestorePersistenceError` (HTTP 503/500) on read failure instead of
+   * silently falling back to an empty/default object.
+   */
+  public async readLatestFromFirestoreStrict(
+    actorEmail = 'firestore-sync'
+  ): Promise<{
+    hydrated: boolean;
+    config: SystemTradingConfig;
+    globalTradingMode: GlobalTradingMode;
+    adminConsoleState: FirestoreAdminConsoleStateDoc | null;
+  }> {
+    this.ensureSchema();
+    const [globalDoc, consoleStateDoc] = await Promise.all([
+      readGlobalAdminSettingsFromFirestore(),
+      readAdminConsoleStateFromFirestore(),
+    ]);
+
+    if (!globalDoc.exists || !globalDoc.data) {
+      // First-run bootstrap on a brand-new database: seed initial doc in Firestore & await confirmation
+      const localSeed = this.getConfig();
+      const persisted = await writeGlobalAdminSettingsToFirestore(
+        localSeed,
+        'PAPER',
+        actorEmail
+      );
+      const seededConfig = this.saveAndApplyAll(localSeed, actorEmail, {
+        explicitVersion: persisted.version,
+        updatedAtIso: persisted.updatedAt,
+      });
+      this.lastCloudHydratedAt = persisted.updatedAt;
+      return {
+        hydrated: true,
+        config: seededConfig,
+        globalTradingMode: 'PAPER',
+        adminConsoleState: consoleStateDoc.data,
+      };
+    }
+
+    const decoded = globalDoc.data;
+    const rawLotOverride = decoded.custom_lot_size_override;
+    const patch: Partial<SystemTradingConfig> = {
+      ...(decoded as Partial<SystemTradingConfig>),
+      max_concurrent_trades:
+        decoded.max_concurrent_trades !== undefined
+          ? Number(decoded.max_concurrent_trades)
+          : decoded.max_open_positions !== undefined
+          ? Number(decoded.max_open_positions)
+          : undefined,
+      custom_lot_size_override:
+        rawLotOverride === null ||
+        rawLotOverride === undefined ||
+        Number(rawLotOverride) === 0
+          ? null
+          : Number(rawLotOverride),
+    };
+
+    const hydratedConfig = this.saveAndApplyAll(
+      patch,
+      typeof decoded.updatedByUid === 'string' && decoded.updatedByUid.trim()
+        ? decoded.updatedByUid.trim()
+        : actorEmail,
+      {
+        explicitVersion: globalDoc.version,
+        updatedAtIso: globalDoc.updatedAt || new Date().toISOString(),
+      }
+    );
+    this.lastCloudHydratedAt = new Date().toISOString();
+
+    const effectiveMode: GlobalTradingMode =
+      consoleStateDoc.data?.tradingMode?.tradingMode === 'LIVE' ||
+      globalDoc.globalTradingMode === 'LIVE'
+        ? 'LIVE'
+        : 'PAPER';
+
+    return {
+      hydrated: true,
+      config: hydratedConfig,
+      globalTradingMode: effectiveMode,
+      adminConsoleState: consoleStateDoc.data,
+    };
+  }
+
+  /**
    * Fetches the single global configuration document directly from Firebase Firestore
-   * (`/app_config/global_admin_settings`) so server restarts & Cloud Run cold starts
-   * always hydrate the Admin's saved settings BEFORE initializing trading engines.
+   * (`/app_config/global_admin_settings`) via Firebase Admin SDK.
    */
   public async hydrateFromFirestoreCloud(
     actorEmail = 'firestore-sync'
-  ): Promise<{ hydrated: boolean; config: SystemTradingConfig; globalTradingMode?: 'PAPER' | 'LIVE' }> {
-    this.ensureSchema();
-    const currentLocal = this.getConfig();
-
-    const projectId = String(firebaseAppletConfig?.projectId || '').trim();
-    const databaseId = String(firebaseAppletConfig?.firestoreDatabaseId || '(default)').trim();
-    const apiKey = String(firebaseAppletConfig?.apiKey || '').trim();
-    if (!projectId || !apiKey || projectId === 'remixed-project-id') {
-      return { hydrated: false, config: currentLocal };
-    }
-
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/app_config/global_admin_settings?key=${encodeURIComponent(apiKey)}`;
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timeoutId));
-
-      if (res.status === 404 || !res.ok) {
-        return { hydrated: false, config: currentLocal };
-      }
-
-      const payload = (await res.json()) as { fields?: Record<string, any> };
-      if (!payload?.fields || typeof payload.fields !== 'object') {
-        return { hydrated: false, config: currentLocal };
-      }
-
-      const decoded: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(payload.fields)) {
-        decoded[k] = decodeFirestoreRestValue(v);
-      }
-
-      const cloudVersion = Math.max(1, Math.round(Number(decoded.version || 1)));
-      const localIsDefaultSeed =
-        currentLocal.version <= 1 && currentLocal.updatedBy === 'system';
-
-      if (localIsDefaultSeed || cloudVersion >= currentLocal.version) {
-        const patch: Partial<SystemTradingConfig> = {
-          ...(decoded as Partial<SystemTradingConfig>),
-          custom_lot_size_override:
-            decoded.custom_lot_size_override === null ||
-            decoded.custom_lot_size_override === undefined ||
-            Number(decoded.custom_lot_size_override) === 0
-              ? null
-              : Number(decoded.custom_lot_size_override),
-        };
-        const hydratedConfig = this.saveAndApplyAll(patch, actorEmail, {
-          explicitVersion: cloudVersion,
-          updatedAtIso:
-            typeof decoded.updatedAt === 'string' ? decoded.updatedAt : new Date().toISOString(),
-        });
-        this.lastCloudHydratedAt = new Date().toISOString();
-        return {
-          hydrated: true,
-          config: hydratedConfig,
-          globalTradingMode: decoded.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
-        };
-      }
-
-      return { hydrated: false, config: currentLocal };
-    } catch (err: any) {
-      console.warn('[SystemTradingConfig] Firestore startup hydration skipped:', err?.message || err);
-      return { hydrated: false, config: currentLocal };
-    }
+  ): Promise<{
+    hydrated: boolean;
+    config: SystemTradingConfig;
+    globalTradingMode?: GlobalTradingMode;
+    adminConsoleState?: FirestoreAdminConsoleStateDoc | null;
+  }> {
+    return this.readLatestFromFirestoreStrict(actorEmail);
   }
 
   public getLastCloudHydratedAt(): string | null {
@@ -733,11 +816,18 @@ class SystemTradingConfigService {
 
   public async bootstrapAndSyncAllEnginesAsync(
     actorEmail = 'system-boot'
-  ): Promise<SystemTradingConfig> {
-    const cloudResult = await this.hydrateFromFirestoreCloud(actorEmail);
-    const cfg = cloudResult.config || this.getConfig();
-    this.syncAllEngines(cfg, actorEmail);
-    return cfg;
+  ): Promise<{
+    config: SystemTradingConfig;
+    globalTradingMode: GlobalTradingMode;
+    adminConsoleState: FirestoreAdminConsoleStateDoc | null;
+  }> {
+    const cloudResult = await this.readLatestFromFirestoreStrict(actorEmail);
+    this.syncAllEngines(cloudResult.config, actorEmail);
+    return {
+      config: cloudResult.config,
+      globalTradingMode: cloudResult.globalTradingMode,
+      adminConsoleState: cloudResult.adminConsoleState,
+    };
   }
 }
 
