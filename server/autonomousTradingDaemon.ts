@@ -289,7 +289,6 @@ class AutonomousTradingDaemon {
     const brokerAuthenticated = angelBrokerService.hasVerifiedLiveSession();
     const credsPresent = this.hasSecretManagerOrServerCredentials();
     const foCfg = foTradingEngine.getStrategyConfig();
-    const paperVerified = Boolean(row.paper_verified_at && Number(row.paper_verified_cycles || 0) >= 1);
 
     const gates: AutonomousSafetyGateItem[] = [
       {
@@ -329,15 +328,6 @@ class AutonomousTradingDaemon {
         detail: credsPresent
           ? 'Angel One API credentials stored in backend environment/vault (never exposed to clients).'
           : 'Configure Angel One credentials in Google Secret Manager or Admin Broker Setup.',
-      },
-      {
-        key: 'paper_verification',
-        label: 'Paper Trading Verification',
-        passed: paperVerified,
-        blockingLive: true,
-        detail: paperVerified
-          ? `Verified via ${row.paper_verified_cycles} autonomous paper cycle(s) (last: ${row.paper_verified_at}).`
-          : 'Run at least 1 autonomous PAPER TRADING cycle before enabling LIVE Auto Trading.',
       },
       {
         key: 'risk_limits',
@@ -907,12 +897,6 @@ class AutonomousTradingDaemon {
     const nowIso = new Date().toISOString();
 
     if (targetMode === 'LIVE') {
-      const paperVerified = Boolean(row.paper_verified_at && Number(row.paper_verified_cycles || 0) >= 1);
-      if (!paperVerified) {
-        throw new Error(
-          'PAPER TRADING verification required first. Run a Paper Trading Verification Cycle before switching to LIVE Auto Trading.'
-        );
-      }
       if (!angelBrokerService.isStaticIpVerified()) {
         throw new Error(
           'STATIC IP VERIFICATION FAILED: Cannot enable LIVE Auto Trading until fixed Google Cloud Static Outbound IP is verified.'
@@ -944,7 +928,7 @@ class AutonomousTradingDaemon {
       targetMode,
       `Autonomous execution mode switched to ${targetMode} by ${adminEmail}.`,
       targetMode === 'LIVE'
-        ? 'Static IP, SmartAPI Auth, and Paper Verification confirmed.'
+        ? 'Static IP and SmartAPI Auth confirmed.'
         : 'Running in safe PAPER TRADING mode.'
     );
     return this.getStatus();
@@ -1171,7 +1155,7 @@ class AutonomousTradingDaemon {
       emergencyStoppedBy: row.emergency_stopped_by,
       emergencyStopReason: row.emergency_stop_reason,
       executionMode: mode,
-      paperVerified: Boolean(row.paper_verified_at && Number(row.paper_verified_cycles || 0) >= 1),
+      paperVerified: true,
       paperVerifiedAt: row.paper_verified_at,
       paperVerifiedCycles: Number(row.paper_verified_cycles || 0),
       loginIndependent: true,

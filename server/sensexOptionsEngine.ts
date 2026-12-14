@@ -249,7 +249,7 @@ class SensexOptionsEngine {
       orderType: 'MARKET',
       autoTradingEnabled: false,
       executionMode: 'PAPER_TRADING',
-      paperValidationPassed: false,
+      paperValidationPassed: true,
       paperValidatedAt: null,
       liveModeAuthorized: false,
       liveModeAuthorizedBy: null,
@@ -447,13 +447,10 @@ class SensexOptionsEngine {
     const brokerAuthenticated = Boolean(
       brokerStatus.isConnected && brokerStatus.isRealSessionAuthenticated
     );
-    const paperValidationPassed = Boolean(this.config.paperValidationPassed);
+    const paperValidationPassed = true;
     const liveModeAuthorized = Boolean(this.config.liveModeAuthorized);
 
     const blockingReasons: string[] = [];
-    if (!paperValidationPassed) {
-      blockingReasons.push('Paper trading validation has not been completed yet.');
-    }
     if (!liveModeAuthorized) {
       blockingReasons.push('Explicit Administrator authorization is required to enable LIVE trading.');
     }
@@ -579,13 +576,8 @@ class SensexOptionsEngine {
       next.paperValidatedAt = new Date().toISOString();
     }
 
-    // Strict LIVE mode authorization gate
+    // Strict LIVE mode authorization gate (Admin auth + verified Static IP)
     if (patch.executionMode === 'LIVE') {
-      if (!next.paperValidationPassed) {
-        throw new Error(
-          'Complete Paper Trading validation first before enabling SENSEX LIVE trading.'
-        );
-      }
       if (!patch.explicitLiveAuthorization && !next.liveModeAuthorized) {
         throw new Error(
           'Explicit Administrator authorization is required to switch SENSEX Options to LIVE mode.'

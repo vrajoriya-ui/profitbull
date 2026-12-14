@@ -29,9 +29,14 @@ import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
+import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
+import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
+import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
 import {
   FirestorePersistenceError,
   mergeAdminConsoleStateInFirestore,
+  readAdminConsoleStateFromFirestore,
+  writeGlobalAdminSettingsToFirestore,
 } from './server/firebaseAdminFirestore.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
@@ -1499,6 +1504,7 @@ async function startServer() {
       '/api/directional-momentum',
       '/api/precision-engine',
       '/api/nifty50-sector-options',
+      '/api/integrated-opportunities',
       '/api/trading-mode',
       '/api/system-trading-config',
     ],
@@ -1710,6 +1716,42 @@ async function startServer() {
       res.status(err?.statusCode || 400).json({
         success: false,
         error: err?.message || 'Failed to export performance report.',
+      });
+    }
+  });
+
+  // Sync latest Angel One broker orders/fills into subscriber/admin Daily Performance Ledger
+  app.post('/api/performance/sync-broker', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const brokerCtx =
+        session?.role === 'ADMIN'
+          ? { role: 'ADMIN' as const }
+          : { role: 'SUBSCRIBER' as const, subscriberEmail: session?.email };
+      const subscriberKey = resolveAccountSubscriberId(session);
+      const reconciliation = await foTradingEngine.reconcileBrokerOrderBook(subscriberKey, brokerCtx);
+      lastAutoReconcileByUser.set(subscriberKey, Date.now());
+      const book = await angelBrokerService.getAngelBookSnapshot(brokerCtx);
+      if (reconciliation.error) {
+        return res.status(400).json({
+          success: false,
+          error: reconciliation.error,
+          reconciliation,
+          book,
+        });
+      }
+      const message = `Synced ${reconciliation.syncedCount} order(s), imported ${reconciliation.importedCount} fill(s), and closed ${reconciliation.closedCount} position(s) from Angel One.`;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        message,
+        reconciliation,
+        book,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'Unable to sync broker order history.',
       });
     }
   });
@@ -2209,7 +2251,10 @@ async function startServer() {
                 connSnapshot.reservedStaticIp || connSnapshot.registeredStaticIp || ''
               ).trim(),
               staticIpVerified: connSnapshot.staticIpVerificationStatus === 'VERIFIED',
-              verifiedAt: connSnapshot.lastVerifiedAt || null,
+              verifiedAt:
+                connSnapshot.lastSuccessfulIpVerificationAt ||
+                connSnapshot.lastIpVerificationAt ||
+                null,
               isConnected: Boolean(brokerStatusSnapshot.isConnected),
               accountName: brokerStatusSnapshot.accountName || null,
               lastConnectedAt: nowIso,
@@ -2270,7 +2315,10 @@ async function startServer() {
               connSnapshot.reservedStaticIp || connSnapshot.registeredStaticIp || ''
             ).trim(),
             staticIpVerified: connSnapshot.staticIpVerificationStatus === 'VERIFIED',
-            verifiedAt: connSnapshot.lastVerifiedAt || null,
+            verifiedAt:
+              connSnapshot.lastSuccessfulIpVerificationAt ||
+              connSnapshot.lastIpVerificationAt ||
+              null,
             isConnected: false,
             accountName: 'Angel One (Not Connected)',
             lastConnectedAt: null,
@@ -3650,6 +3698,28 @@ async function startServer() {
     }
   });
 
+  // Integrated Multi-Engine Qualified Trade Opportunities (Top Opportunities Card)
+  app.get('/api/integrated-opportunities', async (req, res) => {
+    try {
+      const rawLimit = Number(req.query.limit ?? 12);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 12;
+      const forceRefresh =
+        String(req.query.refresh || '').trim() === '1' ||
+        String(req.query.refresh || '').trim().toLowerCase() === 'true';
+      const result = await integratedQualificationEngine.evaluateIntegratedOpportunities({
+        limit,
+        forceRefresh,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'Failed to evaluate integrated qualified opportunities.',
+      });
+    }
+  });
+
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
 
@@ -4881,7 +4951,10 @@ async function startServer() {
               connectivity.reservedStaticIp || connectivity.registeredStaticIp || ''
             ).trim(),
             staticIpVerified: connectivity.staticIpVerificationStatus === 'VERIFIED',
-            verifiedAt: connectivity.lastVerifiedAt || null,
+            verifiedAt:
+              connectivity.lastSuccessfulIpVerificationAt ||
+              connectivity.lastIpVerificationAt ||
+              null,
             isConnected: Boolean(brokerStatusSnap.isConnected),
             accountName: brokerStatusSnap.accountName || null,
             lastConnectedAt: brokerStatusSnap.lastLoginTime || null,
@@ -5604,6 +5677,177 @@ async function startServer() {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update High Volume Options config.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console Global Manual Daily Trade Limit & Quantity (Lots)
+  // (/api/admin/trade-limits — Persisted in Firestore app_config + Synced to All Engines)
+  // ============================================================================
+  app.get('/api/admin/trade-limits', requireAdmin, async (_req, res) => {
+    try {
+      const cloudState = await readAdminConsoleStateFromFirestore();
+      const cloudLimits = cloudState.data?.manualTradeLimits;
+      if (
+        cloudLimits &&
+        Number.isInteger(cloudLimits.dailyTradeLimit) &&
+        Number.isInteger(cloudLimits.tradeQuantityLots)
+      ) {
+        manualTradeLimitsService.updateLimits({
+          dailyTradeLimit: cloudLimits.dailyTradeLimit,
+          tradeQuantityLots: cloudLimits.tradeQuantityLots,
+          actorEmail: cloudLimits.updatedBy || 'firestore-sync',
+        });
+      }
+      const limits = manualTradeLimitsService.getLimits();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, limits });
+    } catch (err: any) {
+      const status =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 500;
+      res.status(status).json({
+        success: false,
+        errorCode: err instanceof FirestorePersistenceError ? err.errorCode : 'TRADE_LIMITS_READ_ERROR',
+        error: err?.message || 'Failed to fetch manual trade limits from Firestore.',
+      });
+    }
+  });
+
+  app.post('/api/admin/trade-limits', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const rawLimit = Number(req.body?.dailyTradeLimit);
+      const rawLots = Number(req.body?.tradeQuantityLots);
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+        return res.status(400).json({
+          success: false,
+          error: 'Daily trade limit must be a whole number between 1 and 50.',
+        });
+      }
+      if (!Number.isInteger(rawLots) || rawLots < 1 || rawLots > 50) {
+        return res.status(400).json({
+          success: false,
+          error: 'Trade quantity (lots) must be a whole number between 1 and 50.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      // Persist to Firestore first and await confirmation BEFORE updating local SQLite/engines
+      await mergeAdminConsoleStateInFirestore(
+        {
+          manualTradeLimits: {
+            dailyTradeLimit: rawLimit,
+            tradeQuantityLots: rawLots,
+            applyToAllRules: true,
+            updatedBy: admin.email,
+            updatedAt: nowIso,
+          },
+        },
+        admin.email
+      );
+      const currentSysCfg = systemTradingConfigService.getConfig();
+      const clampedGlobalMaxTrades = Math.max(1, Math.min(15, rawLimit));
+      await writeGlobalAdminSettingsToFirestore(
+        {
+          ...currentSysCfg,
+          max_trades_per_day: clampedGlobalMaxTrades,
+          custom_lot_size_override: rawLots,
+        },
+        tradingModeService.getMode(),
+        admin.email
+      );
+
+      const limits = manualTradeLimitsService.updateLimits({
+        dailyTradeLimit: rawLimit,
+        tradeQuantityLots: rawLots,
+        actorEmail: admin.email,
+        ipAddress: req.ip,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, limits });
+    } catch (err: any) {
+      const status =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(status).json({
+        success: false,
+        errorCode:
+          err instanceof FirestorePersistenceError ? err.errorCode : 'TRADE_LIMITS_SAVE_ERROR',
+        error: err?.message || 'Failed to update daily trade limit and quantity.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console Broker Market Data API Provider Configuration
+  // (/api/admin/market-data-provider)
+  // ============================================================================
+  app.get('/api/admin/market-data-provider', requireAdmin, (_req, res) => {
+    try {
+      const config = brokerMarketDataService.getPublicConfig();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Broker Market Data API configuration.',
+      });
+    }
+  });
+
+  app.post('/api/admin/market-data-provider', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updatedConfig = brokerMarketDataService.updateConfig({
+        provider: body.provider,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        accessToken: typeof body.accessToken === 'string' ? body.accessToken : undefined,
+        clearCredentials: body.clearCredentials === true,
+        actorEmail: admin.email,
+        ipAddress: req.ip,
+      });
+
+      await mergeAdminConsoleStateInFirestore(
+        {
+          brokerMarketData: {
+            provider: updatedConfig.provider,
+            enabled: updatedConfig.enabled,
+            updatedBy: admin.email,
+            updatedAt: updatedConfig.updatedAt || new Date().toISOString(),
+          },
+        },
+        admin.email
+      );
+
+      const actor = buildSensexActor(admin);
+      const dashboard = await highVolumeOptionsEngine.getDashboardData(actor, {
+        forceRefresh: true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: updatedConfig,
+        dashboard: {
+          ...dashboard,
+          brokerMarketData: updatedConfig,
+        },
+      });
+    } catch (err: any) {
+      const status =
+        err instanceof FirestorePersistenceError ? err.statusCode : err?.statusCode || 400;
+      res.status(status).json({
+        success: false,
+        error: err?.message || 'Failed to save Broker Market Data API settings.',
       });
     }
   });
@@ -6498,6 +6742,27 @@ async function startServer() {
         bootCloud.adminConsoleState.nifty50SectorOptionsConfig as any,
         'system-boot'
       );
+    }
+    if (
+      bootCloud.adminConsoleState?.manualTradeLimits &&
+      Number.isInteger(bootCloud.adminConsoleState.manualTradeLimits.dailyTradeLimit) &&
+      Number.isInteger(bootCloud.adminConsoleState.manualTradeLimits.tradeQuantityLots)
+    ) {
+      manualTradeLimitsService.updateLimits({
+        dailyTradeLimit: bootCloud.adminConsoleState.manualTradeLimits.dailyTradeLimit,
+        tradeQuantityLots: bootCloud.adminConsoleState.manualTradeLimits.tradeQuantityLots,
+        actorEmail: bootCloud.adminConsoleState.manualTradeLimits.updatedBy || 'system-boot',
+      });
+    }
+    if (
+      bootCloud.adminConsoleState?.brokerMarketData &&
+      typeof bootCloud.adminConsoleState.brokerMarketData.provider === 'string'
+    ) {
+      brokerMarketDataService.updateConfig({
+        provider: bootCloud.adminConsoleState.brokerMarketData.provider as any,
+        enabled: bootCloud.adminConsoleState.brokerMarketData.enabled,
+        actorEmail: bootCloud.adminConsoleState.brokerMarketData.updatedBy || 'system-boot',
+      });
     }
     if (
       bootCloud.adminConsoleState?.brokerVault?.verifiedStaticIpv4 &&

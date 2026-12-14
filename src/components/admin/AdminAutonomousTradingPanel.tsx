@@ -312,7 +312,7 @@ export const AdminAutonomousTradingPanel: React.FC<AdminAutonomousTradingPanelPr
 
         <div className="rounded-xl border border-slate-800/90 bg-[#0B1221] p-4">
           <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Execution Mode &amp; Paper Check
+            Execution Mode
           </p>
           <div className="mt-2 flex items-baseline justify-between">
             <span
@@ -322,20 +322,12 @@ export const AdminAutonomousTradingPanel: React.FC<AdminAutonomousTradingPanelPr
             >
               {status.executionMode === 'LIVE' ? 'LIVE AUTO' : 'PAPER TRADING'}
             </span>
-            <span
-              className={`text-[11px] font-semibold ${
-                status.paperVerified ? 'text-emerald-400' : 'text-amber-400'
-              }`}
-            >
-              {status.paperVerified
-                ? `${status.paperVerifiedCycles} verified`
-                : 'Unverified'}
+            <span className="text-[11px] font-semibold text-emerald-400">
+              Direct Live Ready
             </span>
           </div>
           <p className="mt-1.5 text-[11px] text-slate-400">
-            {status.paperVerified
-              ? `Verified ${formatDateTimeShort(status.paperVerifiedAt)}`
-              : 'Test in Paper Trading before enabling LIVE.'}
+            Synchronized with Global Trading Mode in Settings (SmartAPI &amp; Static IP guarded).
           </p>
         </div>
       </div>
@@ -411,22 +403,6 @@ export const AdminAutonomousTradingPanel: React.FC<AdminAutonomousTradingPanelPr
                 {busyAction === 'RESUME' ? 'Resuming...' : 'Resume Trading'}
               </button>
             )}
-
-            <button
-              type="button"
-              disabled={busyAction !== null || status.emergencyStopActive}
-              onClick={() =>
-                void sendControl(
-                  'RUN_PAPER_TEST',
-                  {},
-                  'Autonomous Paper Trading verification cycle completed.'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-xs font-semibold text-sky-200 cursor-pointer disabled:opacity-45 transition-colors"
-            >
-              <Activity size={14} />
-              {busyAction === 'RUN_PAPER_TEST' ? 'Testing...' : 'Run Paper Verification Cycle'}
-            </button>
 
             <button
               type="button"

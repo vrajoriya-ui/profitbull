@@ -1840,7 +1840,11 @@ export interface StaticIpManagementOverview {
 
 export interface StaticIpUpdateResponse {
   success: boolean;
-  status: 'VERIFIED' | 'VERIFICATION_FAILED_ROLLED_BACK' | 'FAILED';
+  status:
+    | 'VERIFIED'
+    | 'SAVED_FIXED_PENDING_EGRESS'
+    | 'VERIFICATION_FAILED_ROLLED_BACK'
+    | 'FAILED';
   message: string;
   rolledBack: boolean;
   previousStaticIp: string | null;
@@ -1878,9 +1882,54 @@ export interface NseOptionChainStrikeData {
   impliedVolatility: number;
 }
 
+export type OptionChainSegment = 'NSE_INDEX' | 'NSE_STOCK_FO' | 'MCX_COMMODITIES';
+
+export interface SegmentMarketSessionStatus {
+  segment: OptionChainSegment;
+  exchange: 'NSE' | 'MCX';
+  isOpen: boolean;
+  sessionLabel: string;
+  marketHoursLabel: string;
+  istTime: string;
+  isWeekend: boolean;
+}
+
+export type BrokerMarketDataProvider =
+  | 'ANGEL_ONE'
+  | 'DHAN'
+  | 'KITE_CONNECT'
+  | 'UPSTOX'
+  | 'PUBLIC_ONLY';
+
+export interface BrokerMarketDataConfigPublic {
+  provider: BrokerMarketDataProvider;
+  enabled: boolean;
+  clientIdMasked: string | null;
+  apiKeyMasked: string | null;
+  hasAccessToken: boolean;
+  angelSessionActive: boolean;
+  priorityOrder: string[];
+  updatedBy: string;
+  updatedAt: string | null;
+}
+
+export type OptionChainDataSource =
+  | 'NSE_OPTION_CHAIN'
+  | 'MCX_OPTION_CHAIN'
+  | 'ANGEL_SMARTAPI_LIVE'
+  | 'DHAN_LIVE'
+  | 'UPSTOX_LIVE'
+  | 'KITE_CONNECT_LIVE'
+  | 'EOD_SNAPSHOT'
+  | 'UNAVAILABLE';
+
 export interface NseOptionChainSnapshot {
   symbol: string;
   isIndex: boolean;
+  segment?: OptionChainSegment;
+  exchange?: 'NFO' | 'MCX';
+  isEodSnapshot?: boolean;
+  marketSession?: SegmentMarketSessionStatus;
   spotPrice: number;
   spotChange: number;
   spotChangePercent: number;
@@ -1888,7 +1937,7 @@ export interface NseOptionChainSnapshot {
   activeExpiry: string | null;
   timestamp: string;
   fetchedAt: string;
-  source: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  source: OptionChainDataSource;
   liveDataAvailable: boolean;
   error: string | null;
   strikes: NseOptionChainStrikeData[];
@@ -1924,7 +1973,9 @@ export interface HighVolumeOptionSignal {
   trailingSlPoints: number;
   trailingSlTierLabel: string;
   initialStopLoss: number;
-  dataSource: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  dataSource: OptionChainDataSource;
+  exchange?: 'NFO' | 'MCX';
+  isEodSnapshot?: boolean;
   confirmed: boolean;
   rejectionReasons: string[];
   confirmationNotes: string[];
@@ -1990,11 +2041,15 @@ export interface HighVolumeOptionsConfig {
 
 export interface HighVolumeOptionsDashboardData {
   liveDataAvailable: boolean;
-  liveDataSourceUrl: 'https://www.nseindia.in/option-chain';
-  activeDataProvider: 'NSE_OPTION_CHAIN' | 'ANGEL_SMARTAPI_LIVE' | 'UNAVAILABLE';
+  liveDataSourceUrl: 'https://www.nseindia.in/option-chain' | string;
+  activeDataProvider: OptionChainDataSource;
   liveDataStatusMessage: string;
   lastRefreshedAt: string | null;
   istTime: string;
+  segment?: OptionChainSegment;
+  isEodFallbackMode?: boolean;
+  marketSession?: SegmentMarketSessionStatus;
+  brokerMarketData?: BrokerMarketDataConfigPublic;
   config: HighVolumeOptionsConfig;
   trailingSlTable: Array<{ label: string; points: number }>;
   qualifiedSignals: HighVolumeOptionSignal[];
@@ -2997,6 +3052,157 @@ export interface Nifty50SectorOptionsDashboard {
     eodSquareOffTriggered: boolean;
   };
 }
+
+// ============================================================================
+// MANUAL TRADE LIMITS, INTEGRATED QUALIFICATION, VAULT & SCHEDULER TYPES
+// ============================================================================
+
+export interface ManualTradeLimitsConfig {
+  dailyTradeLimit: number;
+  tradeQuantityLots: number;
+  applyToAllRules: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  syncedEngines: {
+    foStrategyMaxNormalTrades: number;
+    foStrategyFixedLots: number;
+    sensexMaxDailyTrades: number;
+    sensexLotQuantity: number;
+    highVolumeMaxDailyTrades: number;
+    highVolumeDefaultLots: number;
+    directionalMaxDailyTrades: number;
+    directionalDefaultLots: number;
+    algoDailyTradeLimit: number;
+    algoConfiguredLots: number;
+  };
+}
+
+export type IntegratedRuleEngineId =
+  | 'STOCK_BREAKOUT_OI'
+  | 'FO_ATM_MOMENTUM'
+  | 'HIGH_VOLUME_OI'
+  | 'DIRECTIONAL_MOMENTUM'
+  | 'SENSEX_OPTIONS';
+
+export interface IntegratedRuleContribution {
+  engineId: IntegratedRuleEngineId;
+  engineLabel: string;
+  qualified: boolean;
+  engineScore: number;
+  summary: string;
+}
+
+export interface IntegratedTradeOpportunity {
+  rank: number;
+  opportunityId: string;
+  symbol: string;
+  displayName: string;
+  instrumentCategory: 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'COMMODITY' | 'STOCK_FO';
+  optionType: 'CE' | 'PE' | 'FUT';
+  actionLabel: string;
+  contractSymbol: string;
+  strikePrice: number | null;
+  spotPrice: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  riskRewardRatio: number;
+  changePercent: number;
+  oiChangePercent: number | null;
+  volume: number;
+  qualificationScore: number;
+  qualificationTier: 'TOP_QUALIFIED' | 'QUALIFIED' | 'WATCHLIST';
+  confluenceCount: number;
+  totalApplicableEngines: number;
+  matchedEngines: IntegratedRuleContribution[];
+  matchedRules: string[];
+  dataSource: string;
+  updatedAt: string;
+}
+
+export interface IntegratedOpportunitiesResponse {
+  success: boolean;
+  topOpportunities: IntegratedTradeOpportunity[];
+  allAnalyzedCount: number;
+  qualifiedCount: number;
+  niftyDirection: string;
+  marketStatus: string;
+  istTime: string;
+  enginesIntegrated: Array<{
+    engineId: IntegratedRuleEngineId;
+    label: string;
+    totalSignals: number;
+    qualifiedSignals: number;
+  }>;
+  updatedAt: string;
+}
+
+export interface BrokerStaticIpVaultInput {
+  clientId?: string;
+  apiKey?: string;
+  mpin?: string;
+  totpSecret?: string;
+  verifiedStaticIpv4?: string;
+  markStaticIpVerified?: boolean;
+}
+
+export interface BrokerStaticIpVaultPublic {
+  clientId: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasMpin: boolean;
+  hasTotpSecret: boolean;
+  totpSecretMasked: string;
+  verifiedStaticIpv4: string;
+  staticIpVerified: boolean;
+  verifiedAt: string | null;
+  hasActiveSessionTokens: boolean;
+  sessionUpdatedAt: string | null;
+  lastAutoLoginAt: string | null;
+  lastAutoLoginStatus: 'IDLE' | 'SUCCESS' | 'FAILED';
+  lastAutoLoginError: string | null;
+  autoLoginScheduleIst: string;
+  updatedBy: string;
+  updatedAt: string | null;
+}
+
+export interface UnattendedSchedulerStatus {
+  running: boolean;
+  autoAlgoEnabled: boolean;
+  timezone: string;
+  istTime: string;
+  istDate: string;
+  isWeekday: boolean;
+  isNseSessionActive: boolean;
+  isMcxSessionActive: boolean;
+  schedules: {
+    autoLoginIst: string;
+    mcxOpenIst: string;
+    nseOpenIst: string;
+    nseSquareOffIst: string;
+    mcxSquareOffIst: string;
+  };
+  lastAutoLoginRunAt: string | null;
+  lastNseSquareOffAt: string | null;
+  lastMcxSquareOffAt: string | null;
+  lastScanTickAt: string | null;
+  totalBackgroundTicks: number;
+  lastEventMessage: string | null;
+}
+
+export interface PersistentSubscriberRecord {
+  user_id: string;
+  email: string;
+  mobile_number: string | null;
+  full_name: string | null;
+  plan_type: '1_month' | '3_month';
+  status: 'approved' | 'pending' | 'expired';
+  approved_at: number | null;
+  expires_at: number | null;
+  days_remaining: number;
+  updated_at: string;
+}
+
 
 
 

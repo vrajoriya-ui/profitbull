@@ -55,6 +55,8 @@ export class AlgoTradingEngine {
   private totalRealizedPnl: number = 0;
   private totalUnrealizedPnl: number = 0;
   private maxOpenPositions: number = 2;
+  private dailyTradeLimit: number = 2;
+  private tradeQuantityLots: number = 1;
   private capitalPerTrade: number = 100000;
   private targetPct: number = 1.5;
   private stopLossPct: number = 0.8;
@@ -1099,6 +1101,30 @@ export class AlgoTradingEngine {
     ) {
       this.setTrailingStopLoss(settings.trailingStopLossEnabled);
     }
+  }
+
+  public getManualTradeLimits(): { dailyTradeLimit: number; tradeQuantityLots: number } {
+    return {
+      dailyTradeLimit: this.dailyTradeLimit,
+      tradeQuantityLots: this.tradeQuantityLots,
+    };
+  }
+
+  public applyManualTradeLimits(limits: {
+    dailyTradeLimit: number;
+    tradeQuantityLots: number;
+  }): void {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limits.dailyTradeLimit) || 2)));
+    const safeLots = Math.max(1, Math.min(50, Math.floor(Number(limits.tradeQuantityLots) || 1)));
+    this.dailyTradeLimit = safeLimit;
+    this.tradeQuantityLots = safeLots;
+    this.maxOpenPositions = Math.max(1, Math.min(10, Math.min(this.maxOpenPositions, safeLimit)));
+    this.addLog(
+      'MANUAL_LIMITS',
+      'EVALUATING',
+      `Manual Trade Limits synced: Max ${safeLimit} trade(s)/day · ${safeLots} lot(s)/trade.`,
+      'Applied across Autonomous Stock Breakout Algo Engine.'
+    );
   }
 
   public resetAccount(): void {

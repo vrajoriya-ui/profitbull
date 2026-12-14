@@ -98,11 +98,19 @@ export interface FirestoreAdminConsoleManualLimitsState {
   updatedAt: string;
 }
 
+export interface FirestoreAdminConsoleBrokerMarketDataState {
+  provider: string;
+  enabled: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
 export interface FirestoreAdminConsoleStateDoc {
   tradingMode?: FirestoreAdminConsoleTradingModeState;
   brokerVault?: FirestoreAdminConsoleBrokerState;
   drawdownTradeSettings?: FirestoreAdminConsoleDrawdownState;
   manualTradeLimits?: FirestoreAdminConsoleManualLimitsState;
+  brokerMarketData?: FirestoreAdminConsoleBrokerMarketDataState;
   nifty50SectorOptionsConfig?: Record<string, unknown>;
   subscribersInitialized?: boolean;
   version?: number;

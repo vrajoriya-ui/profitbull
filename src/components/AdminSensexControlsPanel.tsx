@@ -558,11 +558,8 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
             </p>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
-              <span className={liveSafety?.paperValidationPassed ? 'text-emerald-400' : 'text-amber-300'}>
-                <CheckCircle2 size={12} className="inline mr-1" />
-                Paper Validation: {liveSafety?.paperValidationPassed ? 'Passed' : 'Required First'}
-              </span>
               <span className={liveSafety?.staticIpVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                <CheckCircle2 size={12} className="inline mr-1" />
                 Static IP: {liveSafety?.staticIpVerified ? 'Verified' : 'Blocked'}
               </span>
               <span className={liveSafety?.brokerAuthenticated ? 'text-emerald-400' : 'text-slate-400'}>

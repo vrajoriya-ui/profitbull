@@ -1512,13 +1512,13 @@ export const AdminFOMonitorTab: React.FC = () => {
           <div>
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <ClipboardCheck size={15} className="text-cyan-400" />
-              <span>Mandatory Pre-Live Verification Checklist</span>
+              <span>System Risk &amp; Execution Diagnostics</span>
               <span
                 className={`font-mono text-xs font-bold ${
-                  preLive?.allPassed ? 'text-emerald-400' : 'text-amber-300'
+                  preLive?.allPassed ? 'text-emerald-400' : 'text-slate-400'
                 }`}
               >
-                · {preLive?.allPassed ? 'ALL 6 CHECKS PASSED' : 'VERIFICATION REQUIRED BEFORE LIVE'}
+                · {preLive?.allPassed ? 'ALL 6 CHECKS PASSED' : 'OPTIONAL DIAGNOSTIC CHECK'}
               </span>
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">

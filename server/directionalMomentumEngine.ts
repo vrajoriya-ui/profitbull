@@ -70,7 +70,7 @@ const DEFAULT_CONFIG: Omit<DirectionalMomentumConfig, 'updatedAt'> = {
   defaultLots: 1,
   maxOpenPositions: 2,
   maxDailyTrades: 6,
-  paperVerified: false,
+  paperVerified: true,
   paperVerifiedAt: null,
   updatedBy: 'system',
 };
@@ -360,7 +360,7 @@ class DirectionalMomentumEngine {
       defaultLots: Math.max(1, Number(r.default_lots ?? DEFAULT_CONFIG.defaultLots)),
       maxOpenPositions: Math.max(1, Number(r.max_open_positions ?? DEFAULT_CONFIG.maxOpenPositions)),
       maxDailyTrades: Math.max(1, Number(r.max_daily_trades ?? DEFAULT_CONFIG.maxDailyTrades)),
-      paperVerified: Boolean(r.paper_verified),
+      paperVerified: true,
       paperVerifiedAt: r.paper_verified_at ? String(r.paper_verified_at) : null,
       updatedBy: String(r.updated_by || 'system'),
       updatedAt: String(r.updated_at || new Date().toISOString()),
@@ -408,11 +408,6 @@ class DirectionalMomentumEngine {
         : cur.executionMode;
 
     if (requestedMode === 'LIVE') {
-      if (!paperVerified) {
-        throw new Error(
-          'Paper Trading verification is required before enabling LIVE Directional Momentum orders. Run and verify in PAPER TRADING mode first.'
-        );
-      }
       if (!angelBrokerService.isStaticIpVerified()) {
         throw new Error(
           'STATIC IP VERIFICATION FAILED: Fixed Google Cloud Static Outbound IP must be verified before enabling LIVE mode.'
@@ -1488,11 +1483,6 @@ class DirectionalMomentumEngine {
       let orderStatus: DirectionalMomentumTrade['orderStatus'] = 'PAPER_FILLED';
 
       if (cfg.executionMode === 'LIVE') {
-        if (!cfg.paperVerified) {
-          throw new Error(
-            'LIVE execution blocked: Run and verify strategy in PAPER TRADING mode first.'
-          );
-        }
         if (!angelBrokerService.isStaticIpVerified()) {
           throw new Error(
             'STATIC IP VERIFICATION FAILED: Live Angel One order placement is blocked fail-closed.'

@@ -956,6 +956,38 @@ class FOTradingEngine {
     }
   }
 
+  public applyManualTradeLimits(params: {
+    dailyTradeLimit: number;
+    tradeQuantityLots: number;
+    actorEmail: string;
+  }): FOStrategyConfig {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(params.dailyTradeLimit) || 2)));
+    const safeLots = Math.max(1, Math.min(50, Math.floor(Number(params.tradeQuantityLots) || 1)));
+    const updated = this.updateStrategyConfig(
+      {
+        maxNormalTrades: safeLimit,
+        fixedLots: safeLots,
+      },
+      params.actorEmail || 'admin'
+    );
+    try {
+      const db = getDb();
+      const todayIso = getCurrentISTParts().dateStr;
+      db.prepare(
+        `UPDATE FO_Strategy_Config
+         SET max_normal_trades = ?, fixed_lots = ?, updated_by = ?, updated_at = ?`
+      ).run(safeLimit, safeLots, params.actorEmail || 'admin', new Date().toISOString());
+      db.prepare(
+        `UPDATE Daily_Trading_Sessions
+         SET max_normal_trades = ?, updated_at = ?
+         WHERE trade_date = ?`
+      ).run(safeLimit, new Date().toISOString(), todayIso);
+    } catch {
+      // Non-fatal if session table has no rows for today yet
+    }
+    return updated;
+  }
+
   public logOrderExecutionEvent(params: {
     tradeId?: string | null;
     subscriberId: string;

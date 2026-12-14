@@ -282,21 +282,17 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
         </div>
 
         <div className="rounded-xl border border-slate-800/90 bg-[#0B1221] p-4">
-          <p className="text-xs text-slate-400">Paper Trading Verification</p>
+          <p className="text-xs text-slate-400">Execution Readiness</p>
           <div className="mt-1.5 flex items-baseline justify-between">
-            <span
-              className={`text-lg font-bold font-mono ${
-                paperMetrics.paperVerified ? 'text-emerald-400' : 'text-amber-400'
-              }`}
-            >
-              {paperMetrics.paperVerified ? 'Verified' : 'Paper First'}
+            <span className="text-lg font-bold font-mono text-emerald-400">
+              {config.executionMode === 'LIVE' ? 'LIVE Ready' : 'Paper Active'}
             </span>
             <span className="text-xs font-mono tabular-nums text-slate-300">
               {paperMetrics.totalPaperTrades} trades · {paperMetrics.winRatePct}% win
             </span>
           </div>
           <p className="mt-1 text-[11px] text-slate-500 font-mono">
-            Paper Net P&amp;L: {fmtInr(paperMetrics.netPaperPnl, true)}
+            Session Net P&amp;L: {fmtInr(paperMetrics.netPaperPnl, true)}
           </p>
         </div>
       </div>
@@ -336,22 +332,6 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
             >
               Strike Priority: {config.preferItmOneStrike ? '1-Strike ITM' : 'ATM'}
             </button>
-
-            {!config.paperVerified && (
-              <button
-                type="button"
-                disabled={savingConfig}
-                onClick={() =>
-                  void handleUpdateConfig(
-                    { markPaperVerified: true },
-                    'Paper Trading performance marked verified. Live mode can now be enabled when Static IP & SmartAPI are connected.'
-                  )
-                }
-                className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 font-semibold whitespace-nowrap cursor-pointer transition-colors"
-              >
-                Mark Paper Performance Verified
-              </button>
-            )}
           </div>
 
           <div className="text-[11px] text-slate-400 shrink-0">
