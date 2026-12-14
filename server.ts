@@ -24,6 +24,7 @@ import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
 import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { precisionTradingEngine } from './server/precisionTradingEngine.ts';
+import { nifty50SectorOptionsEngine } from './server/nifty50SectorOptionsEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
@@ -1467,6 +1468,7 @@ async function startServer() {
       '/api/high-volume-options',
       '/api/directional-momentum',
       '/api/precision-engine',
+      '/api/nifty50-sector-options',
       '/api/trading-mode',
       '/api/system-trading-config',
     ],
@@ -3412,8 +3414,182 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // INTRADAY NIFTY 50 STOCK SELECTION & ATM OPTIONS EXECUTION MODULE
+  // ============================================================================
+  app.get('/api/nifty50-sector-options/dashboard', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+      const actorCtx = session?.subscriberId
+        ? { subscriberId: session.subscriberId, email: session.email, role: session.role }
+        : undefined;
+      const dashboard = await nifty50SectorOptionsEngine.getDashboardData({
+        forceRefresh,
+        actorCtx,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Nifty 50 Sector ATM Options dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/nifty50-sector-options/refresh', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actorCtx = session?.subscriberId
+        ? { subscriberId: session.subscriberId, email: session.email, role: session.role }
+        : undefined;
+      const dashboard = await nifty50SectorOptionsEngine.getDashboardData({
+        forceRefresh: true,
+        actorCtx,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dashboard });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to refresh Nifty 50 Sector ATM Options scanner.',
+      });
+    }
+  });
+
+  app.post('/api/nifty50-sector-options/execute', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+      if (!symbol || !/^[A-Z0-9&-]{2,20}$/.test(symbol)) {
+        return res.status(400).json({ success: false, error: 'Valid Nifty 50 stock symbol is required.' });
+      }
+      const requestedLotsRaw = req.body?.lots !== undefined ? Number(req.body.lots) : undefined;
+      if (requestedLotsRaw !== undefined && (!Number.isFinite(requestedLotsRaw) || requestedLotsRaw < 2 || requestedLotsRaw > 100)) {
+        return res.status(400).json({ success: false, error: 'Lots must be a number between 2 and 100 (even minimum 2 lots enforced).' });
+      }
+      const productTypeRaw = req.body?.productType;
+      const productType =
+        productTypeRaw === 'CARRYFORWARD' || productTypeRaw === 'INTRADAY'
+          ? productTypeRaw
+          : undefined;
+      const actorCtx = session?.subscriberId
+        ? { subscriberId: session.subscriberId, email: session.email, role: session.role }
+        : undefined;
+
+      const position = await nifty50SectorOptionsEngine.executeCandidateOrder({
+        symbol,
+        requestedLots: requestedLotsRaw,
+        productType,
+        actorEmail: session?.email || 'subscriber',
+        actorCtx,
+      });
+      const dashboard = await nifty50SectorOptionsEngine.getDashboardData({
+        forceRefresh: false,
+        actorCtx,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Unable to execute Nifty 50 ATM Options order.',
+      });
+    }
+  });
+
+  app.post('/api/nifty50-sector-options/close', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const positionId = String(req.body?.positionId || '').trim();
+      if (!positionId || positionId.length > 80) {
+        return res.status(400).json({ success: false, error: 'Valid positionId is required.' });
+      }
+      const actorCtx = session?.subscriberId
+        ? { subscriberId: session.subscriberId, email: session.email, role: session.role }
+        : undefined;
+      const position = await nifty50SectorOptionsEngine.closePositionById(
+        positionId,
+        'Manual Exit via Nifty 50 Sector Options Dashboard',
+        actorCtx
+      );
+      const dashboard = await nifty50SectorOptionsEngine.getDashboardData({
+        forceRefresh: false,
+        actorCtx,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, position, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Unable to close position.',
+      });
+    }
+  });
+
+  app.post('/api/nifty50-sector-options/square-off', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const actorCtx = session?.subscriberId
+        ? { subscriberId: session.subscriberId, email: session.email, role: session.role }
+        : undefined;
+      const result = await nifty50SectorOptionsEngine.executeEodSquareOffAndCancelPending(
+        'Manual Square-Off & Pending Trigger Cancellation',
+        actorCtx
+      );
+      const dashboard = await nifty50SectorOptionsEngine.getDashboardData({
+        forceRefresh: false,
+        actorCtx,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, result, dashboard });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Square-off failed.',
+      });
+    }
+  });
+
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
+
+  app.post('/api/admin/nifty50-sector-options/config', requireAdmin, (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const config = nifty50SectorOptionsEngine.updateConfig(
+        {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          autoExecuteOnTrigger:
+            typeof body.autoExecuteOnTrigger === 'boolean' ? body.autoExecuteOnTrigger : undefined,
+          productType:
+            body.productType === 'CARRYFORWARD' || body.productType === 'INTRADAY'
+              ? body.productType
+              : undefined,
+          topSectorCount: body.topSectorCount === 1 ? 1 : body.topSectorCount === 2 ? 2 : undefined,
+          requestedLots: body.requestedLots !== undefined ? Number(body.requestedLots) : undefined,
+          triggerBasis:
+            body.triggerBasis === 'EXTREME' || body.triggerBasis === 'OPEN'
+              ? body.triggerBasis
+              : undefined,
+          stopLossBasis:
+            body.stopLossBasis === 'EXTREME' || body.stopLossBasis === 'CLOSE'
+              ? body.stopLossBasis
+              : undefined,
+        },
+        session?.email || 'admin'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, config });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Unable to update Nifty 50 Sector Options config.',
+      });
+    }
+  });
 
   // Lightweight Admin summary counts for fast navigation badge sync (ETag 304 supported)
   app.get('/api/admin/summary', (req, res) => {

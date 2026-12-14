@@ -2785,4 +2785,218 @@ export interface UnifiedActivePositionOverrideItem {
   entryTime: string;
 }
 
+// ============================================================================
+// INTRADAY NIFTY 50 STOCK SELECTION & ATM OPTIONS EXECUTION MODULE TYPES
+// ============================================================================
+
+export type Nifty50SectorKey =
+  | 'NIFTY_BANK'
+  | 'NIFTY_IT'
+  | 'NIFTY_AUTO'
+  | 'NIFTY_PHARMA'
+  | 'NIFTY_FMCG'
+  | 'NIFTY_METAL'
+  | 'NIFTY_ENERGY'
+  | 'NIFTY_REALTY'
+  | 'NIFTY_FIN_SERVICE';
+
+export type Nifty50MarketBias = 'BULLISH' | 'BEARISH' | 'SIDEWAYS_HALT' | 'PRE_925_WAIT';
+
+export type Nifty50ProductType = 'INTRADAY' | 'CARRYFORWARD';
+
+export interface Nifty50MarketTrendSnapshot {
+  evaluatedAtIst: string;
+  windowLabel: string;
+  niftySpot: number;
+  previousClose: number;
+  vwap915To925: number;
+  changePct: number;
+  abovePrevClose: boolean;
+  aboveVwap: boolean;
+  bias: Nifty50MarketBias;
+  entriesHalted: boolean;
+  reason: string;
+}
+
+export interface Nifty50SectorScore {
+  key: Nifty50SectorKey;
+  name: string;
+  yahooTicker: string;
+  ltp: number;
+  previousClose: number;
+  changePct: number;
+  rank: number;
+  selected: boolean;
+  dataSource: 'INDEX_FEED' | 'CONSTITUENT_PROXY';
+}
+
+export interface Nifty50LowestVolumeCandleSetup {
+  candleTimestamp: number;
+  candleTimeIst: string;
+  candleType: 'PULLBACK_RED' | 'WEAK_BOUNCE_GREEN';
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  isLowestSessionVolumeEx915: boolean;
+  entryTriggerPrice: number;
+  entryTriggerBasis: 'OPEN' | 'EXTREME';
+  stopLossPrice: number;
+  stopLossBasis: 'CLOSE' | 'EXTREME';
+  riskR: number;
+  target1Price2R: number;
+  triggerStatus: 'WAITING_SETUP' | 'ARMED_PENDING_BREAKOUT' | 'TRIGGERED' | 'INVALIDATED';
+  triggerReason: string;
+}
+
+export interface Nifty50StockCandidate {
+  symbol: string;
+  name: string;
+  sectorKey: Nifty50SectorKey;
+  sectorName: string;
+  ltp: number;
+  previousClose: number;
+  changePct925: number;
+  absChangePct925: number;
+  relativeScoreVsNifty: number;
+  rank: number;
+  passesMomentumBand: boolean;
+  rejectionReason: string | null;
+  atmStrike: number;
+  optionType: 'CE' | 'PE';
+  expiryLabel: string;
+  contractSymbol: string;
+  lotSize: number;
+  estimatedAtmPremium: number;
+  setup: Nifty50LowestVolumeCandleSetup | null;
+}
+
+export interface Nifty50SectorOptionsConfig {
+  enabled: boolean;
+  autoExecuteOnTrigger: boolean;
+  productType: Nifty50ProductType; // INTRADAY (MIS -> 15:15 IST) or CARRYFORWARD (NRML -> 15:25 IST)
+  topSectorCount: 1 | 2;
+  maxCandidates: number;
+  maxConcurrentTrades: number;
+  minAbsChangePct: number; // 0.5%
+  maxAbsChangePct: number; // 5.0%
+  requestedLots: number; // Enforced >= 2 and even
+  triggerBasis: 'OPEN' | 'EXTREME'; // OPEN (default) or High (Bullish)/Low (Bearish)
+  stopLossBasis: 'CLOSE' | 'EXTREME'; // CLOSE (default) or Low (Bullish)/High (Bearish)
+  partialExitRr: number; // 2.0 (1:2 R:R -> 2R)
+  partialExitFraction: number; // 0.5 (50% quantity)
+  eodSquareOffMisIst: string; // 15:15
+  eodSquareOffNrmlIst: string; // 15:25
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface Nifty50PendingTriggerOrder {
+  id: string;
+  symbol: string;
+  sectorName: string;
+  bias: 'BULLISH' | 'BEARISH';
+  optionType: 'CE' | 'PE';
+  atmStrike: number;
+  contractSymbol: string;
+  expiryLabel: string;
+  triggerPrice: number;
+  stopLossPrice: number;
+  riskR: number;
+  target1Price2R: number;
+  lots: number;
+  lotSize: number;
+  totalQuantity: number;
+  productType: Nifty50ProductType;
+  setupCandleTimeIst: string;
+  setupCandleVolume: number;
+  status: 'PENDING' | 'TRIGGERED' | 'CANCELLED_EOD' | 'CANCELLED_BIAS_HALT' | 'CANCELLED_MANUAL';
+  createdAt: string;
+  updatedAt: string;
+  note: string;
+}
+
+export interface Nifty50SectorOptionsPosition {
+  id: string;
+  symbol: string;
+  sectorName: string;
+  bias: 'BULLISH' | 'BEARISH';
+  optionType: 'CE' | 'PE';
+  atmStrike: number;
+  expiryLabel: string;
+  contractSymbol: string;
+  tradingsymbol: string;
+  symboltoken: string | null;
+  productType: Nifty50ProductType;
+  executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
+  status: 'OPEN' | 'PARTIAL_BOOKED_BE' | 'CLOSED_SL' | 'CLOSED_BE_TRAIL' | 'CLOSED_EOD' | 'CLOSED_MANUAL';
+  underlyingEntryPrice: number;
+  underlyingCurrentPrice: number;
+  underlyingInitialSl: number;
+  underlyingActiveSl: number;
+  riskR: number;
+  underlyingTarget1_2R: number;
+  optionEntryPrice: number;
+  optionCurrentPrice: number;
+  optionActiveSl: number;
+  lotSize: number;
+  initialLots: number;
+  remainingLots: number;
+  initialQuantity: number;
+  remainingQuantity: number;
+  partialBookedAt2R: boolean;
+  partialBookedLots: number;
+  partialExitOptionPrice: number | null;
+  partialBookedPnlInr: number;
+  breakevenSlActive: boolean;
+  realizedPnlInr: number;
+  unrealizedPnlInr: number;
+  netPnlInr: number;
+  brokerEntryOrderId: string | null;
+  brokerPartialOrderId: string | null;
+  brokerExitOrderId: string | null;
+  brokerSlOrderId: string | null;
+  entryTimeIst: string;
+  exitTimeIst: string | null;
+  exitReason: string | null;
+  setupCandleTimeIst: string;
+  setupCandleVolume: number;
+}
+
+export interface Nifty50SectorOptionsEvent {
+  id: string;
+  timestampIst: string;
+  level: 'INFO' | 'TRIGGER' | 'ORDER' | 'PARTIAL_EXIT' | 'EOD_SQUAREOFF' | 'BLOCKED';
+  symbol: string;
+  message: string;
+}
+
+export interface Nifty50SectorOptionsDashboard {
+  generatedAt: string;
+  istTime: string;
+  globalTradingMode: 'PAPER' | 'LIVE';
+  config: Nifty50SectorOptionsConfig;
+  marketTrend: Nifty50MarketTrendSnapshot;
+  sectors: Nifty50SectorScore[];
+  selectedSectors: Nifty50SectorScore[];
+  candidates: Nifty50StockCandidate[];
+  excludedStocksCount: number;
+  pendingTriggers: Nifty50PendingTriggerOrder[];
+  openPositions: Nifty50SectorOptionsPosition[];
+  closedPositionsToday: Nifty50SectorOptionsPosition[];
+  events: Nifty50SectorOptionsEvent[];
+  summary: {
+    openPositionsCount: number;
+    pendingTriggersCount: number;
+    closedTodayCount: number;
+    totalRealizedPnlInr: number;
+    totalUnrealizedPnlInr: number;
+    totalNetPnlInr: number;
+    eodSquareOffTimeIst: string;
+    eodSquareOffTriggered: boolean;
+  };
+}
+
+
 

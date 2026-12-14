@@ -417,7 +417,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
           return;
         }
 
-        if (outcome.status !== 'ok' || !outcome.data) return;
+        if (outcome.status !== 'ok' || !outcome.data || !outcome.data.nifty50) return;
         const data = outcome.data;
         hasScannerStateRef.current = true;
         setScannerState(data);

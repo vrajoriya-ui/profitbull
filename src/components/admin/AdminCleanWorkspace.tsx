@@ -31,6 +31,7 @@ import {
   TrendingDown,
   TrendingUp,
   Users,
+  WifiOff,
   X,
   Zap,
 } from 'lucide-react';
@@ -196,6 +197,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const [subData, setSubData] = useState<AdminDashboardData | null>(null);
   const [foOverview, setFoOverview] = useState<AdminFOMonitorOverview | null>(null);
   const [loadingSub, setLoadingSub] = useState(true);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -207,6 +209,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
   const subInFlightRef = useRef(false);
   const foInFlightRef = useRef(false);
+  const lastValidSubDataRef = useRef<AdminDashboardData | null>(null);
+  const lastValidFoOverviewRef = useRef<AdminFOMonitorOverview | null>(null);
 
   useEffect(() => {
     setEffectiveRefreshSec(autoRefreshSec);
@@ -255,17 +259,70 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
       const result = await authFetchJsonWithEtag<AdminDashboardData>('/api/admin/subscriptions', {
         bypassEtag: !silent,
       });
-      if (result.ok && result.data) {
-        if (!result.notModified) {
-          setSubData(result.data);
+      if (!result.ok) {
+        if (lastValidSubDataRef.current) {
+          setSyncWarning(
+            'Temporary connection issue during auto-refresh. Preserving last verified subscriber and console data.'
+          );
         }
-        const pending =
-          (result.data.summary?.pendingRequestsCount || 0) +
-          (result.data.summary?.pendingApprovalCount || 0);
-        onPendingCountChange?.(pending);
+        return;
       }
+      if (result.notModified) {
+        setSyncWarning(null);
+        return;
+      }
+
+      const incoming = result.data;
+      const isValidPayload = Boolean(
+        incoming &&
+          typeof incoming === 'object' &&
+          incoming.summary &&
+          Array.isArray(incoming.approvedEmails) &&
+          Array.isArray(incoming.subscriptions) &&
+          Array.isArray(incoming.plans)
+      );
+
+      if (!isValidPayload || !incoming) {
+        if (lastValidSubDataRef.current) {
+          setSyncWarning(
+            'Received an empty or incomplete refresh response. Preserving existing subscriber rows until connection stabilizes.'
+          );
+        }
+        return;
+      }
+
+      // Safeguard against transient empty container response wiping out loaded subscribers during 10s polling
+      const prev = lastValidSubDataRef.current;
+      const prevHadRecords =
+        Boolean(prev) &&
+        ((prev?.approvedEmails?.length || 0) > 0 || (prev?.subscriptions?.length || 0) > 0);
+      const incomingIsUnexpectedlyEmpty =
+        silent &&
+        prevHadRecords &&
+        incoming.approvedEmails.length === 0 &&
+        incoming.subscriptions.length === 0 &&
+        incoming.plans.length === 0;
+
+      if (incomingIsUnexpectedlyEmpty) {
+        setSyncWarning(
+          'Backend returned an unexpectedly empty subscriber snapshot during auto-refresh. Preserving existing rows.'
+        );
+        return;
+      }
+
+      lastValidSubDataRef.current = incoming;
+      setSubData(incoming);
+      setSyncWarning(null);
+      const pending =
+        (incoming.summary?.pendingRequestsCount || 0) +
+        (incoming.summary?.pendingApprovalCount || 0);
+      onPendingCountChange?.(pending);
     } catch {
-      // non-fatal background load
+      if (lastValidSubDataRef.current) {
+        setSyncWarning(
+          'Auto-refresh connection interrupted. Preserving last verified subscriber and settings state.'
+        );
+      }
     } finally {
       subInFlightRef.current = false;
       if (!silent) setLoadingSub(false);
@@ -281,12 +338,38 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         '/api/admin/fo/overview',
         { bypassEtag: !silent }
       );
-      if (result.ok && result.data?.overview && !result.notModified) {
-        setFoOverview(result.data.overview);
-        setAutoSquareOffEnabled(Boolean(result.data.overview.config?.intradayOnly !== false));
+      if (!result.ok) {
+        if (lastValidFoOverviewRef.current) {
+          setSyncWarning(
+            'Temporary connection issue refreshing trading settings. Preserving last verified console state.'
+          );
+        }
+        return;
       }
+      if (result.notModified) {
+        return;
+      }
+      const overview = result.data?.overview;
+      const isValidOverview = Boolean(
+        overview && typeof overview === 'object' && overview.config && typeof overview.config === 'object'
+      );
+      if (!isValidOverview || !overview) {
+        if (lastValidFoOverviewRef.current) {
+          setSyncWarning(
+            'Received an empty or invalid settings payload during auto-refresh. Preserving active configuration.'
+          );
+        }
+        return;
+      }
+      lastValidFoOverviewRef.current = overview;
+      setFoOverview(overview);
+      setAutoSquareOffEnabled(Boolean(overview.config?.intradayOnly !== false));
     } catch {
-      // non-fatal
+      if (lastValidFoOverviewRef.current) {
+        setSyncWarning(
+          'Auto-refresh connection interrupted. Preserving last verified settings and console state.'
+        );
+      }
     } finally {
       foInFlightRef.current = false;
     }
@@ -889,6 +972,21 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
         {/* Main Viewport */}
         <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-6 space-y-5">
+          {syncWarning && (
+            <div className="rounded-xl px-3.5 py-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs pb-fade-in">
+              <div className="flex items-center gap-2">
+                <WifiOff size={14} className="text-amber-400 shrink-0" />
+                <span>{syncWarning}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => refreshAll(true)}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold text-[11px] cursor-pointer transition-colors"
+              >
+                Retry Sync
+              </button>
+            </div>
+          )}
           <InlineBanner banner={banner} onDismiss={() => setBanner(null)} />
 
           {/* Emergency Stop Active Banner */}

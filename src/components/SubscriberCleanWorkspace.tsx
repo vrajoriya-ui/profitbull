@@ -61,6 +61,9 @@ const DirectionalMomentumPanel = lazy(() =>
 const PrecisionTradingPanel = lazy(() =>
   import('./PrecisionTradingPanel').then((m) => ({ default: m.PrecisionTradingPanel }))
 );
+const Nifty50SectorOptionsPanel = lazy(() =>
+  import('./Nifty50SectorOptionsPanel').then((m) => ({ default: m.Nifty50SectorOptionsPanel }))
+);
 
 const PanelLoadingFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
@@ -161,7 +164,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
 
   // Interactive states for Signals & Positions
   const [signalSource, setSignalSource] = useState<
-    'OPTIONS' | 'PRECISION' | 'DIRECTIONAL' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'
+    'OPTIONS' | 'PRECISION' | 'NIFTY50_SECTOR' | 'DIRECTIONAL' | 'HIGH_VOL_OPTIONS' | 'SENSEX' | 'STOCKS'
   >('OPTIONS');
   const [categoryFilter, setCategoryFilter] = useState<
     'ALL' | 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'FO_STOCK' | 'COMMODITY'
@@ -1785,6 +1788,18 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSignalSource('NIFTY50_SECTOR')}
+                  className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    signalSource === 'NIFTY50_SECTOR'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <TrendingUp size={14} strokeWidth={PB_ICON_STROKE} />
+                  <span>Nifty 50 Sector ATM</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSignalSource('DIRECTIONAL')}
                   className={`px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                     signalSource === 'DIRECTIONAL'
@@ -1892,6 +1907,10 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             ) : signalSource === 'PRECISION' ? (
               <Suspense fallback={<PanelLoadingFallback />}>
                 <PrecisionTradingPanel onTradeChanged={onRefreshPerformance} />
+              </Suspense>
+            ) : signalSource === 'NIFTY50_SECTOR' ? (
+              <Suspense fallback={<PanelLoadingFallback />}>
+                <Nifty50SectorOptionsPanel onTradeChanged={onRefreshPerformance} />
               </Suspense>
             ) : signalSource === 'DIRECTIONAL' ? (
               <Suspense fallback={<PanelLoadingFallback />}>

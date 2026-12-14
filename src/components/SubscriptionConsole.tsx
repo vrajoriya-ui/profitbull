@@ -52,6 +52,7 @@ import {
   RotateCw,
   CandlestickChart,
   Activity,
+  WifiOff,
 } from 'lucide-react';
 import { AdminTradeHistoryTab } from './AdminTradeHistoryTab';
 import { AdminFOMonitorTab } from './AdminFOMonitorTab';
@@ -223,7 +224,9 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
     return calculateExpiryDatePreview(assignStartDate, assignPlan === 'QUARTERLY' ? 3 : 1);
   }, [assignStartDate, assignPlan]);
 
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const loadInFlightRef = useRef<boolean>(false);
+  const lastValidDataRef = useRef<AdminDashboardData | null>(null);
 
   const loadDashboard = useCallback(async (silent: boolean = false) => {
     if (loadInFlightRef.current && silent) return;
@@ -233,7 +236,38 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
         cache: 'no-store',
       });
       const json = await safeJsonResponse(res);
-      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+
+      const isValidPayload = Boolean(
+        json &&
+          typeof json === 'object' &&
+          json.summary &&
+          Array.isArray(json.approvedEmails) &&
+          Array.isArray(json.subscriptions) &&
+          Array.isArray(json.plans)
+      );
+      if (!isValidPayload) {
+        throw new Error('Received empty or invalid subscriber payload from server.');
+      }
+
+      const prev = lastValidDataRef.current;
+      const prevHadRows =
+        Boolean(prev) &&
+        ((prev?.approvedEmails?.length || 0) > 0 || (prev?.subscriptions?.length || 0) > 0);
+      if (
+        silent &&
+        prevHadRows &&
+        json.approvedEmails.length === 0 &&
+        json.subscriptions.length === 0 &&
+        json.plans.length === 0
+      ) {
+        setSyncWarning(
+          'Auto-refresh returned an unexpectedly empty response. Preserving existing subscriber records.'
+        );
+        return;
+      }
+
+      lastValidDataRef.current = json;
       setData(json);
       setLastSyncedAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
       if (!silent) {
@@ -243,9 +277,14 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
         if (q) setQuarterlyPrice(String(q.priceInr));
       }
       setError(null);
+      setSyncWarning(null);
     } catch (err: any) {
-      if (!silent) {
-        setError(err?.message || 'Failed to load Admin Console');
+      const msg = err?.message || 'Unable to sync subscriber data';
+      if (lastValidDataRef.current) {
+        // Preserve existing valid subscriber rows and display subtle connection warning
+        setSyncWarning(`Connection warning (${msg}). Preserving displayed subscriber records.`);
+      } else if (!silent) {
+        setError(msg);
       }
     } finally {
       loadInFlightRef.current = false;
@@ -998,7 +1037,7 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
     );
   }
 
-  if (error || !data) {
+  if (!data) {
     return (
       <div className="bg-[#0c1426] border border-rose-500/40 rounded-2xl p-6 text-rose-300 text-sm">
         {error || 'Unable to load Admin Dashboard.'}
@@ -1058,6 +1097,21 @@ export const SubscriptionConsole: React.FC<SubscriptionConsoleProps> = ({
 
   return (
     <div className="space-y-6">
+      {syncWarning && (
+        <div className="rounded-xl px-3.5 py-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <WifiOff size={14} className="text-amber-400 shrink-0" />
+            <span>{syncWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadDashboard(false)}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold text-[11px] cursor-pointer transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {/* Top Control Header */}
       <section className="bg-[#0c1426] border border-slate-800/80 rounded-2xl px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
