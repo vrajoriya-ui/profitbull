@@ -226,23 +226,6 @@ class DirectionalMomentumEngine {
   >();
   private inFlightExecutions = new Set<string>();
   private recentOrderCooldowns = new Map<string, number>();
-  private dailyProfitTargetInr = 2000;
-  private profitProtectionByDate = new Map<string, { floorInr: number; peakInr: number }>();
-
-  public setDailyProfitTargetInr(targetInr: number): void {
-    if (Number.isFinite(targetInr) && targetInr >= 100) {
-      this.dailyProfitTargetInr = Math.round(targetInr);
-    }
-  }
-
-  public getProfitProtectionState(tradingDate: string): { active: boolean; floorInr: number | null; peakInr: number } {
-    const entry = this.profitProtectionByDate.get(tradingDate);
-    return {
-      active: Boolean(entry),
-      floorInr: entry ? entry.floorInr : null,
-      peakInr: entry ? entry.peakInr : 0,
-    };
-  }
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
@@ -1694,20 +1677,6 @@ class DirectionalMomentumEngine {
           ? Number((((currentPremium - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2))
           : 0;
 
-      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately):
-      // Lock targetPrice as the mandatory minimum trailing SL floor and trail dynamically upward.
-      let effectiveActiveSl = evalSl.activeTrailingSl;
-      let shouldExitNow = evalSl.shouldExit;
-      if (currentPremium >= pos.targetPrice) {
-        const trailStep = Number(Math.min(10, Math.max(1, evalSl.highestPremium * 0.035)).toFixed(2));
-        effectiveActiveSl = Number(
-          Math.max(evalSl.activeTrailingSl, pos.targetPrice, evalSl.highestPremium - trailStep).toFixed(2)
-        );
-        shouldExitNow = false;
-      } else if (currentPremium <= effectiveActiveSl) {
-        shouldExitNow = true;
-      }
-
       db.prepare(
         `UPDATE Directional_Momentum_Trades SET
           current_premium = ?, highest_premium = ?, active_trailing_sl = ?,
@@ -1716,7 +1685,7 @@ class DirectionalMomentumEngine {
       ).run(
         currentPremium,
         evalSl.highestPremium,
-        effectiveActiveSl,
+        evalSl.activeTrailingSl,
         grossPnl,
         netPnl,
         pnlPercent,
@@ -1724,70 +1693,27 @@ class DirectionalMomentumEngine {
       );
       updated += 1;
 
-      if (shouldExitNow) {
-        const targetLocked = effectiveActiveSl >= pos.targetPrice;
+      if (currentPremium >= pos.targetPrice) {
         await this.exitTradeInternal(
           pos,
           currentPremium,
-          effectiveActiveSl,
+          evalSl.activeTrailingSl,
           evalSl.highestPremium,
-          targetLocked ? 'TARGET_HIT' : 'TRAILING_SL_EXIT',
-          targetLocked
-            ? `Profit-Protection Trailing SL hit at ₹${currentPremium.toFixed(2)} (Locked Target Floor ₹${effectiveActiveSl.toFixed(2)})`
-            : `Trailing SL hit at ₹${currentPremium.toFixed(2)} (Active SL ₹${effectiveActiveSl.toFixed(2)})`
+          'TARGET_HIT',
+          `Target hit at ₹${currentPremium.toFixed(2)} (Target ₹${pos.targetPrice.toFixed(2)})`
+        );
+        exited.push(pos.id);
+      } else if (evalSl.shouldExit) {
+        await this.exitTradeInternal(
+          pos,
+          currentPremium,
+          evalSl.activeTrailingSl,
+          evalSl.highestPremium,
+          'TRAILING_SL_EXIT',
+          `Trailing SL hit at ₹${currentPremium.toFixed(2)} (Active SL ₹${evalSl.activeTrailingSl.toFixed(2)})`
         );
         exited.push(pos.id);
       }
-    }
-
-    // Daily Set Target Limit Hard-Floor Protection across Directional Momentum trades
-    try {
-      const todayIst = getIstMeta().dateStr;
-      const sumRow = db
-        .prepare(
-          `SELECT COALESCE(SUM(net_pnl), 0) AS total_pnl,
-                  SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_cnt
-           FROM Directional_Momentum_Trades WHERE trade_date = ?`
-        )
-        .get(todayIst) as { total_pnl?: number; open_cnt?: number } | undefined;
-      const totalPnl = Number(sumRow?.total_pnl || 0);
-      const openCnt = Number(sumRow?.open_cnt || 0);
-      const targetInr = Math.max(100, this.dailyProfitTargetInr);
-      const guard = this.profitProtectionByDate.get(todayIst);
-
-      if (openCnt > 0 && (totalPnl >= targetInr || guard)) {
-        if (!guard) {
-          this.profitProtectionByDate.set(todayIst, { floorInr: targetInr, peakInr: totalPnl });
-        } else {
-          const nextPeak = Math.max(guard.peakInr, totalPnl);
-          const trailedFloor =
-            nextPeak > targetInr
-              ? Number(Math.max(targetInr, targetInr + (nextPeak - targetInr) * 0.5).toFixed(2))
-              : targetInr;
-          const nextFloor = Math.max(guard.floorInr, trailedFloor, targetInr);
-          this.profitProtectionByDate.set(todayIst, { floorInr: nextFloor, peakInr: nextPeak });
-
-          if (totalPnl <= nextFloor) {
-            const openRows = db
-              .prepare(`SELECT * FROM Directional_Momentum_Trades WHERE trade_date = ? AND status = 'OPEN'`)
-              .all(todayIst) as any[];
-            for (const row of openRows) {
-              const t = this.rowToTrade(row);
-              await this.exitTradeInternal(
-                t,
-                t.currentPremium,
-                t.activeTrailingSl,
-                t.highestPremium,
-                'TRAILING_SL_EXIT',
-                `Daily Profit-Protection Target Floor ₹${nextFloor.toLocaleString('en-IN')} touched — immediately squared off`
-              );
-              exited.push(t.id);
-            }
-          }
-        }
-      }
-    } catch {
-      // non-fatal
     }
 
     return { updated, exited };

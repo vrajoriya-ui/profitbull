@@ -105,23 +105,6 @@ class HighVolumeOptionsEngine {
   private latestSignals = new Map<string, HighVolumeOptionSignal>();
   private inFlightExecutions = new Set<string>();
   private recentOrderCooldowns = new Map<string, number>();
-  private dailyProfitTargetInr = 2000;
-  private profitProtectionByDate = new Map<string, { floorInr: number; peakInr: number }>();
-
-  public setDailyProfitTargetInr(targetInr: number): void {
-    if (Number.isFinite(targetInr) && targetInr >= 100) {
-      this.dailyProfitTargetInr = Math.round(targetInr);
-    }
-  }
-
-  public getProfitProtectionState(tradingDate: string): { active: boolean; floorInr: number | null; peakInr: number } {
-    const entry = this.profitProtectionByDate.get(tradingDate);
-    return {
-      active: Boolean(entry),
-      floorInr: entry ? entry.floorInr : null,
-      peakInr: entry ? entry.peakInr : 0,
-    };
-  }
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
@@ -1196,57 +1179,6 @@ class HighVolumeOptionsEngine {
         );
         exited.push(pos.id);
       }
-    }
-
-    // Daily Set Target Limit Hard-Floor Protection across High Volume Options trades
-    try {
-      const todayIst = getIstMeta().dateStr;
-      const sumRow = db
-        .prepare(
-          `SELECT COALESCE(SUM(net_pnl), 0) AS total_pnl,
-                  SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_cnt
-           FROM High_Volume_Options_Trades WHERE trade_date = ?`
-        )
-        .get(todayIst) as { total_pnl?: number; open_cnt?: number } | undefined;
-      const totalPnl = Number(sumRow?.total_pnl || 0);
-      const openCnt = Number(sumRow?.open_cnt || 0);
-      const targetInr = Math.max(100, this.dailyProfitTargetInr);
-      const guard = this.profitProtectionByDate.get(todayIst);
-
-      if (openCnt > 0 && (totalPnl >= targetInr || guard)) {
-        if (!guard) {
-          this.profitProtectionByDate.set(todayIst, { floorInr: targetInr, peakInr: totalPnl });
-        } else {
-          const nextPeak = Math.max(guard.peakInr, totalPnl);
-          const trailedFloor =
-            nextPeak > targetInr
-              ? Number(Math.max(targetInr, targetInr + (nextPeak - targetInr) * 0.5).toFixed(2))
-              : targetInr;
-          const nextFloor = Math.max(guard.floorInr, trailedFloor, targetInr);
-          this.profitProtectionByDate.set(todayIst, { floorInr: nextFloor, peakInr: nextPeak });
-
-          if (totalPnl <= nextFloor) {
-            const openRows = db
-              .prepare(`SELECT * FROM High_Volume_Options_Trades WHERE trade_date = ? AND status = 'OPEN'`)
-              .all(todayIst) as any[];
-            for (const row of openRows) {
-              const p = this.rowToPosition(row);
-              await this.exitPositionInternal(
-                p,
-                p.currentPremium,
-                p.activeTrailingSl,
-                p.highestPremium,
-                p.slRaisedCount,
-                'TRAILING_SL_EXIT',
-                `Daily Profit-Protection Target Floor ₹${nextFloor.toLocaleString('en-IN')} touched — immediately squared off`
-              );
-              exited.push(p.id);
-            }
-          }
-        }
-      }
-    } catch {
-      // non-fatal
     }
 
     return { updated, exited };

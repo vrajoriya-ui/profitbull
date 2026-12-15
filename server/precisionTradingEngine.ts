@@ -1593,12 +1593,10 @@ class PrecisionTradingEngine {
     this.ensureSchema();
     const db = getDb();
     const nowIso = new Date().toISOString();
-    const triggerInr =
-      typeof sysCfg.daily_profit_target_inr === 'number' && sysCfg.daily_profit_target_inr >= 100
-        ? Math.round(sysCfg.daily_profit_target_inr)
-        : Math.round((sysCfg.account_capital_inr * sysCfg.daily_profit_lock_trigger_pct) / 100);
-    // Mandatory hard floor is at least the Set Target Limit once achieved
-    const floorInr = triggerInr;
+    const triggerInr = Math.round(
+      (sysCfg.account_capital_inr * sysCfg.daily_profit_lock_trigger_pct) / 100
+    );
+    const floorInr = Math.round((triggerInr * sysCfg.daily_profit_lock_protect_pct) / 100);
 
     db.prepare(
       `UPDATE Precision_Engine_Config SET
@@ -3834,30 +3832,16 @@ class PrecisionTradingEngine {
     let exitStatus: PrecisionTradePosition['status'] = 'SL_EXIT';
     let exitReason = '';
 
-    // 0. Profit-Protection Trailing Mode on Target Price Achievement (DO NOT auto-exit on target):
-    // Lock targetPrice as the mandatory minimum SL floor and trail upward dynamically to capture extended momentum.
+    // 0. Explicit Target Price Exit (when trailing SL is disabled by Admin)
     if (
+      !trailingActive &&
       typeof trade.targetPrice === 'number' &&
       trade.targetPrice > 0 &&
       ltp >= trade.targetPrice
     ) {
-      const trailStep = roundToTick(Math.min(10, Math.max(TICK_SIZE * 10, trade.highestPremium * 0.03)));
-      const targetProtectedFloor = roundToTick(
-        Math.max(trade.activeStopLoss, trade.targetPrice, trade.highestPremium - trailStep)
-      );
-      if (targetProtectedFloor > trade.activeStopLoss) {
-        trade.activeStopLoss = targetProtectedFloor;
-        slModifiedOnTick = true;
-        if (trade.remainingQuantity > 0) {
-          await syncBrokerProtectiveSl(trade.activeStopLoss, trade.remainingQuantity, trade.remainingLots);
-        }
-      }
-      if (trade.exitStage !== 'STAGE_3_5M_EMA9_RUNNER') {
-        trade.exitStage = 'STAGE_3_5M_EMA9_RUNNER';
-        const msg = `Target ₹${trade.targetPrice} achieved @ ₹${ltp} — Profit-Protection Trailing Mode ARMED (hard SL floor locked at ₹${trade.activeStopLoss}).`;
-        events.push(msg);
-        this.logAlert('INFO', 'PROFIT_LOCK', `${trade.tradingsymbol} — ${msg}`, `TradeId=${trade.id}`);
-      }
+      shouldExit = true;
+      exitStatus = 'STAGE_3_EMA9_EXIT';
+      exitReason = `Target Price ₹${trade.targetPrice} achieved @ ₹${ltp}.`;
     }
 
     // 1. Time-Based Stagnation Exit (Theta Shield): 3–4 candles (15–20 min on 5m chart) without progress toward target
@@ -4155,12 +4139,10 @@ class PrecisionTradingEngine {
     const state = this.getDailyGuardrailState(subscriberId, ist.dateStr);
     const row = this.ensureDailyStateRow(subscriberId, ist.dateStr);
 
-    const triggerInr =
-      typeof cfg.daily_profit_lock_trigger_inr === 'number' && cfg.daily_profit_lock_trigger_inr >= 100
-        ? Math.round(cfg.daily_profit_lock_trigger_inr)
-        : Math.round((cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100);
+    const triggerInr = Math.round(
+      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
+    );
     let profitLockArmed = Boolean(row.profit_lock_armed);
-    const wasAlreadyArmed = profitLockArmed;
     const peakPnl = Math.max(Number(row.profit_lock_peak_pnl || 0), state.dailyMtmPnl);
 
     if (!profitLockArmed && state.dailyMtmPnl >= triggerInr) {
@@ -4168,18 +4150,14 @@ class PrecisionTradingEngine {
       this.logAlert(
         'INFO',
         'PROFIT_LOCK',
-        `Profit-Protection Trailing ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (Set Target Limit ₹${triggerInr.toLocaleString('en-IN')} achieved). Hard profit floor locked at ₹${triggerInr.toLocaleString('en-IN')} — riding extended momentum.`,
+        `Trailing Daily Profit Lock ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (> +${cfg.daily_profit_lock_trigger_pct}% of capital). Protecting ${cfg.daily_profit_lock_protect_pct}% of peak intraday profit.`,
         `Subscriber=${subscriberId}`
       );
     }
 
-    // Hard Floor Guarantee: once Set Target Limit is achieved, floor NEVER drops below triggerInr,
-    // and trails upward dynamically as intraday profit exceeds the Set Target Limit.
-    const dynamicTrailedFloor =
-      peakPnl > triggerInr
-        ? Number((triggerInr + ((peakPnl - triggerInr) * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2))
-        : triggerInr;
-    const dynamicProfitFloor = Math.max(triggerInr, dynamicTrailedFloor);
+    const dynamicProfitFloor = Number(
+      ((peakPnl * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2)
+    );
 
     db.prepare(
       `UPDATE Precision_Engine_Daily_State
@@ -4215,9 +4193,9 @@ class PrecisionTradingEngine {
         `Hard Daily Loss Cap (-₹${cb.effectiveDailyLossCapInr}) breached (MTM ₹${state.dailyMtmPnl.toFixed(0)}). All open positions squared off and Live Trading auto-paused to Paper Mode.`;
       lockForDay = true;
       pauseLiveToPaper = true;
-    } else if (wasAlreadyArmed && profitLockArmed && state.dailyMtmPnl <= dynamicProfitFloor) {
+    } else if (profitLockArmed && state.dailyMtmPnl <= dynamicProfitFloor) {
       triggerStatus = 'PROFIT_LOCK_FLOOR_EXIT';
-      triggerReason = `Profit-Protection Target Floor (₹${dynamicProfitFloor.toFixed(0)}, Target ₹${triggerInr.toLocaleString('en-IN')}, Peak ₹${peakPnl.toFixed(0)}) touched. Immediately squared off all open positions to lock daily profit.`;
+      triggerReason = `Trailing Daily Profit Lock Floor (₹${dynamicProfitFloor.toFixed(0)} = ${cfg.daily_profit_lock_protect_pct}% of ₹${peakPnl.toFixed(0)} peak) hit. All positions exited and day locked.`;
       lockForDay = true;
       markProfitLockTriggered = true;
     } else if (sessionWindow.shouldSquareOff && openTrades.length > 0) {

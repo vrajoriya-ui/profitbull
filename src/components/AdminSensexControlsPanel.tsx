@@ -180,75 +180,409 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
         </div>
       )}
 
-      {/* Centralized Settings Console Summary (Single Source of Truth) */}
-      <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/70">
+      {/* Main Configuration Form */}
+      <form
+        onSubmit={handleSave}
+        className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800/70">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Sliders size={16} strokeWidth={PB_ICON_STROKE} className="text-orange-400" />
-            <span>Active SENSEX Parameters (Synced from Settings Console)</span>
+            <span>Strategy, Risk &amp; Execution Parameters</span>
           </div>
-          <div className="flex items-center gap-2">
-            <TradingModeBadge mode={config.executionMode} compact />
-            <button
-              type="button"
-              onClick={() => {
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('profitbull:open-settings-console'));
-                }
-              }}
-              title="Edit SENSEX & global strategy parameters in Settings Console"
-              className="h-8 px-3 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-            >
-              <Sliders size={13} />
-              <span>Edit in Settings Console</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200 font-medium">
+              <input
+                type="checkbox"
+                checked={config.enabled}
+                onChange={(e) => setConfig({ ...config, enabled: e.target.checked })}
+                className="accent-emerald-500 w-4 h-4"
+              />
+              <span>Enable SENSEX Trading</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200 font-medium">
+              <input
+                type="checkbox"
+                checked={config.autoTradingEnabled}
+                onChange={(e) => setConfig({ ...config, autoTradingEnabled: e.target.checked })}
+                className="accent-orange-500 w-4 h-4"
+              />
+              <span>Enable Auto Trading</span>
+            </label>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Segment Status</div>
-            <div className={`font-mono font-semibold mt-1 ${config.enabled ? 'text-emerald-400' : 'text-slate-400'}`}>
-              {config.enabled ? 'ENABLED' : 'STANDBY'}
+        {/* Row 1: Direction, Strike, Order Type, Expiry */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1.5">Option Direction</label>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#070B14] border border-slate-800">
+              {(
+                [
+                  { id: 'BOTH', label: 'Both' },
+                  { id: 'CE_ONLY', label: 'CE Only' },
+                  { id: 'PE_ONLY', label: 'PE Only' },
+                ] as Array<{ id: SensexOptionDirectionMode; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setConfig({ ...config, directionMode: opt.id })}
+                  className={`py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                    config.directionMode === opt.id
+                      ? 'bg-orange-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Risk / Trade</div>
-            <div className="font-mono font-semibold text-white mt-1 tabular-nums">
-              ₹{Number(config.riskPerTradeInr || 0).toLocaleString('en-IN')}
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1.5">Strike Selection</label>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#070B14] border border-slate-800">
+              {(['ATM', 'ITM', 'OTM'] as SensexStrikePreference[]).map((pref) => (
+                <button
+                  key={pref}
+                  type="button"
+                  onClick={() => setConfig({ ...config, strikePreference: pref })}
+                  className={`py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                    config.strikePreference === pref
+                      ? 'bg-slate-800 text-white font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {pref}
+                </button>
+              ))}
             </div>
           </div>
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Daily Max Loss</div>
-            <div className="font-mono font-semibold text-rose-300 mt-1 tabular-nums">
-              ₹{Number(config.maxDailyLossInr || 0).toLocaleString('en-IN')}
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1.5">Order Type</label>
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#070B14] border border-slate-800">
+              {(['MARKET', 'LIMIT'] as SensexOrderType[]).map((ot) => (
+                <button
+                  key={ot}
+                  type="button"
+                  onClick={() => setConfig({ ...config, orderType: ot })}
+                  className={`py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                    config.orderType === ot
+                      ? 'bg-slate-800 text-white font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {ot}
+                </button>
+              ))}
             </div>
           </div>
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Min R:R / Lots</div>
-            <div className="font-mono font-semibold text-white mt-1 tabular-nums">
-              1:{config.riskRewardRatio} · {config.lotQuantity}L ({activeLotSize} qty)
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1.5">Preferred Expiry</label>
+            <select
+              value={config.preferredExpiryKind}
+              onChange={(e) =>
+                setConfig({
+                  ...config,
+                  preferredExpiryKind: e.target.value as SensexAdminConfig['preferredExpiryKind'],
+                })
+              }
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-slate-100 focus:outline-none focus:border-orange-500"
+            >
+              <option value="NEAREST">Nearest Available</option>
+              <option value="WEEKLY">Weekly Expiry</option>
+              <option value="MONTHLY">Monthly Expiry</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Row 2: Lots, Risk, RR, SL, Target */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs font-mono tabular-nums">
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Lot Quantity (1 lot = {activeLotSize})
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={config.lotQuantity}
+              onChange={(e) => setConfig({ ...config, lotQuantity: Number(e.target.value) || 1 })}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Risk Per Trade (₹)
+            </label>
+            <input
+              type="number"
+              min={250}
+              max={100000}
+              step={100}
+              value={config.riskPerTradeInr}
+              onChange={(e) =>
+                setConfig({ ...config, riskPerTradeInr: Number(e.target.value) || 1000 })
+              }
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Risk : Reward (1 : X)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              step={0.5}
+              value={config.riskRewardRatio}
+              onChange={(e) => {
+                const rr = Number(e.target.value) || 2;
+                setConfig({
+                  ...config,
+                  riskRewardRatio: rr,
+                  targetPct: Number((config.stopLossPct * rr).toFixed(1)),
+                });
+              }}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">Stop-Loss (%)</label>
+            <input
+              type="number"
+              min={5}
+              max={50}
+              step={1}
+              value={config.stopLossPct}
+              onChange={(e) => {
+                const sl = Number(e.target.value) || 15;
+                setConfig({
+                  ...config,
+                  stopLossPct: sl,
+                  targetPct: Number((sl * config.riskRewardRatio).toFixed(1)),
+                });
+              }}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">Target (%)</label>
+            <input
+              type="number"
+              min={10}
+              max={150}
+              step={1}
+              value={config.targetPct}
+              onChange={(e) => setConfig({ ...config, targetPct: Number(e.target.value) || 30 })}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+        </div>
+
+        {/* Row 3: Daily Limits & Trading Time Window */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs font-mono tabular-nums">
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Max Daily Loss (₹)
+            </label>
+            <input
+              type="number"
+              min={500}
+              max={500000}
+              step={500}
+              value={config.maxDailyLossInr}
+              onChange={(e) =>
+                setConfig({ ...config, maxDailyLossInr: Number(e.target.value) || 3000 })
+              }
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Max Daily Trades
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={config.maxDailyTrades}
+              onChange={(e) =>
+                setConfig({ ...config, maxDailyTrades: Number(e.target.value) || 3 })
+              }
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Max Open Positions
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={10}
+              value={config.maxOpenPositions}
+              onChange={(e) =>
+                setConfig({ ...config, maxOpenPositions: Number(e.target.value) || 2 })
+              }
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">Start (IST)</label>
+            <input
+              type="time"
+              value={config.tradingStartTime}
+              onChange={(e) => setConfig({ ...config, tradingStartTime: e.target.value })}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">End (IST)</label>
+            <input
+              type="time"
+              value={config.tradingEndTime}
+              onChange={(e) => setConfig({ ...config, tradingEndTime: e.target.value })}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div>
+            <label className="block font-sans text-[11px] text-slate-400 mb-1">
+              Square-Off (IST)
+            </label>
+            <input
+              type="time"
+              value={config.mandatorySquareOffTime}
+              onChange={(e) => setConfig({ ...config, mandatorySquareOffTime: e.target.value })}
+              className="w-full h-9 px-3 rounded-lg bg-[#070B14] border border-slate-800 text-white focus:outline-none focus:border-orange-500"
+            />
+          </div>
+        </div>
+
+        {/* Trailing SL & Execution Mode Gate */}
+        <div className="pt-4 border-t border-slate-800/70 grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200 font-medium">
+                <input
+                  type="checkbox"
+                  checked={config.trailingStopLossEnabled}
+                  onChange={(e) =>
+                    setConfig({ ...config, trailingStopLossEnabled: e.target.checked })
+                  }
+                  className="accent-emerald-500 w-4 h-4"
+                />
+                <span>Trailing Stop-Loss Automation</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200 font-medium">
+                <input
+                  type="checkbox"
+                  checked={config.useRiskBasedLots}
+                  onChange={(e) => setConfig({ ...config, useRiskBasedLots: e.target.checked })}
+                  className="accent-orange-500 w-4 h-4"
+                />
+                <span>Auto-size lots from Risk per Trade</span>
+              </label>
+            </div>
+            <div className="grid grid-cols-3 gap-3 font-mono tabular-nums">
+              <div>
+                <label className="block font-sans text-[11px] text-slate-400 mb-1">Min Volume</label>
+                <input
+                  type="number"
+                  min={100}
+                  step={500}
+                  value={config.minVolume}
+                  onChange={(e) => setConfig({ ...config, minVolume: Number(e.target.value) || 2500 })}
+                  className="w-full h-8 px-2.5 rounded-lg bg-[#070B14] border border-slate-800 text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-sans text-[11px] text-slate-400 mb-1">Min OI</label>
+                <input
+                  type="number"
+                  min={100}
+                  step={500}
+                  value={config.minOpenInterest}
+                  onChange={(e) =>
+                    setConfig({ ...config, minOpenInterest: Number(e.target.value) || 1500 })
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg bg-[#070B14] border border-slate-800 text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-sans text-[11px] text-slate-400 mb-1">Max Spread %</label>
+                <input
+                  type="number"
+                  min={0.1}
+                  max={10}
+                  step={0.1}
+                  value={config.maxSpreadPct}
+                  onChange={(e) =>
+                    setConfig({ ...config, maxSpreadPct: Number(e.target.value) || 1.5 })
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg bg-[#070B14] border border-slate-800 text-white"
+                />
+              </div>
             </div>
           </div>
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Profit-Protection TSL</div>
-            <div className="font-mono font-semibold text-emerald-400 mt-1">
-              {config.trailingStopLossEnabled ? 'ACTIVE' : 'FLOOR LOCK'}
+
+          {/* Global Trading Mode Status (Read-Only — Controlled in Settings) */}
+          <div className="space-y-3 border-t lg:border-t-0 lg:border-l border-slate-800/70 pt-4 lg:pt-0 lg:pl-5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                {config.executionMode === 'LIVE' ? (
+                  <ShieldCheck size={15} className="text-emerald-400" />
+                ) : (
+                  <ShieldAlert size={15} className="text-amber-400" />
+                )}
+                <span>Global Trading Mode</span>
+              </span>
+              <TradingModeBadge mode={config.executionMode} compact />
             </div>
-          </div>
-          <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-3">
-            <div className="text-[11px] text-slate-400">Live Readiness</div>
-            <div className="font-mono text-[11px] mt-1 flex items-center gap-2">
-              <span className={liveSafety?.staticIpVerified ? 'text-emerald-400' : 'text-amber-400'}>
-                IP:{liveSafety?.staticIpVerified ? 'OK' : 'PEND'}
+
+            <p className="text-[11px] text-slate-400">
+              Automatically synchronized with the single Trading Mode option in Settings.
+            </p>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+              <span className={liveSafety?.staticIpVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                <CheckCircle2 size={12} className="inline mr-1" />
+                Static IP: {liveSafety?.staticIpVerified ? 'Verified' : 'Blocked'}
               </span>
               <span className={liveSafety?.brokerAuthenticated ? 'text-emerald-400' : 'text-slate-400'}>
-                API:{liveSafety?.brokerAuthenticated ? 'OK' : 'OFF'}
+                Broker API: {liveSafety?.brokerAuthenticated ? 'Connected' : 'Disconnected'}
               </span>
             </div>
           </div>
         </div>
-      </section>
+
+        <div className="pt-3 border-t border-slate-800/70 flex items-center justify-between gap-3">
+          <span className="text-[11px] text-slate-500">
+            Last updated by {config.updatedBy} · No overnight positions permitted
+          </span>
+          <button
+            type="submit"
+            disabled={saving}
+            className="h-9 px-4 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save size={14} strokeWidth={2} />
+            <span>{saving ? 'Saving...' : 'Save SENSEX Settings'}</span>
+          </button>
+        </div>
+      </form>
 
       {/* Live BSE SENSEX Scanner, Paper Trading & Backtesting Workbench */}
       <SensexOptionsDashboard onTradeChanged={loadAdminSensex} />

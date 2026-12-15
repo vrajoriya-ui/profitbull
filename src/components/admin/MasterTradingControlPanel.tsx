@@ -24,7 +24,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  CentralizedConfigReadiness,
   GlobalTradingMode,
   GlobalTradingModeStatus,
   PrecisionAlertEntry,
@@ -129,7 +128,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [activeTab, setActiveTab] = useState<MasterControlTab>(initialTab);
   const [savedConfig, setSavedConfig] = useState<SystemTradingConfig | null>(null);
   const [draft, setDraft] = useState<SystemTradingConfig | null>(null);
-  const [configReadiness, setConfigReadiness] = useState<CentralizedConfigReadiness | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -285,9 +283,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
         setSavedConfig(effectiveConfig);
         setDraft(effectiveConfig);
-        if (json.configReadiness) {
-          setConfigReadiness(json.configReadiness);
-        }
         if (
           effectiveConfig.custom_lot_size_override &&
           effectiveConfig.custom_lot_size_override > 0
@@ -592,11 +587,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       if (json.globalTradingModeStatus) {
         setInternalModeStatus(json.globalTradingModeStatus);
       }
-      if (json.configReadiness) {
-        setConfigReadiness(json.configReadiness);
-      }
       const msg =
-        'Settings Console saved to Firestore Cloud Database and synced across all trading engines.';
+        'All Admin Settings saved directly to Firestore Cloud Database and applied across Paper & Live engines.';
       setLocalSuccess(msg);
       onNotify?.('success', msg);
       onSaved?.(persisted);
@@ -824,22 +816,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       <div className="px-5 py-4 bg-[#080E1B] border-b border-slate-800 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <SlidersHorizontal size={17} className="text-orange-400 shrink-0" />
             <h2 className="font-display text-base sm:text-lg font-bold text-white tracking-tight">
-              Settings Console
+              Master Trading Control Panel
             </h2>
             <TradingModeBadge mode={activeMode} compact />
-            {configReadiness?.failClosedBlocked ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-rose-400">
-                <ShieldAlert size={12} />
-                <span>Fail-Closed Active</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-emerald-400">
-                <ShieldCheck size={12} />
-                <span>Synced · v{draft?.version ?? savedConfig?.version ?? 1}</span>
-              </span>
-            )}
             {hasUnsavedChanges && (
               <span className="text-[11px] font-mono font-semibold text-amber-400">
                 · Unsaved changes
@@ -847,8 +827,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             )}
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Single source of truth for Broker API, Strategy Rules, Risk &amp; Target Limits, Lot Sizing,
-            and Polling — dynamically synced to every trading engine from Firestore.
+            Single consolidated control center for Broker API, Strategy Rules, Manual Trade &amp; Lot
+            Overrides, and Polling Preferences — persisted centrally in Firestore Cloud Database.
           </p>
         </div>
 
@@ -857,8 +837,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             type="button"
             disabled={loading}
             onClick={() => loadConfig(true)}
-            title="Reload latest persistent settings from Firestore"
-            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
             <span>Reload</span>
@@ -866,8 +845,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           <button
             type="submit"
             disabled={saving || loading || !draft}
-            title="Save to Firestore and immediately apply across all engines"
-            className="min-h-[34px] px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="min-h-[34px] px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
           >
             <Save size={13} />
             <span>{saving ? 'Saving...' : 'Save & Apply All'}</span>
@@ -876,8 +854,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             <button
               type="button"
               onClick={onClose}
-              title="Close Settings Console"
-              aria-label="Close Settings Console"
+              aria-label="Close Master Control Panel"
               className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
             >
               <X size={15} />
@@ -896,7 +873,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              title={`Open ${tab.label}`}
               className={`px-3.5 py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 cursor-pointer transition-colors ${
                 active
                   ? 'border-orange-500 text-white'
@@ -911,17 +887,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       </div>
 
       {/* Inline Feedback Banners */}
-      {(localError || localSuccess || modeError || configReadiness?.failClosedBlocked) && (
+      {(localError || localSuccess || modeError) && (
         <div className="px-5 pt-3 space-y-2">
-          {configReadiness?.failClosedBlocked && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
-              <ShieldAlert size={14} className="text-amber-400 shrink-0" />
-              <span>
-                Fail-Closed Protection Active: Persistent settings could not be verified from Firestore.
-                Automated entries are halted until cloud configuration loads cleanly.
-              </span>
-            </div>
-          )}
           {(localError || modeError) && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2">
               <ShieldAlert size={14} className="text-rose-400 shrink-0" />
@@ -1668,50 +1635,18 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     </div>
                   </div>
 
-                  {/* Risk, Target Limits, Profit-Protection TSL & Drawdown */}
+                  {/* Risk, Capital, Profit Lock & Drawdown */}
                   <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                        Risk, Target Limits &amp; Profit-Protection TSL
+                        Capital, Circuit Breakers &amp; Drawdown
                       </h3>
                       <span className="font-mono text-[11px] text-emerald-400 tabular-nums">
                         Risk/Trade: {formatInr(computedRiskInr)}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <label className="space-y-1 block">
-                        <span className="text-[11px] text-emerald-300 font-semibold">
-                          Set Target Limit (₹)
-                        </span>
-                        <input
-                          type="number"
-                          step="100"
-                          min={100}
-                          max={1000000}
-                          value={draft.daily_profit_target_inr ?? 2000}
-                          onChange={(e) =>
-                            updateField('daily_profit_target_inr', Number(e.target.value))
-                          }
-                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-emerald-500/50 text-emerald-200 font-mono text-xs font-semibold tabular-nums focus:outline-none focus:border-emerald-400"
-                        />
-                      </label>
-                      <label className="space-y-1 block">
-                        <span className="text-[11px] text-rose-300 font-semibold">
-                          Daily Max Loss (₹)
-                        </span>
-                        <input
-                          type="number"
-                          step="100"
-                          min={300}
-                          max={500000}
-                          value={draft.daily_max_loss_inr}
-                          onChange={(e) =>
-                            updateField('daily_max_loss_inr', Number(e.target.value))
-                          }
-                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-rose-500/40 text-rose-200 font-mono text-xs font-semibold tabular-nums focus:outline-none focus:border-rose-400"
-                        />
-                      </label>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                       <label className="space-y-1 block">
                         <span className="text-[11px] text-slate-400">Capital (₹)</span>
                         <input
@@ -1804,19 +1739,13 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </label>
                     </div>
 
-                    {/* Profit-Protection Trailing Mode Policy + Drawdown Compact Row */}
+                    {/* Trailing Profit Lock + Drawdown Compact Row */}
                     <div className="pt-2 border-t border-slate-800/70 space-y-2.5">
-                      <div className="rounded-lg bg-emerald-500/8 border border-emerald-500/25 px-3 py-2 text-[11px] text-emerald-200/90 leading-relaxed">
-                        <strong className="text-emerald-300">Profit-Protection Trailing Mode:</strong>{' '}
-                        Reaching {formatInr(draft.daily_profit_target_inr ?? 2000)} does{' '}
-                        <strong>not</strong> auto-exit. It locks {formatInr(draft.daily_profit_target_inr ?? 2000)}{' '}
-                        as a mandatory hard profit floor, trails SL upward dynamically, and immediately
-                        squares off all open positions if P/L reverses back to touch the floor.
-                      </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-slate-300">
-                          Peak Surplus Protection: {draft.daily_profit_lock_protect_pct}% above target
-                          (Ref: {formatInr(computedProfitLockTriggerInr)}) · No Recovery Averaging
+                          Profit Lock: Trigger {draft.daily_profit_lock_trigger_pct}% (
+                          {formatInr(computedProfitLockTriggerInr)}), Protect{' '}
+                          {draft.daily_profit_lock_protect_pct}% · No Recovery Averaging
                         </span>
                         <ToggleSwitch
                           checked={draft.no_recovery_averaging}

@@ -13,7 +13,7 @@ import {
   estimateATMOptionPremium,
 } from '../src/utils/optionUtils.ts';
 
-const DEFAULT_DAILY_PROFIT_TARGET_INR = 2000;
+const FIXED_DAILY_PROFIT_TARGET_INR = 2000;
 
 function getCurrentISTDateStr(): string {
   const now = new Date();
@@ -71,13 +71,9 @@ export class AlgoTradingEngine {
   private inFlightEntrySymbols: Set<string> = new Set();
   private inFlightExitIds: Set<string> = new Set();
 
-  // Centralized Daily Profit Target & Profit-Protection Trailing Mode — auto-resets next IST trading day
-  private dailyProfitTargetInr: number = DEFAULT_DAILY_PROFIT_TARGET_INR;
+  // Fixed Daily Profit Target (₹2,000) same-day lock — auto-resets at next IST trading day
   private dailyProfitTargetDate: string = getCurrentISTDateStr();
   private dailyProfitTargetAchieved: boolean = false;
-  private dailyProfitProtectionActive: boolean = false;
-  private dailyProfitFloorInr: number = DEFAULT_DAILY_PROFIT_TARGET_INR;
-  private dailyPeakNetPnlInr: number = 0;
   private dailyProfitTargetSquareOffTime: string | null = null;
   private dailyProfitTargetSquareOffInFlight: boolean = false;
 
@@ -86,9 +82,6 @@ export class AlgoTradingEngine {
     if (this.dailyProfitTargetDate !== todayIst) {
       this.dailyProfitTargetDate = todayIst;
       this.dailyProfitTargetAchieved = false;
-      this.dailyProfitProtectionActive = false;
-      this.dailyProfitFloorInr = this.dailyProfitTargetInr;
-      this.dailyPeakNetPnlInr = 0;
       this.dailyProfitTargetSquareOffTime = null;
       this.dailyProfitTargetSquareOffInFlight = false;
     }
@@ -569,47 +562,19 @@ export class AlgoTradingEngine {
           }
         }
 
-        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately):
-        // Lock premiumTarget / targetPrice as the mandatory minimum SL floor and trail dynamically upward.
+        // Target Check (Premium Target or Spot Target)
         const isTargetHit =
           (pos.premiumTarget && liveOptionPrem >= pos.premiumTarget) ||
           (pos.optionType === 'CE' ? ltp >= pos.targetPrice : ltp <= pos.targetPrice);
 
         if (isTargetHit) {
-          const peakPrem = Math.max(pos.trailingHighWaterMark ?? liveOptionPrem, liveOptionPrem);
-          pos.trailingHighWaterMark = peakPrem;
-          const tightTrail = Number(Math.min(10, Math.max(1, peakPrem * 0.04)).toFixed(2));
-          const targetFloorPrem = Number(
-            Math.max(pos.premiumTarget || entryPrem, peakPrem - tightTrail).toFixed(2)
-          );
-          if (!pos.premiumStopLoss || targetFloorPrem > pos.premiumStopLoss) {
-            pos.premiumStopLoss = targetFloorPrem;
-          }
-          if (!pos.trailingStopActivated) {
-            pos.trailingStopActivated = true;
-            this.addLog(
-              pos.symbol,
-              'TARGET_REACHED',
-              `PROFIT-PROTECTION TRAILING ACTIVATED: ${pos.optionSymbol || pos.symbol} crossed target ₹${pos.premiumTarget || liveOptionPrem}.`,
-              `Holding runner with hard SL floor locked at ₹${pos.premiumStopLoss} (LTP ₹${liveOptionPrem}).`
-            );
-          }
-        }
-
-        // Stop-Loss Check (Premium SL or Spot SL — includes target-protected trailing floor)
-        const isStopLossHit =
-          (pos.premiumStopLoss && liveOptionPrem <= pos.premiumStopLoss) ||
-          (pos.optionType === 'CE' ? ltp <= pos.stopLossPrice : ltp >= pos.stopLossPrice);
-
-        if (isStopLossHit) {
-          const exitStatus = pos.trailingStopActivated && pos.pnl > 0 ? 'TARGET_HIT' : 'SL_HIT';
           if (pos.executionMode === 'BROKER_LIVE') {
-            void this.executeBrokerLiveExit(pos, liveOptionPrem, exitStatus, currentTimeStr);
+            void this.executeBrokerLiveExit(pos, liveOptionPrem, 'TARGET_HIT', currentTimeStr);
             netUnrealized += pos.pnl;
             updatedPositions.push(pos);
             continue;
           }
-          pos.status = exitStatus;
+          pos.status = 'TARGET_HIT';
           pos.exitPrice = liveOptionPrem;
           pos.exitTime = currentTimeStr;
           this.totalRealizedPnl += pos.pnl;
@@ -618,10 +583,36 @@ export class AlgoTradingEngine {
           this.pushUniqueHistory(pos);
           this.addLog(
             pos.symbol,
-            exitStatus === 'TARGET_HIT' ? 'TARGET_REACHED' : 'SL_TRIGGERED',
-            exitStatus === 'TARGET_HIT'
-              ? `PROFIT-PROTECTED TRAILING EXIT: ${pos.optionSymbol || pos.symbol} locked profit at ₹${liveOptionPrem}.`
-              : `PAPER AUTO-EXIT [ATM OPTION SL HIT]: ${pos.optionSymbol || pos.symbol} hit stop-loss ₹${pos.premiumStopLoss || liveOptionPrem}.`,
+            'TARGET_REACHED',
+            `PAPER AUTO-EXIT [ATM OPTION TARGET HIT]: ${pos.optionSymbol || pos.symbol} reached target ₹${pos.premiumTarget || liveOptionPrem}.`,
+            `Exit Prem: ₹${liveOptionPrem} (Spot ₹${ltp}). Realized P&L: +₹${pos.pnl.toFixed(2)} (+${pos.pnlPercent}%).`
+          );
+          continue;
+        }
+
+        // Stop-Loss Check (Premium SL or Spot SL)
+        const isStopLossHit =
+          (pos.premiumStopLoss && liveOptionPrem <= pos.premiumStopLoss) ||
+          (pos.optionType === 'CE' ? ltp <= pos.stopLossPrice : ltp >= pos.stopLossPrice);
+
+        if (isStopLossHit) {
+          if (pos.executionMode === 'BROKER_LIVE') {
+            void this.executeBrokerLiveExit(pos, liveOptionPrem, 'SL_HIT', currentTimeStr);
+            netUnrealized += pos.pnl;
+            updatedPositions.push(pos);
+            continue;
+          }
+          pos.status = 'SL_HIT';
+          pos.exitPrice = liveOptionPrem;
+          pos.exitTime = currentTimeStr;
+          this.totalRealizedPnl += pos.pnl;
+          this.availableCapital += entryPrem * pos.quantity + pos.pnl;
+          this.usedMargin = Math.max(0, this.usedMargin - entryPrem * pos.quantity);
+          this.pushUniqueHistory(pos);
+          this.addLog(
+            pos.symbol,
+            'SL_TRIGGERED',
+            `PAPER AUTO-EXIT [ATM OPTION SL HIT]: ${pos.optionSymbol || pos.symbol} hit stop-loss ₹${pos.premiumStopLoss || liveOptionPrem}.`,
             `Exit Prem: ₹${liveOptionPrem} (Spot ₹${ltp}). Realized P&L: ₹${pos.pnl.toFixed(2)} (${pos.pnlPercent}%).`
           );
           continue;
@@ -641,28 +632,31 @@ export class AlgoTradingEngine {
           }
         }
 
-        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately)
         if (ltp >= pos.targetPrice) {
-          const peakSpot = Math.max(pos.trailingHighWaterMark ?? ltp, ltp);
-          pos.trailingHighWaterMark = peakSpot;
-          const tightFloor = Number(
-            Math.max(pos.targetPrice, peakSpot * (1 - Math.min(0.4, this.stopLossPct * 0.5) / 100)).toFixed(2)
-          );
-          if (tightFloor > pos.stopLossPrice) {
-            pos.stopLossPrice = tightFloor;
-          }
-          pos.trailingStopActivated = true;
-        }
-
-        if (ltp <= pos.stopLossPrice) {
-          const exitStatus = pos.trailingStopActivated && pos.pnl > 0 ? 'TARGET_HIT' : 'SL_HIT';
           if (pos.executionMode === 'BROKER_LIVE') {
-            void this.executeBrokerLiveExit(pos, ltp, exitStatus, currentTimeStr);
+            void this.executeBrokerLiveExit(pos, ltp, 'TARGET_HIT', currentTimeStr);
             netUnrealized += pos.pnl;
             updatedPositions.push(pos);
             continue;
           }
-          pos.status = exitStatus;
+          pos.status = 'TARGET_HIT';
+          pos.exitPrice = ltp;
+          pos.exitTime = currentTimeStr;
+          this.totalRealizedPnl += pos.pnl;
+          this.availableCapital += pos.entryPrice * pos.quantity + pos.pnl;
+          this.usedMargin = Math.max(0, this.usedMargin - pos.entryPrice * pos.quantity);
+          this.pushUniqueHistory(pos);
+          continue;
+        }
+
+        if (ltp <= pos.stopLossPrice) {
+          if (pos.executionMode === 'BROKER_LIVE') {
+            void this.executeBrokerLiveExit(pos, ltp, 'SL_HIT', currentTimeStr);
+            netUnrealized += pos.pnl;
+            updatedPositions.push(pos);
+            continue;
+          }
+          pos.status = 'SL_HIT';
           pos.exitPrice = ltp;
           pos.exitTime = currentTimeStr;
           this.totalRealizedPnl += pos.pnl;
@@ -680,69 +674,33 @@ export class AlgoTradingEngine {
     this.activePositions = this.dedupeOrders(updatedPositions);
     this.totalUnrealizedPnl = Number(netUnrealized.toFixed(2));
 
-    // CENTRALIZED DAILY PROFIT TARGET + PROFIT-PROTECTION TRAILING MODE:
-    // 1. When cumulative net P&L reaches the configured Set Target Limit, DO NOT immediately square off.
-    // 2. Enter Profit-Protection Trailing Mode: lock Set Target Limit as mandatory minimum profit floor,
-    //    trail upward dynamically as profits rise, and block fresh entries.
-    // 3. If net P&L reverses back down to touch the locked floor (<= dailyProfitFloorInr),
-    //    IMMEDIATELY square off ALL open positions to lock in the daily target profit.
+    // FIXED DAILY PROFIT TARGET RULE (₹2,000 Net Daily Profit):
+    // Continuously monitor realized + unrealized net profit (after est. round-trip charges)
     const totalOrdersCount = this.tradeHistory.length + this.activePositions.length;
     const estCharges = Number((totalOrdersCount * 55).toFixed(2));
     const cumulativeNetPnl = Number((this.totalRealizedPnl + this.totalUnrealizedPnl - estCharges).toFixed(2));
-    const configuredTargetInr = Math.max(100, this.dailyProfitTargetInr);
-
     if (
-      (cumulativeNetPnl >= configuredTargetInr || this.dailyProfitTargetAchieved) &&
+      (cumulativeNetPnl >= FIXED_DAILY_PROFIT_TARGET_INR || this.dailyProfitTargetAchieved) &&
       !this.dailyProfitTargetSquareOffInFlight
     ) {
       const firstHit = !this.dailyProfitTargetAchieved;
       this.dailyProfitTargetAchieved = true;
-      this.dailyPeakNetPnlInr = Math.max(this.dailyPeakNetPnlInr, cumulativeNetPnl);
-      // Hard floor is ALWAYS at least the Set Target Limit; trails upward as profits expand beyond target
-      const dynamicTrailedFloor =
-        this.dailyPeakNetPnlInr > configuredTargetInr
-          ? Number(
-              Math.max(
-                configuredTargetInr,
-                configuredTargetInr + (this.dailyPeakNetPnlInr - configuredTargetInr) * 0.5
-              ).toFixed(2)
-            )
-          : configuredTargetInr;
-      this.dailyProfitFloorInr = Math.max(this.dailyProfitFloorInr, dynamicTrailedFloor, configuredTargetInr);
-
-      if (firstHit) {
-        this.dailyProfitProtectionActive = this.activePositions.length > 0;
-        this.addLog(
-          'PROFIT_TARGET',
-          'TARGET_REACHED',
-          `PROFIT-PROTECTION TRAILING ARMED (Target ₹${configuredTargetInr.toLocaleString('en-IN')} reached @ +₹${cumulativeNetPnl.toFixed(2)}).`,
-          `Holding open positions to capture extended upside. Hard profit floor locked at ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}. New entries paused.`
-        );
-        return;
-      }
-
-      if (this.activePositions.length === 0) {
-        this.dailyProfitProtectionActive = false;
-        if (!this.dailyProfitTargetSquareOffTime) {
-          this.dailyProfitTargetSquareOffTime = currentTimeStr;
-        }
-        return;
-      }
-
-      // Hard-floor reversal protection: immediately square off ALL open positions if P/L reverses to floor
-      if (cumulativeNetPnl <= this.dailyProfitFloorInr) {
+      this.isEnabled = false;
+      if (this.activePositions.length > 0) {
         this.dailyProfitTargetSquareOffInFlight = true;
-        this.dailyProfitProtectionActive = false;
-        this.isEnabled = false;
         void this.squareOffAll(currentTimeStr).finally(() => {
           this.dailyProfitTargetSquareOffInFlight = false;
           this.dailyProfitTargetSquareOffTime = currentTimeStr;
         });
+      } else if (!this.dailyProfitTargetSquareOffTime) {
+        this.dailyProfitTargetSquareOffTime = currentTimeStr;
+      }
+      if (firstHit) {
         this.addLog(
           'PROFIT_TARGET',
           'AUTO_SQUAREOFF',
-          `PROFIT FLOOR PROTECTION TRIGGERED: Net P&L ₹${cumulativeNetPnl.toFixed(2)} touched locked floor ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}.`,
-          `Immediately squared off all open positions to protect daily target profit for ${this.dailyProfitTargetDate}.`
+          `DAILY PROFIT TARGET ₹${FIXED_DAILY_PROFIT_TARGET_INR.toLocaleString('en-IN')} ACHIEVED (Net +₹${cumulativeNetPnl.toFixed(2)}).`,
+          `All open positions squared off and automated trading disabled for ${this.dailyProfitTargetDate}. Resets next trading day.`
         );
       }
       return;
@@ -1076,8 +1034,8 @@ export class AlgoTradingEngine {
       this.addLog(
         'PROFIT_TARGET',
         'REJECTED_RISK',
-        `AUTO-TRADING LOCKED FOR ${this.dailyProfitTargetDate}: Daily Profit Target ₹${this.dailyProfitTargetInr.toLocaleString('en-IN')} already achieved.`,
-        `Automated trading cannot restart on the same day after hitting the configured ₹${this.dailyProfitTargetInr.toLocaleString('en-IN')} daily profit target. Resets next trading day.`
+        `AUTO-TRADING LOCKED FOR ${this.dailyProfitTargetDate}: Daily Profit Target ₹${FIXED_DAILY_PROFIT_TARGET_INR.toLocaleString('en-IN')} already achieved.`,
+        'Automated trading cannot restart on the same day after hitting the fixed ₹2,000 daily profit target. Resets next trading day.'
       );
       return;
     }
@@ -1132,45 +1090,17 @@ export class AlgoTradingEngine {
     targetPct?: number;
     stopLossPct?: number;
     trailingStopLossEnabled?: boolean;
-    dailyProfitTargetInr?: number;
   }): void {
     if (settings.maxOpenPositions !== undefined) this.maxOpenPositions = settings.maxOpenPositions;
     if (settings.capitalPerTrade !== undefined) this.capitalPerTrade = settings.capitalPerTrade;
     if (settings.targetPct !== undefined) this.targetPct = settings.targetPct;
     if (settings.stopLossPct !== undefined) this.stopLossPct = settings.stopLossPct;
     if (
-      settings.dailyProfitTargetInr !== undefined &&
-      Number.isFinite(settings.dailyProfitTargetInr) &&
-      settings.dailyProfitTargetInr >= 100
-    ) {
-      this.dailyProfitTargetInr = Math.round(settings.dailyProfitTargetInr);
-      if (!this.dailyProfitTargetAchieved) {
-        this.dailyProfitFloorInr = this.dailyProfitTargetInr;
-      }
-    }
-    if (
       settings.trailingStopLossEnabled !== undefined &&
       settings.trailingStopLossEnabled !== this.trailingStopLossEnabled
     ) {
       this.setTrailingStopLoss(settings.trailingStopLossEnabled);
     }
-  }
-
-  public getProfitProtectionStatus(): {
-    dailyProfitTargetInr: number;
-    dailyProfitTargetAchieved: boolean;
-    profitProtectionActive: boolean;
-    protectedFloorInr: number;
-    peakNetPnlInr: number;
-  } {
-    this.ensureCurrentTradingDay();
-    return {
-      dailyProfitTargetInr: this.dailyProfitTargetInr,
-      dailyProfitTargetAchieved: this.dailyProfitTargetAchieved,
-      profitProtectionActive: this.dailyProfitProtectionActive,
-      protectedFloorInr: this.dailyProfitFloorInr,
-      peakNetPnlInr: this.dailyPeakNetPnlInr,
-    };
   }
 
   public getManualTradeLimits(): { dailyTradeLimit: number; tradeQuantityLots: number } {
@@ -1207,9 +1137,6 @@ export class AlgoTradingEngine {
     this.availableCapital = this.initialCapital;
     this.dailyProfitTargetDate = getCurrentISTDateStr();
     this.dailyProfitTargetAchieved = false;
-    this.dailyProfitProtectionActive = false;
-    this.dailyProfitFloorInr = this.dailyProfitTargetInr;
-    this.dailyPeakNetPnlInr = 0;
     this.dailyProfitTargetSquareOffTime = null;
     this.dailyProfitTargetSquareOffInFlight = false;
     this.seedInitialHistory();

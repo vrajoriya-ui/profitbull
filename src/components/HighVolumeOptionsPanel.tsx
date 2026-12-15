@@ -1110,57 +1110,135 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
             </div>
           </div>
 
-          {/* Centralized Settings Console Summary (Single Source of Truth) */}
-          <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+          {/* Existing High Volume Options Filter & Execution Rules Form */}
+          <form
+            onSubmit={handleSaveAdminConfig}
+            className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  High-Volume Options Rules (Synced from Settings Console)
+                  High Volume Options Filter &amp; Execution Rules
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Strategy filters, concurrent trade limits, and profit-protection trailing SL are
-                  managed centrally in the Settings Console.
+                  Orders execute via Angel One SmartAPI only during live market hours when live data is verified and all volume/OI/spot conditions confirm.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (typeof window !== 'undefined') {
-                    window.dispatchEvent(new CustomEvent('profitbull:open-settings-console'));
-                  }
-                }}
-                title="Open centralized Settings Console"
-                className="px-3.5 py-2 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
-              >
-                Edit in Settings Console
-              </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 p-3">
-                <div className="font-sans text-[11px] text-slate-400">Volume Surge</div>
-                <div className="text-white font-semibold mt-1">≥ {draftConfig.minVolumeSurgeRatio ?? 1.8}x</div>
-              </div>
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 p-3">
-                <div className="font-sans text-[11px] text-slate-400">Min Volume</div>
-                <div className="text-white font-semibold mt-1">
-                  {Number(draftConfig.minVolumeContracts ?? 2000).toLocaleString('en-IN')}
-                </div>
-              </div>
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 p-3">
-                <div className="font-sans text-[11px] text-slate-400">Min OI Change</div>
-                <div className="text-white font-semibold mt-1">{draftConfig.minOiChangePercent ?? 3.0}%</div>
-              </div>
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 p-3">
-                <div className="font-sans text-[11px] text-slate-400">Max Spread</div>
-                <div className="text-white font-semibold mt-1">{draftConfig.maxSpreadPercent ?? 0.5}%</div>
-              </div>
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 p-3">
-                <div className="font-sans text-[11px] text-slate-400">Default Lots</div>
-                <div className="text-white font-semibold mt-1">{draftConfig.defaultLots ?? 1} lot(s)</div>
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Volume Surge Ratio (x)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="1.1"
+                  max="20"
+                  value={draftConfig.minVolumeSurgeRatio ?? 1.8}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minVolumeSurgeRatio: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Strike Volume Contracts</span>
+                <input
+                  type="number"
+                  min="100"
+                  max="1000000"
+                  step="100"
+                  value={draftConfig.minVolumeContracts ?? 2000}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minVolumeContracts: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min OI Change (%)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0.5"
+                  max="100"
+                  value={draftConfig.minOiChangePercent ?? 3.0}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minOiChangePercent: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Min Spot Move (%)</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="5"
+                  value={draftConfig.minSpotMovePercent ?? 0.15}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      minSpotMovePercent: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-slate-300 font-medium block">Default Lots Per Trade</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="25"
+                  value={draftConfig.defaultLots ?? 1}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      defaultLots: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
+                />
+              </label>
             </div>
-          </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftConfig.enabled)}
+                  onChange={(e) =>
+                    setDraftConfig((prev) => ({ ...prev, enabled: e.target.checked }))
+                  }
+                  className="rounded border-slate-700 bg-[#080E1C]"
+                />
+                <span>Enable High Volume Options Module</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingConfig}
+                className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {savingConfig ? 'Saving...' : 'Save High Volume Rules'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

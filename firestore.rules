@@ -112,81 +112,6 @@ service cloud.firestore {
         'max_consecutive_losses',
         'cooldown_after_2_losses_min',
         'daily_max_loss_inr',
-        'daily_profit_target_inr',
-        'daily_profit_lock_trigger_pct',
-        'daily_profit_lock_protect_pct',
-        'no_recovery_averaging',
-        'drawdown_mode_enabled',
-        'drawdown_trade_count',
-        'drawdown_lot_size',
-        'custom_lot_size_override',
-        'quantity_multiplier',
-        'auto_refresh_interval_sec',
-        'notifications_audio_enabled',
-        'notifications_vibration_enabled',
-        'notifications_browser_enabled',
-        'global_trading_mode',
-        'version',
-        'updatedByUid',
-        'createdAt',
-        'updatedAt'
-      ];
-    }
-
-    function requiredConfigKeys() {
-      return [
-        'configKey',
-        'require_candle_close_confirmation',
-        'require_vwap_alignment',
-        'sideways_market_filter_enabled',
-        'min_risk_reward_ratio',
-        'adx_period',
-        'adx_min_threshold',
-        'breakout_body_atr_multiplier',
-        'min_signal_score',
-        'volume_surge_multiplier',
-        'rsi_bullish_min',
-        'rsi_bullish_max',
-        'rsi_bearish_min',
-        'rsi_bearish_max',
-        'block_opening_start_ist',
-        'block_opening_end_ist',
-        'nse_last_entry_time_ist',
-        'mcx_last_entry_time_ist',
-        'auto_square_off_time_ist',
-        'mcx_square_off_time_ist',
-        'enabled_segments',
-        'strike_selection_mode',
-        'target_delta_min',
-        'target_delta_max',
-        'expiry_rollover_to_next_week',
-        'expiry_rollover_time_ist',
-        'max_bid_ask_spread_pct',
-        'order_execution_type',
-        'limit_chase_tick_offset',
-        'limit_chase_max_pct',
-        'limit_chase_timeout_sec',
-        'auto_trading_enabled',
-        'scanner_enabled',
-        'initial_sl_atr_multiplier',
-        'breakeven_trigger_rr',
-        'breakeven_brokerage_buffer_inr',
-        'partial_book_pct',
-        'partial_book_rr',
-        'runner_trail_mode',
-        'chandelier_atr_multiplier',
-        'time_exit_enabled',
-        'time_exit_candles',
-        'time_exit_min_rr',
-        'trailing_sl_enabled',
-        'account_capital_inr',
-        'risk_per_trade_pct',
-        'max_risk_per_trade_inr',
-        'max_trades_per_day',
-        'max_open_positions',
-        'max_consecutive_losses',
-        'cooldown_after_2_losses_min',
-        'daily_max_loss_inr',
         'daily_profit_lock_trigger_pct',
         'daily_profit_lock_protect_pct',
         'no_recovery_averaging',
@@ -260,7 +185,6 @@ service cloud.firestore {
         'max_consecutive_losses',
         'cooldown_after_2_losses_min',
         'daily_max_loss_inr',
-        'daily_profit_target_inr',
         'daily_profit_lock_trigger_pct',
         'daily_profit_lock_protect_pct',
         'no_recovery_averaging',
@@ -344,7 +268,6 @@ service cloud.firestore {
         data.max_consecutive_losses is number && data.max_consecutive_losses >= 1 && data.max_consecutive_losses <= 5 &&
         data.cooldown_after_2_losses_min is number && data.cooldown_after_2_losses_min >= 5 && data.cooldown_after_2_losses_min <= 240 &&
         data.daily_max_loss_inr is number && data.daily_max_loss_inr >= 300 && data.daily_max_loss_inr <= 500000 &&
-        (!('daily_profit_target_inr' in data) || (data.daily_profit_target_inr is number && data.daily_profit_target_inr >= 100 && data.daily_profit_target_inr <= 1000000)) &&
         data.daily_profit_lock_trigger_pct is number && data.daily_profit_lock_trigger_pct >= 0.5 && data.daily_profit_lock_trigger_pct <= 20.0 &&
         data.daily_profit_lock_protect_pct is number && data.daily_profit_lock_protect_pct >= 20 && data.daily_profit_lock_protect_pct <= 90 &&
         data.no_recovery_averaging is bool &&
@@ -369,7 +292,7 @@ service cloud.firestore {
     }
 
     function isValidGlobalAdminSettings(data) {
-      return data.keys().hasAll(requiredConfigKeys()) &&
+      return data.keys().hasAll(allowedConfigKeys()) &&
         data.keys().hasOnly(allowedConfigKeys()) &&
         isValidEntryFilters(data) &&
         isValidMomentumAndWindows(data) &&

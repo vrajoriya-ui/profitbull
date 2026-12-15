@@ -2797,7 +2797,6 @@ export interface SystemTradingConfig {
   max_consecutive_losses: number;
   cooldown_after_2_losses_min: number;
   daily_max_loss_inr: number;
-  daily_profit_target_inr: number;
   daily_profit_lock_trigger_pct: number;
   daily_profit_lock_protect_pct: number;
   no_recovery_averaging: boolean;
@@ -2816,59 +2815,6 @@ export interface SystemTradingConfig {
   // Audit metadata (persisted in backend DB — survives admin logout)
   version: number;
   updatedBy: string;
-  updatedAt: string;
-}
-
-export interface CentralizedConfigReadiness {
-  ready: boolean;
-  failClosedBlocked: boolean;
-  source: 'FIRESTORE_SYNCED' | 'FAIL_CLOSED_UNLOADED';
-  lastSyncedAt: string | null;
-  error: string | null;
-  configVersion: number;
-  dailyProfitTargetInr: number;
-}
-
-export interface EnginePnlBreakdownItem {
-  engineId:
-    | 'fo_daily'
-    | 'precision'
-    | 'algo_core'
-    | 'sensex'
-    | 'directional_momentum'
-    | 'high_volume'
-    | 'nifty50_sector';
-  engineName: string;
-  shortLabel: string;
-  isActive: boolean;
-  executionMode: 'PAPER' | 'LIVE' | 'MIXED';
-  openPositionsCount: number;
-  closedTradesCount: number;
-  realizedPnl: number;
-  unrealizedPnl: number;
-  netPnl: number;
-  profitProtectionActive: boolean;
-  protectedFloorInr: number | null;
-  statusNote: string;
-}
-
-export interface CombinedPortfolioPnlSummary {
-  scope: 'ADMIN_ALL' | 'SUBSCRIBER';
-  tradingDate: string;
-  totalRealizedPnl: number;
-  totalUnrealizedPnl: number;
-  totalCombinedPnl: number;
-  totalOpenPositions: number;
-  totalClosedTrades: number;
-  activeEnginesCount: number;
-  inactiveEnginesCount: number;
-  dailyProfitTargetInr: number;
-  dailyMaxLossInr: number;
-  profitProtectionModeActive: boolean;
-  profitProtectionFloorInr: number | null;
-  peakCombinedPnlInr: number;
-  configReadiness: CentralizedConfigReadiness;
-  engines: EnginePnlBreakdownItem[];
   updatedAt: string;
 }
 
@@ -3256,3 +3202,158 @@ export interface PersistentSubscriberRecord {
   days_remaining: number;
   updated_at: string;
 }
+
+
+// ============================================================================
+// MANUAL TRADE LIMITS, INTEGRATED QUALIFICATION, VAULT & SCHEDULER TYPES
+// ============================================================================
+
+export interface ManualTradeLimitsConfig {
+  dailyTradeLimit: number;
+  tradeQuantityLots: number;
+  applyToAllRules: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  syncedEngines: {
+    foStrategyMaxNormalTrades: number;
+    foStrategyFixedLots: number;
+    sensexMaxDailyTrades: number;
+    sensexLotQuantity: number;
+    highVolumeMaxDailyTrades: number;
+    highVolumeDefaultLots: number;
+    directionalMaxDailyTrades: number;
+    directionalDefaultLots: number;
+    algoDailyTradeLimit: number;
+    algoConfiguredLots: number;
+  };
+}
+
+export type IntegratedRuleEngineId =
+  | 'STOCK_BREAKOUT_OI'
+  | 'FO_ATM_MOMENTUM'
+  | 'HIGH_VOLUME_OI'
+  | 'DIRECTIONAL_MOMENTUM'
+  | 'SENSEX_OPTIONS';
+
+export interface IntegratedRuleContribution {
+  engineId: IntegratedRuleEngineId;
+  engineLabel: string;
+  qualified: boolean;
+  engineScore: number;
+  summary: string;
+}
+
+export interface IntegratedTradeOpportunity {
+  rank: number;
+  opportunityId: string;
+  symbol: string;
+  displayName: string;
+  instrumentCategory: 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'COMMODITY' | 'STOCK_FO';
+  optionType: 'CE' | 'PE' | 'FUT';
+  actionLabel: string;
+  contractSymbol: string;
+  strikePrice: number | null;
+  spotPrice: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  riskRewardRatio: number;
+  changePercent: number;
+  oiChangePercent: number | null;
+  volume: number;
+  qualificationScore: number;
+  qualificationTier: 'TOP_QUALIFIED' | 'QUALIFIED' | 'WATCHLIST';
+  confluenceCount: number;
+  totalApplicableEngines: number;
+  matchedEngines: IntegratedRuleContribution[];
+  matchedRules: string[];
+  dataSource: string;
+  updatedAt: string;
+}
+
+export interface IntegratedOpportunitiesResponse {
+  success: boolean;
+  topOpportunities: IntegratedTradeOpportunity[];
+  allAnalyzedCount: number;
+  qualifiedCount: number;
+  niftyDirection: string;
+  marketStatus: string;
+  istTime: string;
+  enginesIntegrated: Array<{
+    engineId: IntegratedRuleEngineId;
+    label: string;
+    totalSignals: number;
+    qualifiedSignals: number;
+  }>;
+  updatedAt: string;
+}
+
+export interface BrokerStaticIpVaultInput {
+  clientId?: string;
+  apiKey?: string;
+  mpin?: string;
+  totpSecret?: string;
+  verifiedStaticIpv4?: string;
+  markStaticIpVerified?: boolean;
+}
+
+export interface BrokerStaticIpVaultPublic {
+  clientId: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasMpin: boolean;
+  hasTotpSecret: boolean;
+  totpSecretMasked: string;
+  verifiedStaticIpv4: string;
+  staticIpVerified: boolean;
+  verifiedAt: string | null;
+  hasActiveSessionTokens: boolean;
+  sessionUpdatedAt: string | null;
+  lastAutoLoginAt: string | null;
+  lastAutoLoginStatus: 'IDLE' | 'SUCCESS' | 'FAILED';
+  lastAutoLoginError: string | null;
+  autoLoginScheduleIst: string;
+  updatedBy: string;
+  updatedAt: string | null;
+}
+
+export interface UnattendedSchedulerStatus {
+  running: boolean;
+  autoAlgoEnabled: boolean;
+  timezone: string;
+  istTime: string;
+  istDate: string;
+  isWeekday: boolean;
+  isNseSessionActive: boolean;
+  isMcxSessionActive: boolean;
+  schedules: {
+    autoLoginIst: string;
+    mcxOpenIst: string;
+    nseOpenIst: string;
+    nseSquareOffIst: string;
+    mcxSquareOffIst: string;
+  };
+  lastAutoLoginRunAt: string | null;
+  lastNseSquareOffAt: string | null;
+  lastMcxSquareOffAt: string | null;
+  lastScanTickAt: string | null;
+  totalBackgroundTicks: number;
+  lastEventMessage: string | null;
+}
+
+export interface PersistentSubscriberRecord {
+  user_id: string;
+  email: string;
+  mobile_number: string | null;
+  full_name: string | null;
+  plan_type: '1_month' | '3_month';
+  status: 'approved' | 'pending' | 'expired';
+  approved_at: number | null;
+  expires_at: number | null;
+  days_remaining: number;
+  updated_at: string;
+}
+
+
+
+

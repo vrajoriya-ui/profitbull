@@ -988,6 +988,70 @@ class FOTradingEngine {
     return updated;
   }
 
+  public applyManualTradeLimits(params: {
+    dailyTradeLimit: number;
+    tradeQuantityLots: number;
+    actorEmail: string;
+  }): FOStrategyConfig {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(params.dailyTradeLimit) || 2)));
+    const safeLots = Math.max(1, Math.min(50, Math.floor(Number(params.tradeQuantityLots) || 1)));
+    const updated = this.updateStrategyConfig(
+      {
+        maxNormalTrades: safeLimit,
+        fixedLots: safeLots,
+      },
+      params.actorEmail || 'admin'
+    );
+    try {
+      const db = getDb();
+      const todayIso = getCurrentISTDateStr();
+      db.prepare(
+        `UPDATE FO_Strategy_Config
+         SET max_normal_trades = ?, fixed_lots = ?, updated_by = ?, updated_at = ?`
+      ).run(safeLimit, safeLots, params.actorEmail || 'admin', new Date().toISOString());
+      db.prepare(
+        `UPDATE Daily_Trading_Sessions
+         SET max_normal_trades = ?, updated_at = ?
+         WHERE trade_date = ?`
+      ).run(safeLimit, new Date().toISOString(), todayIso);
+    } catch {
+      // Non-fatal if session table has no rows for today yet
+    }
+    return updated;
+  }
+
+  public applyManualTradeLimits(params: {
+    dailyTradeLimit: number;
+    tradeQuantityLots: number;
+    actorEmail: string;
+  }): FOStrategyConfig {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(params.dailyTradeLimit) || 2)));
+    const safeLots = Math.max(1, Math.min(50, Math.floor(Number(params.tradeQuantityLots) || 1)));
+    const updated = this.updateStrategyConfig(
+      {
+        maxNormalTrades: safeLimit,
+        fixedLots: safeLots,
+      },
+      params.actorEmail || 'admin'
+    );
+    try {
+      const db = getDb();
+      const todayIso = getCurrentISTParts().dateStr;
+      db.prepare(
+        `UPDATE FO_Strategy_Config
+         SET max_normal_trades = ?, fixed_lots = ?, updated_by = ?, updated_at = ?`
+      ).run(safeLimit, safeLots, params.actorEmail || 'admin', new Date().toISOString());
+      db.prepare(
+        `UPDATE Daily_Trading_Sessions
+         SET max_normal_trades = ?, updated_at = ?
+         WHERE trade_date = ?`
+      ).run(safeLimit, new Date().toISOString(), todayIso);
+    } catch {
+      // Non-fatal if session table has no rows for today yet
+    }
+    return updated;
+  }
+
   public logOrderExecutionEvent(params: {
     tradeId?: string | null;
     subscriberId: string;
@@ -4736,48 +4800,13 @@ class FOTradingEngine {
         });
       }
 
-      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target hit):
-      // Lock the target price as the mandatory minimum SL floor and trail Stop-Loss dynamically
-      // to capture extended momentum. Square off only if price reverses to touch the locked floor / trailed SL.
+      // Queue standard individual Target / SL exits only when NOT already in Daily Profit Protection Mode
       if (!preState.wasProtectionActive) {
         const isTarget =
           (side === 'BUY' && val.currentPrice >= targetPrice) ||
           (side === 'SELL' && val.currentPrice <= targetPrice);
-
         if (isTarget) {
-          const prevHighWater = Number(meta.trailingHighWaterMark ?? val.currentPrice);
-          const nextHighWater =
-            side === 'BUY'
-              ? Math.max(prevHighWater, val.currentPrice)
-              : Math.min(prevHighWater, val.currentPrice);
-          const trailBuffer = Math.min(
-            this.MAX_PROFIT_PROTECTION_TRAILING_POINTS,
-            Math.max(0.5, Number((val.currentPrice * 0.03).toFixed(2)))
-          );
-          const candidateFloorSl =
-            side === 'BUY'
-              ? Number(Math.max(stopLossPrice, targetPrice, nextHighWater - trailBuffer).toFixed(2))
-              : Number(Math.min(stopLossPrice, targetPrice, nextHighWater + trailBuffer).toFixed(2));
-
-          const floorImproved =
-            !meta.profitProtectionTrailing ||
-            (side === 'BUY' ? candidateFloorSl > stopLossPrice : candidateFloorSl < stopLossPrice);
-
-          stopLossPrice = candidateFloorSl;
-          meta.profitProtectionTrailing = true;
-          meta.trailingStopActivated = true;
-          meta.targetAchievedAt = meta.targetAchievedAt || new Date().toISOString();
-          meta.targetFloorPrice = targetPrice;
-          meta.trailingHighWaterMark = nextHighWater;
-          meta.stopLossPrice = stopLossPrice;
-          r.metadata_json = JSON.stringify(meta);
-
-          if (floorImproved) {
-            db.prepare(
-              'UPDATE Subscriber_Trade_History SET pnl = ?, pnl_percent = ?, metadata_json = ?, updated_at = ? WHERE id = ?'
-            ).run(val.netPnl, val.pnlPercent, r.metadata_json, new Date().toISOString(), r.id);
-            this.syncPositionTrailingSlWithBroker(r, meta, stopLossPrice, ist.dateStr);
-          }
+          pendingIndividualExits.push({ row: r, exitPrice: val.currentPrice, status: 'TARGET_HIT' });
           continue;
         }
 
@@ -4785,12 +4814,7 @@ class FOTradingEngine {
           (side === 'BUY' && val.currentPrice <= stopLossPrice) ||
           (side === 'SELL' && val.currentPrice >= stopLossPrice);
         if (isSl) {
-          const isTargetProtectedExit = Boolean(meta.profitProtectionTrailing);
-          pendingIndividualExits.push({
-            row: r,
-            exitPrice: val.currentPrice,
-            status: isTargetProtectedExit ? 'TARGET_HIT' : 'SL_HIT',
-          });
+          pendingIndividualExits.push({ row: r, exitPrice: val.currentPrice, status: 'SL_HIT' });
           continue;
         }
       }

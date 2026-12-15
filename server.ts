@@ -29,7 +29,6 @@ import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
-import { combinedPnlService } from './server/combinedPnlService.ts';
 import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
 import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
 import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
@@ -6133,53 +6132,15 @@ async function startServer() {
         success: true,
         config,
         globalTradingModeStatus,
-        configReadiness: systemTradingConfigService.getConfigReadiness(),
       });
     } catch (err: any) {
-      systemTradingConfigService.markPersistentConfigFailed(
-        err?.message || 'Failed to load Settings Console configuration from Firestore.'
-      );
       const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 500;
       res.status(statusCode).json({
         success: false,
         errorCode: err?.errorCode || 'FIRESTORE_READ_FAILED',
-        configReadiness: systemTradingConfigService.getConfigReadiness(),
         error:
           err?.message ||
-          'Failed to load Settings Console configuration from Firestore.',
-      });
-    }
-  });
-
-  // Real-time Combined Engine P/L Aggregator across all active & inactive trading engines
-  app.get('/api/portfolio/combined-pnl', requireActiveSubscriptionOrAdmin, (req, res) => {
-    try {
-      const session = (req as any).authSession;
-      const isAdmin = session?.role === 'ADMIN';
-      const requestedScope = String(req.query?.scope || '').toUpperCase();
-      const scope: 'ADMIN_ALL' | 'SUBSCRIBER' =
-        isAdmin && requestedScope !== 'SUBSCRIBER' ? 'ADMIN_ALL' : 'SUBSCRIBER';
-      const tradingDate =
-        typeof req.query?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-          ? req.query.date
-          : undefined;
-
-      const summary = combinedPnlService.getCombinedSummary({
-        scope,
-        subscriberId: scope === 'SUBSCRIBER' ? String(session?.subscriberId || session?.id || '') : undefined,
-        tradingDate,
-      });
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        success: true,
-        summary,
-      });
-    } catch (err: any) {
-      res.status(500).json({
-        success: false,
-        errorCode: 'COMBINED_PNL_AGGREGATION_ERROR',
-        error: err?.message || 'Failed to compute combined engine P/L summary.',
+          'Failed to load Master Trading Control Panel configuration from Firestore.',
       });
     }
   });
@@ -6206,8 +6167,6 @@ async function startServer() {
         entityId: 'global',
         details: {
           version: updatedConfig.version,
-          daily_profit_target_inr: updatedConfig.daily_profit_target_inr,
-          daily_max_loss_inr: updatedConfig.daily_max_loss_inr,
           adx_min_threshold: updatedConfig.adx_min_threshold,
           breakout_body_atr_multiplier: updatedConfig.breakout_body_atr_multiplier,
           target_delta_min: updatedConfig.target_delta_min,
@@ -6232,7 +6191,6 @@ async function startServer() {
         success: true,
         config: updatedConfig,
         globalTradingModeStatus,
-        configReadiness: systemTradingConfigService.getConfigReadiness(),
         message: 'All settings saved to Firestore and applied across Paper & Live engines.',
       });
     } catch (err: any) {
@@ -7050,9 +7008,7 @@ async function startServer() {
       `[Boot] Hydrated Admin Console config from Firestore (v${bootCloud.config.version}, mode=${bootCloud.globalTradingMode}).`
     );
   } catch (err: any) {
-    const errMsg = err?.message || String(err || 'Firestore settings unavailable');
-    console.error('[Boot] Firestore app_config startup hydration failed (FAIL-CLOSED active):', errMsg);
-    systemTradingConfigService.markPersistentConfigFailed(errMsg);
+    console.error('[Boot] Firestore app_config startup hydration failed:', err?.message || err);
     systemTradingConfigService.bootstrapAndSyncAllEngines('system-boot');
   }
 

@@ -414,7 +414,6 @@ function buildGlobalAdminSettingsFirestorePayload(
     max_consecutive_losses: clampNum(config.max_consecutive_losses, 1, 5, 2, true),
     cooldown_after_2_losses_min: clampNum(config.cooldown_after_2_losses_min, 5, 240, 60, true),
     daily_max_loss_inr: clampNum(config.daily_max_loss_inr, 300, 500000, 1500, true),
-    daily_profit_target_inr: clampNum(config.daily_profit_target_inr, 100, 1000000, 2000, true),
     daily_profit_lock_trigger_pct: clampNum(config.daily_profit_lock_trigger_pct, 0.5, 20.0, 3.0),
     daily_profit_lock_protect_pct: clampNum(config.daily_profit_lock_protect_pct, 20, 90, 50, true),
     no_recovery_averaging: Boolean(config.no_recovery_averaging),

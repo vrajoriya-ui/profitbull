@@ -1,12 +1,5 @@
 import React from 'react';
-import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react';
-
-interface ErrorBoundaryProps {
-  children: React.ReactNode;
-  compact?: boolean;
-  sectionTitle?: string;
-  onRetry?: () => void;
-}
+import { AlertTriangle, RefreshCw } from 'lucide-react';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -14,10 +7,10 @@ interface ErrorBoundaryState {
 }
 
 export class ErrorBoundary extends React.Component<
-  ErrorBoundaryProps,
+  { children: React.ReactNode },
   ErrorBoundaryState
 > {
-  constructor(props: ErrorBoundaryProps) {
+  constructor(props: { children: React.ReactNode }) {
     super(props);
     this.state = { hasError: false, message: '' };
   }
@@ -39,55 +32,18 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('[ErrorBoundary]', this.props.sectionTitle || 'App', error, info.componentStack);
+    console.error('[ErrorBoundary]', error, info.componentStack);
   }
 
-  handleRecover = (): void => {
+  handleReload = (): void => {
     this.setState({ hasError: false, message: '' });
-    if (this.props.onRetry) {
-      try {
-        this.props.onRetry();
-      } catch {
-        // non-fatal
-      }
-      return;
-    }
-    if (!this.props.compact && typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       window.location.reload();
     }
   };
 
   render(): React.ReactNode {
     if (this.state.hasError) {
-      if (this.props.compact) {
-        return (
-          <div className="rounded-xl bg-[#0c1426] border border-amber-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center shrink-0">
-                <ShieldAlert size={18} />
-              </div>
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-white">
-                  {this.props.sectionTitle || 'Panel'} temporarily unavailable
-                </p>
-                <p className="text-xs text-slate-400 mt-0.5 break-words">
-                  {this.state.message} — Live backend trading engines remain unaffected.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={this.handleRecover}
-              className="shrink-0 whitespace-nowrap px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              title="Retry rendering this panel"
-            >
-              <RefreshCw size={13} />
-              <span>Retry Panel</span>
-            </button>
-          </div>
-        );
-      }
-
       return (
         <div className="min-h-screen bg-[#060b16] text-slate-100 flex items-center justify-center p-4">
           <div className="max-w-md w-full rounded-2xl bg-[#0c1426] border border-slate-800 p-6 text-center space-y-4">
@@ -104,7 +60,7 @@ export class ErrorBoundary extends React.Component<
             </div>
             <button
               type="button"
-              onClick={this.handleRecover}
+              onClick={this.handleReload}
               className="w-full min-h-[42px] px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
               <RefreshCw size={14} />
