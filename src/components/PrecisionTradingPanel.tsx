@@ -356,14 +356,15 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               onClick={() => {
                 if (onOpenMasterControl) {
                   onOpenMasterControl();
-                } else {
-                  setShowConfigEditor((v) => !v);
+                } else if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('profitbull:open-settings-console'));
                 }
               }}
+              title="Edit all strategy & risk parameters in the centralized Settings Console"
               className="px-2.5 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/35 text-xs font-semibold text-orange-300 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Sliders size={12} />
-              <span>{onOpenMasterControl ? 'Master Control Panel' : showConfigEditor ? 'Hide Rules Config' : 'Edit Rules'}</span>
+              <span>Settings Console</span>
             </button>
           )}
 
@@ -538,81 +539,34 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
         </div>
       </div>
 
-      {/* Admin Ruleset Editor (Expandable) */}
-      {isAdmin && showConfigEditor && !compact && (
-        <form
-          onSubmit={handleSaveConfig}
-          className="p-4 bg-[#0D1526]/90 border-b border-slate-800 space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-xs font-semibold text-white">
-              <Settings size={14} className="text-orange-400" />
-              <span>High-Precision Strategy & Risk Guardrail Parameters</span>
-            </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(draftCfg.auto_trading_enabled)}
-                onChange={(e) =>
-                  setDraftCfg((p) => ({ ...p, auto_trading_enabled: e.target.checked }))
-                }
-                className="rounded border-slate-600 bg-slate-900 accent-emerald-500"
-              />
-              <span>Auto-Trading Enabled</span>
-            </label>
+      {/* Centralized Settings Console Read-Only Summary (No Duplicate Controls) */}
+      {isAdmin && !compact && (
+        <div className="px-5 py-2.5 bg-[#0A1120] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+            <span className="font-sans text-slate-300 font-semibold inline-flex items-center gap-1.5">
+              <Settings size={12} className="text-orange-400" />
+              <span>Synced from Settings Console:</span>
+            </span>
+            <span>Max Risk ₹{config.max_risk_per_trade_inr}</span>
+            <span>Daily Loss ₹{config.daily_max_loss_inr}</span>
+            <span>Target Floor ₹{config.daily_profit_lock_trigger_inr}</span>
+            <span>Min Score {config.min_signal_score}</span>
+            <span>ADX ≥ {config.adx_min_threshold}</span>
           </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
-            {(
-              [
-                ['max_trades_per_day', 'Max Trades / Day', 1, 10, 1],
-                ['max_consecutive_losses', 'Max Consec. SL', 1, 5, 1],
-                ['max_risk_per_trade_inr', 'Max Risk / Trade (₹)', 200, 25000, 100],
-                ['daily_max_loss_inr', 'Daily Max Loss (₹)', 300, 50000, 100],
-                ['daily_profit_lock_trigger_inr', 'Profit Lock Trigger (₹)', 500, 100000, 100],
-                ['daily_profit_floor_inr', 'Profit Lock Floor (₹)', 200, 95000, 100],
-                ['cooldown_minutes_after_sl', 'SL Cooldown (min)', 5, 180, 5],
-                ['min_signal_score', 'Min Signal Score', 60, 100, 1],
-                ['adx_min_threshold', 'Min ADX (14)', 15, 45, 1],
-                ['max_bid_ask_spread', 'Max Spread (₹)', 0.25, 10, 0.25],
-                ['sl_atr_multiplier', 'Initial SL (x ATR)', 0.5, 3, 0.1],
-                ['partial_book_50pct_at_rr', '50% Partial R:R', 1.5, 4, 0.5],
-              ] as const
-            ).map(([key, label, min, max, step]) => (
-              <label key={key} className="block space-y-1">
-                <span className="text-[11px] text-slate-400">{label}</span>
-                <input
-                  type="number"
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={Number((draftCfg as any)[key] ?? (config as any)[key] ?? 0)}
-                  onChange={(e) =>
-                    setDraftCfg((p) => ({ ...p, [key]: Number(e.target.value) }))
-                  }
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#070C17] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
-                />
-              </label>
-            ))}
-          </div>
-
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowConfigEditor(false)}
-              className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={savingConfig}
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
-            >
-              {savingConfig ? 'Saving...' : 'Save Precision Rules'}
-            </button>
-          </div>
-        </form>
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenMasterControl) {
+                onOpenMasterControl();
+              } else if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('profitbull:open-settings-console'));
+              }
+            }}
+            className="text-orange-300 hover:text-orange-200 font-semibold whitespace-nowrap cursor-pointer"
+          >
+            Modify in Settings Console →
+          </button>
+        </div>
       )}
 
       {/* Multi-Timeframe Scanner Matrix */}

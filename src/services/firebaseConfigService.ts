@@ -82,15 +82,26 @@ export function handleFirestoreError(
 
 // Mandatory startup connection probe to detect offline / misconfigured Firestore early
 let connectionTested = false;
-export async function testFirestoreConnection(): Promise<void> {
-  if (connectionTested) return;
+let lastFirestoreSyncError: string | null = null;
+
+export function getLastFirestoreSyncError(): string | null {
+  return lastFirestoreSyncError;
+}
+
+export async function testFirestoreConnection(): Promise<boolean> {
+  if (connectionTested) return lastFirestoreSyncError === null;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    lastFirestoreSyncError = null;
+    return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('the client is offline')) {
+      lastFirestoreSyncError = 'Firestore client is offline. Operating with server-synced fallback.';
       console.error('Please check your Firebase configuration.');
     }
+    return false;
   }
 }
 
@@ -133,13 +144,54 @@ function toIsoTimestamp(val: unknown): string | null {
 }
 
 export function subscribeFirebaseAdminAuth(callback: (user: User | null) => void): () => void {
-  return onAuthStateChanged(firebaseAuth, (user) => {
-    callback(user);
-  });
+  try {
+    return onAuthStateChanged(
+      firebaseAuth,
+      (user) => {
+        try {
+          callback(user);
+        } catch (err) {
+          console.error('[FirebaseAuth] Auth subscriber callback error:', err);
+        }
+      },
+      (error) => {
+        lastFirestoreSyncError = error?.message || 'Firebase auth listener failed.';
+        console.error('[FirebaseAuth] Auth listener error:', error);
+        callback(null);
+      }
+    );
+  } catch (err) {
+    console.error('[FirebaseAuth] Failed to attach auth listener:', err);
+    return () => {};
+  }
 }
 
 export function getCurrentFirebaseAdminUser(): User | null {
-  return firebaseAuth.currentUser;
+  try {
+    return firebaseAuth.currentUser ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function waitForFirebaseAuthReady(timeoutMs = 2500): Promise<User | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(getCurrentFirebaseAdminUser());
+      }
+    }, timeoutMs);
+    const unsubscribe = subscribeFirebaseAdminAuth((user) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(user);
+      }
+    });
+  });
 }
 
 /**
@@ -147,28 +199,50 @@ export function getCurrentFirebaseAdminUser(): User | null {
  * Firestore security rules can verify identity (`email_verified == true` + admin check).
  */
 export async function signInFirebaseAdminWithGoogle(): Promise<User> {
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-  const result = await signInWithPopup(firebaseAuth, provider);
-  if (!result.user.emailVerified) {
-    throw new Error('Your Google account email must be verified to update global Admin Settings.');
+  try {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const result = await signInWithPopup(firebaseAuth, provider);
+    if (!result?.user) {
+      throw new Error('Google sign-in did not return a user profile.');
+    }
+    if (!result.user.emailVerified) {
+      throw new Error('Your Google account email must be verified to update global Admin Settings.');
+    }
+    lastFirestoreSyncError = null;
+    return result.user;
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Google sign-in popup was closed before completion. Please try again.');
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Browser blocked the Google sign-in popup. Please allow popups for this site.');
+    }
+    throw error instanceof Error ? error : new Error('Failed to authenticate with Google.');
   }
-  return result.user;
 }
 
 /**
- * Fetches the single global configuration document directly from Firestore server first.
- * Used on application startup and on login BEFORE initializing UI or trading state.
+ * Fetches the single global configuration document directly from Firestore.
+ * Guards against null/undefined snapshots and race conditions without crashing the UI.
  */
 export async function fetchGlobalAdminSettingsFromFirestore(): Promise<PersistedGlobalSettingsSnapshot | null> {
   const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
   try {
     const snap = await getDoc(ref);
-    if (!snap.exists()) {
+    if (!snap || !snap.exists()) {
       return null;
     }
-    const data = snap.data() as Record<string, any>;
-    const seg = (data.enabled_segments || {}) as Record<string, unknown>;
+    const rawData = snap.data();
+    if (!rawData || typeof rawData !== 'object') {
+      return null;
+    }
+    const data = rawData as Record<string, any>;
+    const seg =
+      data.enabled_segments && typeof data.enabled_segments === 'object'
+        ? (data.enabled_segments as Record<string, unknown>)
+        : {};
     const rawLotOverride = data.custom_lot_size_override;
     const parsedLotOverride =
       rawLotOverride === null || rawLotOverride === undefined || Number(rawLotOverride) === 0
@@ -237,6 +311,7 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       max_consecutive_losses: clampNum(data.max_consecutive_losses, 1, 5, 2, true),
       cooldown_after_2_losses_min: clampNum(data.cooldown_after_2_losses_min, 5, 240, 60, true),
       daily_max_loss_inr: clampNum(data.daily_max_loss_inr, 300, 500000, 1500, true),
+      daily_profit_target_inr: clampNum(data.daily_profit_target_inr, 100, 1000000, 2000, true),
       daily_profit_lock_trigger_pct: clampNum(data.daily_profit_lock_trigger_pct, 0.5, 20.0, 3.0),
       daily_profit_lock_protect_pct: clampNum(data.daily_profit_lock_protect_pct, 20, 90, 50, true),
       no_recovery_averaging: Boolean(data.no_recovery_averaging ?? true),
@@ -253,6 +328,7 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       updatedAt: toIsoTimestamp(data.updatedAt) || new Date().toISOString(),
     };
 
+    lastFirestoreSyncError = null;
     return {
       config,
       globalTradingMode: data.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
@@ -261,6 +337,7 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       source: 'firestore',
     };
   } catch (error) {
+    lastFirestoreSyncError = error instanceof Error ? error.message : String(error);
     if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
       handleFirestoreError(error, OperationType.GET, GLOBAL_SETTINGS_PATH);
     }
@@ -377,6 +454,7 @@ export async function saveGlobalAdminSettingsToFirestore(
     max_consecutive_losses: clampNum(config.max_consecutive_losses, 1, 5, 2, true),
     cooldown_after_2_losses_min: clampNum(config.cooldown_after_2_losses_min, 5, 240, 60, true),
     daily_max_loss_inr: clampNum(config.daily_max_loss_inr, 300, 500000, 1500, true),
+    daily_profit_target_inr: clampNum(config.daily_profit_target_inr, 100, 1000000, 2000, true),
     daily_profit_lock_trigger_pct: clampNum(config.daily_profit_lock_trigger_pct, 0.5, 20.0, 3.0),
     daily_profit_lock_protect_pct: clampNum(config.daily_profit_lock_protect_pct, 20, 90, 50, true),
     no_recovery_averaging: Boolean(config.no_recovery_averaging),

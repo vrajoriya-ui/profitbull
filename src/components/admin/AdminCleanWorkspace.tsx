@@ -8,28 +8,34 @@ import {
   ChartCandlestick,
   ChartNoAxesCombined,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CircleUser,
   ClipboardCheck,
   Compass,
   CreditCard,
+  FileText,
   Globe,
   History,
-  IndianRupee,
   LayoutDashboard,
   Link2,
   LogOut,
   Menu,
   Network,
+  OctagonX,
+  Play,
   Radar,
   RefreshCw,
   ScanSearch,
   Settings,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Target,
   TrendingDown,
   TrendingUp,
+  UserCheck,
   Users,
   WifiOff,
   X,
@@ -55,6 +61,8 @@ import {
   subscribeNetworkProfile,
 } from '../../utils/authClient';
 import { alertSoundManager } from '../../utils/audioAlert';
+import { CombinedEnginePnlCard } from '../CombinedEnginePnlCard';
+import { ErrorBoundary } from '../ErrorBoundary';
 import { OfflineIndicator } from '../OfflineIndicator';
 import { ProfitBullLogo } from '../ProfitBullLogo';
 import { TradingModeBadge } from '../TradingModeBadge';
@@ -159,7 +167,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'static-ip', label: 'Static Outbound IP', icon: Globe },
   { key: 'reports', label: 'Reports & Performance', icon: ChartNoAxesCombined },
   { key: 'notifications', label: 'Notifications', icon: Bell },
-  { key: 'settings', label: 'System Settings', icon: Settings },
+  { key: 'settings', label: 'Settings Console', icon: SlidersHorizontal },
 ];
 
 const MOBILE_ADMIN_TABS: Array<{
@@ -171,7 +179,7 @@ const MOBILE_ADMIN_TABS: Array<{
   { key: 'live-trading', label: 'Monitor', icon: BriefcaseBusiness },
   { key: 'qualified', label: 'Scanner', icon: Radar },
   { key: 'approvals', label: 'Approvals', icon: CreditCard },
-  { key: 'settings', label: 'Settings', icon: Settings },
+  { key: 'settings', label: 'Console', icon: SlidersHorizontal },
 ];
 
 export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
@@ -193,6 +201,24 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const [activeSection, setActiveSection] = useState<AdminNavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [masterControlOpen, setMasterControlOpen] = useState(false);
+  const [collapsedCards, setCollapsedCards] = useState<{
+    engineStatus: boolean;
+    riskTarget: boolean;
+    subscribers: boolean;
+    systemLogs: boolean;
+  }>({
+    engineStatus: false,
+    riskTarget: false,
+    subscribers: false,
+    systemLogs: false,
+  });
+
+  const toggleDashboardCard = useCallback(
+    (card: 'engineStatus' | 'riskTarget' | 'subscribers' | 'systemLogs') => {
+      setCollapsedCards((prev) => ({ ...prev, [card]: !prev[card] }));
+    },
+    []
+  );
 
   const [subData, setSubData] = useState<AdminDashboardData | null>(null);
   const [foOverview, setFoOverview] = useState<AdminFOMonitorOverview | null>(null);
@@ -226,6 +252,16 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     };
     window.addEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
     return () => window.removeEventListener(AUTO_REFRESH_UPDATED_EVENT, onIntervalUpdate);
+  }, []);
+
+  useEffect(() => {
+    const onOpenSettingsConsole = () => {
+      setActiveSection('settings');
+      setMobileMenuOpen(false);
+    };
+    window.addEventListener('profitbull:open-settings-console', onOpenSettingsConsole);
+    return () =>
+      window.removeEventListener('profitbull:open-settings-console', onOpenSettingsConsole);
   }, []);
 
   useEffect(() => {
@@ -622,10 +658,6 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     [foOverview?.subscribers]
   );
   const [targetScopeSubscriberId, setTargetScopeSubscriberId] = useState<string>('ALL');
-  const [targetAmountInput, setTargetAmountInput] = useState<string>(() =>
-    String(activeGlobalProfitTarget)
-  );
-  const [savingDailyTarget, setSavingDailyTarget] = useState<boolean>(false);
 
   const selectedScopeCurrentTarget = useMemo(() => {
     if (targetScopeSubscriberId === 'ALL') return activeGlobalProfitTarget;
@@ -700,53 +732,12 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     todayNetPnl,
   ]);
 
-  useEffect(() => {
-    setTargetAmountInput(String(selectedScopeCurrentTarget));
-  }, [selectedScopeCurrentTarget]);
-
   const profitTargetHistory = foOverview?.dailyProfitTargetHistory || [];
-
-  const handleUpdateDailyProfitTarget = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = Number(targetAmountInput);
-    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 1000000) {
-      notify('error', 'Enter a valid Daily Profit Target amount between ₹100 and ₹10,00,000.');
-      return;
-    }
-    setSavingDailyTarget(true);
-    try {
-      const isGlobal = targetScopeSubscriberId === 'ALL';
-      const res = await authFetch('/api/admin/fo/daily-profit-target', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          dailyProfitTargetInr: parsed,
-          subscriberId: isGlobal ? null : targetScopeSubscriberId,
-          applyToAllSubscribers: isGlobal,
-        }),
-      });
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Failed to update Daily Profit Target.');
-      }
-      if (json.overview) {
-        setFoOverview(json.overview);
-      }
-      const targetLabel = isGlobal
-        ? 'all subscriber accounts'
-        : targetSubscribersList.find((s) => s.subscriberId === targetScopeSubscriberId)
-            ?.subscriberName || 'selected subscriber';
-      notify(
-        'success',
-        `Daily Profit Target updated to ₹${Number(json.dailyProfitTargetInr).toLocaleString('en-IN')} for ${targetLabel}.`
-      );
-      onRefreshMarket(false);
-    } catch (err: any) {
-      notify('error', err?.message || 'Unable to update Daily Profit Target.');
-    } finally {
-      setSavingDailyTarget(false);
-    }
-  };
+  const unresolvedAlertsList = foOverview?.unresolvedAlerts || [];
+  const recentAuditLogs = useMemo(
+    () => (subData?.auditLogs || []).slice(0, 6),
+    [subData?.auditLogs]
+  );
 
   const activeSidebarItem =
     SIDEBAR_ITEMS.find((i) => i.key === activeSection) || SIDEBAR_ITEMS[0];
@@ -919,6 +910,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => handleNavigate('api-status')}
+              title="Inspect Angel One SmartAPI connectivity and static IP verification"
+              aria-label="Angel One API connection status"
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0F182B] border border-slate-800 hover:border-slate-700 text-[11px] font-mono cursor-pointer transition-colors pb-icon-press"
             >
               <Link2
@@ -948,24 +941,28 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setMasterControlOpen(true)}
+              title="Open centralized Settings Console modal (Single Source of Truth)"
+              aria-label="Open Settings Console"
               className="min-h-[36px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
             >
-              <Settings size={13} strokeWidth={PB_ICON_STROKE} />
-              <span className="hidden sm:inline">Control Panel</span>
+              <SlidersHorizontal size={13} strokeWidth={PB_ICON_STROKE} />
+              <span className="hidden sm:inline">Settings Console</span>
             </button>
 
             <button
               type="button"
               onClick={() => refreshAll(true)}
               disabled={isRefreshing}
-              className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#0F182B] hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors pb-icon-press"
+              title="Refresh market data, broker feeds, and admin telemetry"
+              aria-label="Refresh workspace telemetry"
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0F182B] hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors pb-icon-press"
             >
               <RefreshCw
                 size={13}
                 strokeWidth={PB_ICON_STROKE}
                 className={isRefreshing ? 'animate-spin text-orange-400' : 'text-slate-300'}
               />
-              <span>Refresh</span>
+              <span className="hidden md:inline">Refresh</span>
             </button>
           </div>
         </header>
@@ -1011,173 +1008,38 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           )}
 
           {/* ===============================================================
-              1. MODERN DASHBOARD OVERVIEW
+              1. MODERN DASHBOARD OVERVIEW (Combined P/L + 4 Collapsible Cards)
           =============================================================== */}
           {activeSection === 'dashboard' && (
             <div className="space-y-5 pb-fade-in">
-              {/* Compact Summary KPI Cards */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('subscribers')}
-                  className="bg-[#0B1221] border border-slate-800/90 hover:border-slate-700 rounded-xl p-4 text-left cursor-pointer transition-colors pb-icon-press"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Active Subscribers
-                    </span>
-                    <IconBadge icon={Users} tone="blue" size="xs" />
-                  </div>
-                  <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">
-                    {subData?.summary.activeSubscriptionsCount ?? 0}
-                  </div>
-                  <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                    {subData?.summary.totalApprovedEmails ?? 0} total ·{' '}
-                    <span className="text-emerald-400">
-                      {subData?.summary.activeSessionCount ?? 0} online
-                    </span>
-                  </div>
-                </button>
+              {/* Prominent Combined Engine P/L Aggregation Card across ALL 7 Engines */}
+              <ErrorBoundary compact sectionTitle="Combined Engine P/L">
+                <CombinedEnginePnlCard
+                  scope="ADMIN_ALL"
+                  onOpenSettingsConsole={() => handleNavigate('settings')}
+                />
+              </ErrorBoundary>
 
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('approvals')}
-                  className="bg-[#0B1221] border border-slate-800/90 hover:border-slate-700 rounded-xl p-4 text-left cursor-pointer transition-colors pb-icon-press"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Pending Approvals
-                    </span>
-                    <IconBadge
-                      icon={ClipboardCheck}
-                      tone={pendingApprovalCount > 0 ? 'orange' : 'navy'}
-                      size="xs"
-                    />
-                  </div>
-                  <div
-                    className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
-                      pendingApprovalCount > 0 ? 'text-orange-400' : 'text-white'
-                    }`}
-                  >
-                    {pendingApprovalCount}
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    {pendingApprovalCount > 0 ? 'Requires review' : 'Queue clear'}
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('live-trading')}
-                  className="bg-[#0B1221] border border-slate-800/90 hover:border-slate-700 rounded-xl p-4 text-left cursor-pointer transition-colors pb-icon-press"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Open Positions
-                    </span>
-                    <IconBadge
-                      icon={BriefcaseBusiness}
-                      tone={activePositions.length > 0 ? 'green' : 'navy'}
-                      size="xs"
-                    />
-                  </div>
-                  <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">
-                    {activePositions.length}
-                  </div>
-                  <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                    {foOverview?.aggregate?.totalTradesToday ?? 0} executed today
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('reports')}
-                  className="bg-[#0B1221] border border-slate-800/90 hover:border-slate-700 rounded-xl p-4 text-left cursor-pointer transition-colors pb-icon-press"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Today&apos;s Net P&amp;L
-                    </span>
-                    <IconBadge
-                      icon={IndianRupee}
-                      tone={todayNetPnl >= 0 ? 'green' : 'red'}
-                      size="xs"
-                    />
-                  </div>
-                  <div
-                    className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
-                      todayNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {formatInr(todayNetPnl, true)}
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    {scannerState?.globalTradingMode === 'LIVE' || cfg?.executionMode === 'BROKER_LIVE'
-                      ? 'LIVE TRADING'
-                      : 'PAPER TRADING'}
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('api-status')}
-                  className="col-span-2 lg:col-span-1 bg-[#0B1221] border border-slate-800/90 hover:border-slate-700 rounded-xl p-4 text-left cursor-pointer transition-colors pb-icon-press"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Angel One API
-                    </span>
-                    <IconBadge
-                      icon={Link2}
-                      tone={
-                        isBrokerConnected && ipVerified
-                          ? 'green'
-                          : isBrokerConnected
-                          ? 'orange'
-                          : 'red'
-                      }
-                      size="xs"
-                    />
-                  </div>
-                  <div
-                    className={`mt-2 text-sm font-bold flex items-center gap-1.5 ${
-                      isBrokerConnected && ipVerified
-                        ? 'text-emerald-400'
-                        : isBrokerConnected
-                        ? 'text-amber-300'
-                        : 'text-rose-400'
-                    }`}
-                  >
-                    <span>
-                      {isBrokerConnected
-                        ? ipVerified
-                          ? 'Connected · IP OK'
-                          : 'Connected · IP Alert'
-                        : 'Disconnected'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-1 truncate">
-                    IP: {conn?.actualOutgoingIp || 'Checking...'}
-                  </div>
-                </button>
-              </div>
-
-              {/* Centralized Trading Control Panel */}
-              <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
+              {/* ===========================================================
+                  CARD 1: ENGINE STATUS (Controls, Open Positions & Scanners)
+              =========================================================== */}
+              <section className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
                     <IconBadge
                       icon={Bot}
                       tone={cfg?.isAutoEnabled && !cfg?.emergencyStopActive ? 'green' : 'navy'}
-                      size="lg"
-                      className="mt-0.5"
+                      size="md"
                     />
-                    <div>
-                      <h2 className="font-display text-sm sm:text-base font-bold text-white">
-                        Centralized Trading Control Panel
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm sm:text-base font-bold text-white flex items-center gap-2">
+                        <span>Engine Status</span>
+                        <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-400">
+                          · {activePositions.length} Open · {isBrokerConnected ? (ipVerified ? 'API & IP OK' : 'API IP Alert') : 'API Off'}
+                        </span>
                       </h2>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Start or pause automated trading, scanner, and automatic square-off from one place.
+                      <p className="text-xs text-slate-400 mt-0.5 truncate">
+                        Master automation switches, Angel One broker health, active positions, and live scanners.
                       </p>
                     </div>
                   </div>
@@ -1186,709 +1048,879 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                       type="button"
                       disabled={Boolean(controlBusy) || Boolean(cfg?.isAutoEnabled) || Boolean(cfg?.emergencyStopActive)}
                       onClick={handleStartAutoTrading}
-                      className="min-h-[38px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+                      title="Start automated trading across all enabled engines"
+                      aria-label="Start Auto Trading"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
                     >
-                      <Zap size={14} strokeWidth={PB_ICON_STROKE} />
-                      <span>Start Auto Trading</span>
+                      <Play size={13} strokeWidth={PB_ICON_STROKE} />
+                      <span>Start</span>
                     </button>
                     <button
                       type="button"
                       disabled={Boolean(controlBusy) || !cfg?.isAutoEnabled}
                       onClick={handleStopAutoTrading}
-                      className="min-h-[38px] px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+                      title="Pause automated trading without closing open positions"
+                      aria-label="Stop Auto Trading"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
                     >
                       <Square size={12} strokeWidth={PB_ICON_STROKE} />
-                      <span>Stop Auto Trading</span>
+                      <span>Pause</span>
                     </button>
                     <button
                       type="button"
                       disabled={Boolean(controlBusy)}
                       onClick={handleEmergencyStopAll}
-                      className="min-h-[38px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+                      title="Emergency Stop: Halt all engines immediately and square off open positions"
+                      aria-label="Emergency Stop All Trading"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
                     >
-                      <ShieldAlert size={14} strokeWidth={PB_ICON_STROKE} />
-                      <span>Emergency Stop All</span>
+                      <OctagonX size={14} strokeWidth={PB_ICON_STROKE} />
+                      <span>Emergency Stop</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleDashboardCard('engineStatus')}
+                      title={collapsedCards.engineStatus ? 'Expand Engine Status' : 'Collapse Engine Status'}
+                      aria-label={collapsedCards.engineStatus ? 'Expand Engine Status' : 'Collapse Engine Status'}
+                      aria-expanded={!collapsedCards.engineStatus}
+                      className="min-h-[36px] w-9 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-800 text-slate-300 inline-flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      {collapsedCards.engineStatus ? (
+                        <ChevronDown size={16} strokeWidth={PB_ICON_STROKE} />
+                      ) : (
+                        <ChevronUp size={16} strokeWidth={PB_ICON_STROKE} />
+                      )}
                     </button>
                   </div>
                 </div>
 
-                {/* Clear ON/OFF Control Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-800/90">
-                  <div className="p-4 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={Bot}
-                        tone={cfg?.isAutoEnabled && !cfg?.emergencyStopActive ? 'green' : 'navy'}
-                        size="sm"
-                      />
-                      <div>
-                        <div className="text-xs font-semibold text-slate-100">Auto Trading</div>
-                        <div className="text-[11px] text-slate-400">Master automation state</div>
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive)}
-                      disabled={Boolean(controlBusy) || Boolean(cfg?.emergencyStopActive)}
-                      onChange={(next) => (next ? handleStartAutoTrading() : handleStopAutoTrading())}
-                      label="Toggle Auto Trading"
-                    />
-                  </div>
-
-                  <div className="p-4 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={ScanSearch}
-                        tone={cfg?.scannerEnabled !== false && !cfg?.emergencyStopActive ? 'blue' : 'navy'}
-                        size="sm"
-                      />
-                      <div>
-                        <div className="text-xs font-semibold text-slate-100">Live Scanner</div>
-                        <div className="text-[11px] text-slate-400">NSE F&amp;O signal engine</div>
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={Boolean(cfg?.scannerEnabled !== false && !cfg?.emergencyStopActive)}
-                      disabled={Boolean(controlBusy) || Boolean(cfg?.emergencyStopActive)}
-                      onChange={handleToggleScanner}
-                      label="Toggle Scanner"
-                    />
-                  </div>
-
-                  <div className="p-4 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={Link2}
-                        tone={
-                          scannerState?.globalTradingMode === 'LIVE' || cfg?.executionMode === 'BROKER_LIVE'
-                            ? 'green'
-                            : 'orange'
-                        }
-                        size="sm"
-                      />
-                      <div>
-                        <div className="text-xs font-semibold text-slate-100">Trading Mode</div>
-                        <div className="text-[11px] text-slate-400">
-                          Controlled in Settings
+                {!collapsedCards.engineStatus && (
+                  <div className="divide-y divide-slate-800/90">
+                    {/* Master ON/OFF Controls Strip */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-800/90">
+                      <div className="p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <IconBadge
+                            icon={Bot}
+                            tone={cfg?.isAutoEnabled && !cfg?.emergencyStopActive ? 'green' : 'navy'}
+                            size="sm"
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-slate-100">Auto Trading</div>
+                            <div className="text-[11px] text-slate-400">Master automation</div>
+                          </div>
                         </div>
+                        <ToggleSwitch
+                          checked={Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive)}
+                          disabled={Boolean(controlBusy) || Boolean(cfg?.emergencyStopActive)}
+                          onChange={(next) => (next ? handleStartAutoTrading() : handleStopAutoTrading())}
+                          label="Toggle Auto Trading"
+                        />
                       </div>
-                    </div>
-                    <TradingModeBadge
-                      mode={scannerState?.globalTradingMode || cfg?.executionMode}
-                      compact
-                    />
-                  </div>
 
-                  <div className="p-4 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={ShieldAlert}
-                        tone={autoSquareOffEnabled ? 'orange' : 'navy'}
-                        size="sm"
-                      />
-                      <div>
-                        <div className="text-xs font-semibold text-slate-100">Auto Square-Off</div>
-                        <div className="text-[11px] font-mono text-slate-400">
-                          Intraday {cfg?.squareOffTime || '15:15'} IST
+                      <div className="p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <IconBadge
+                            icon={ScanSearch}
+                            tone={cfg?.scannerEnabled !== false && !cfg?.emergencyStopActive ? 'blue' : 'navy'}
+                            size="sm"
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-slate-100">Live Scanner</div>
+                            <div className="text-[11px] text-slate-400">NSE F&amp;O feed</div>
+                          </div>
                         </div>
+                        <ToggleSwitch
+                          checked={Boolean(cfg?.scannerEnabled !== false && !cfg?.emergencyStopActive)}
+                          disabled={Boolean(controlBusy) || Boolean(cfg?.emergencyStopActive)}
+                          onChange={handleToggleScanner}
+                          label="Toggle Scanner"
+                        />
                       </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={autoSquareOffEnabled}
-                      disabled={Boolean(controlBusy)}
-                      onChange={handleToggleAutoSquareOff}
-                      label="Toggle Auto Square-Off"
-                    />
-                  </div>
-                </div>
-              </div>
 
-              {/* Integrated Top Qualified Stock & F&O Trade Opportunities */}
-              <IntegratedTopOpportunitiesCard
-                compact
-                onViewAll={() => handleNavigate('qualified')}
-                onRefreshMarket={() => onRefreshMarket(true)}
-              />
+                      <div className="p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <IconBadge
+                            icon={Link2}
+                            tone={
+                              isBrokerConnected && ipVerified
+                                ? 'green'
+                                : isBrokerConnected
+                                ? 'orange'
+                                : 'red'
+                            }
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-100">Broker &amp; Mode</div>
+                            <div className="text-[11px] font-mono text-slate-400 truncate">
+                              {conn?.actualOutgoingIp || 'IP Checking...'}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleNavigate('settings')}
+                          title="Manage trading mode and broker parameters in Settings Console"
+                          className="cursor-pointer"
+                        >
+                          <TradingModeBadge
+                            mode={scannerState?.globalTradingMode || cfg?.executionMode}
+                            compact
+                          />
+                        </button>
+                      </div>
 
-              {/* Daily Profit Target Limit Management Card */}
-              <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <IconBadge
-                      icon={Target}
-                      tone={selectedProtectionOverview.targetAchieved ? 'green' : 'orange'}
-                      size="lg"
-                      className="mt-0.5"
-                    />
-                    <div>
-                      <h2 className="font-display text-sm sm:text-base font-bold text-white">
-                        Daily Profit Target &amp; Trailing Protection
-                      </h2>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        At ≥ ₹{selectedScopeCurrentTarget.toLocaleString('en-IN')} net daily profit, Daily Profit Protection Mode activates a 10-point max trailing Stop-Loss (protecting min ₹{selectedScopeCurrentTarget.toLocaleString('en-IN')}) and blocks new entries.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-left sm:text-right shrink-0">
-                    <div className="text-[11px] text-slate-400">
-                      Current Active Daily Target
-                    </div>
-                    <div className="font-mono text-xl font-bold text-orange-400 tabular-nums">
-                      ₹{selectedScopeCurrentTarget.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Live Daily Profit Protection Status Grid (8 Core Metrics) */}
-                <div className="px-5 py-3.5 bg-[#080E1B] border-b border-slate-800/90 grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-3 text-xs">
-                  <div>
-                    <div className="text-[11px] text-slate-500">Daily Target</div>
-                    <div className="font-mono font-bold text-white tabular-nums mt-0.5">
-                      ₹{selectedProtectionOverview.dailyTarget.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Current Net Profit</div>
-                    <div
-                      className={`font-mono font-bold tabular-nums mt-0.5 ${
-                        selectedProtectionOverview.currentNetProfit >= 0
-                          ? 'text-emerald-400'
-                          : 'text-rose-400'
-                      }`}
-                    >
-                      {formatInr(selectedProtectionOverview.currentNetProfit, true)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Target Achievement</div>
-                    <div
-                      className={`font-semibold mt-0.5 ${
-                        selectedProtectionOverview.targetAchieved
-                          ? 'text-emerald-400'
-                          : 'text-slate-300'
-                      }`}
-                    >
-                      {selectedProtectionOverview.targetAchieved ? 'Achieved' : 'Pending'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Trailing Stop-Loss</div>
-                    <div
-                      className={`font-semibold mt-0.5 ${
-                        selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
-                          ? 'text-emerald-400'
-                          : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
-                          ? 'text-amber-400'
-                          : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
-                          ? 'text-sky-400'
-                          : 'text-slate-300'
-                      }`}
-                    >
-                      {selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
-                        ? 'Active (Trailing)'
-                        : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
-                        ? 'Triggered · Exiting'
-                        : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
-                        ? 'Completed'
-                        : 'Standby'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Max Trailing Distance</div>
-                    <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                      {selectedProtectionOverview.maxTrailingPoints} Points
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Protected Min Profit</div>
-                    <div className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
-                      ₹{selectedProtectionOverview.protectedMinProfit.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Open Positions</div>
-                    <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                      {selectedProtectionOverview.openPositions}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500">Final Realised Net Profit</div>
-                    <div
-                      className={`font-mono font-semibold tabular-nums mt-0.5 ${
-                        selectedProtectionOverview.finalRealizedNetProfit >= 0
-                          ? 'text-emerald-400'
-                          : 'text-rose-400'
-                      }`}
-                    >
-                      {formatInr(selectedProtectionOverview.finalRealizedNetProfit, true)}
-                    </div>
-                  </div>
-                </div>
-
-                <form
-                  onSubmit={handleUpdateDailyProfitTarget}
-                  className="p-5 space-y-4 border-b border-slate-800/90"
-                >
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
-                    <div>
-                      <label
-                        htmlFor="admin-profit-target-scope"
-                        className="block text-xs font-semibold text-slate-300 mb-1.5"
-                      >
-                        Apply Target To
-                      </label>
-                      <select
-                        id="admin-profit-target-scope"
-                        value={targetScopeSubscriberId}
-                        onChange={(e) => setTargetScopeSubscriberId(e.target.value)}
-                        className="w-full min-h-[42px] px-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-orange-500"
-                      >
-                        <option value="ALL">
-                          All Subscribers (Global Default · ₹{activeGlobalProfitTarget.toLocaleString('en-IN')})
-                        </option>
-                        {targetSubscribersList.map((sub) => (
-                          <option key={sub.subscriberId} value={sub.subscriberId}>
-                            {sub.subscriberName}
-                            {sub.mobileNumber ? ` (${sub.mobileNumber})` : ''} · Active ₹
-                            {(sub.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget).toLocaleString('en-IN')}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="admin-profit-target-amount"
-                        className="block text-xs font-semibold text-slate-300 mb-1.5"
-                      >
-                        Daily Profit Target Amount (₹)
-                      </label>
-                      <div className="flex items-stretch rounded-lg border border-slate-700 bg-[#070D19] focus-within:border-orange-500 overflow-hidden">
-                        <span className="inline-flex items-center px-3 bg-[#0F182B] border-r border-slate-700 text-sm font-semibold text-orange-400">
-                          ₹
-                        </span>
-                        <input
-                          id="admin-profit-target-amount"
-                          type="number"
-                          min={100}
-                          max={1000000}
-                          step={50}
-                          value={targetAmountInput}
-                          onChange={(e) => setTargetAmountInput(e.target.value)}
-                          className="w-full min-h-[42px] px-3 text-sm font-mono font-semibold text-white tabular-nums focus:outline-none bg-transparent"
-                          required
+                      <div className="p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <IconBadge
+                            icon={ShieldAlert}
+                            tone={autoSquareOffEnabled ? 'orange' : 'navy'}
+                            size="sm"
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-slate-100">Auto Square-Off</div>
+                            <div className="text-[11px] font-mono text-slate-400">
+                              {cfg?.squareOffTime || '15:15'} IST
+                            </div>
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={autoSquareOffEnabled}
+                          disabled={Boolean(controlBusy)}
+                          onChange={handleToggleAutoSquareOff}
+                          label="Toggle Auto Square-Off"
                         />
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="submit"
-                        disabled={savingDailyTarget}
-                        className="flex-1 min-h-[42px] px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-55 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        {savingDailyTarget ? (
-                          <RefreshCw size={14} className="animate-spin" />
-                        ) : (
-                          <CheckCircle2 size={14} />
-                        )}
-                        <span>{savingDailyTarget ? 'Updating...' : 'Update Target'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingDailyTarget}
-                        onClick={() => setTargetAmountInput('2000')}
-                        className="min-h-[42px] px-3 py-2 rounded-lg border border-slate-700 bg-[#0F182B] hover:border-slate-500 text-xs font-semibold text-slate-200 whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        Default ₹2,000
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Quick Preset Amounts */}
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-[11px] font-medium text-slate-400">Quick Presets:</span>
-                    {[1000, 2000, 3000, 5000, 10000].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setTargetAmountInput(String(preset))}
-                        className={`min-h-[30px] px-2.5 py-1 rounded-md text-xs font-mono font-semibold tabular-nums border cursor-pointer transition-colors ${
-                          Number(targetAmountInput) === preset
-                            ? 'bg-orange-500/20 text-orange-300 border-orange-500/50'
-                            : 'bg-[#070D19] text-slate-300 border-slate-800 hover:border-slate-600'
-                        }`}
-                      >
-                        ₹{preset.toLocaleString('en-IN')}
-                      </button>
-                    ))}
-                  </div>
-                </form>
-
-                {/* Target Change History Log */}
-                <div className="px-5 py-3.5">
-                  <div className="flex items-center justify-between gap-2 mb-2.5">
-                    <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                      <History size={14} className="text-slate-400" />
-                      <span>Daily Target Change History ({profitTargetHistory.length})</span>
-                    </h3>
-                    <span className="text-[11px] text-slate-500">Date · Time · Updated Amount</span>
-                  </div>
-
-                  {profitTargetHistory.length === 0 ? (
-                    <div className="text-xs text-slate-400 py-3">
-                      No target changes recorded yet. Current default active target is ₹
-                      {activeGlobalProfitTarget.toLocaleString('en-IN')}.
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse text-xs">
-                        <thead>
-                          <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                            <th className="py-2 pr-3 font-semibold">Date</th>
-                            <th className="py-2 px-3 font-semibold">Time</th>
-                            <th className="py-2 px-3 font-semibold">Account / Scope</th>
-                            <th className="py-2 px-3 font-semibold">Previous</th>
-                            <th className="py-2 px-3 font-semibold">Updated Amount</th>
-                            <th className="py-2 pl-3 font-semibold text-right">Updated By</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/70">
-                          {profitTargetHistory.slice(0, 8).map((entry) => (
-                            <tr key={entry.id} className="hover:bg-[#0F182B]/70 transition-colors">
-                              <td className="py-2 pr-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                                {entry.changeDate}
-                              </td>
-                              <td className="py-2 px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                                {entry.changeTime}
-                              </td>
-                              <td className="py-2 px-3 font-medium text-white whitespace-nowrap">
-                                {entry.subscriberName ||
-                                  (entry.scope === 'GLOBAL'
-                                    ? 'All Subscribers (Global)'
-                                    : entry.subscriberId)}
-                              </td>
-                              <td className="py-2 px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                                ₹{entry.previousTargetInr.toLocaleString('en-IN')}
-                              </td>
-                              <td className="py-2 px-3 font-mono font-bold tabular-nums text-orange-400 whitespace-nowrap">
-                                ₹{entry.updatedTargetInr.toLocaleString('en-IN')}
-                              </td>
-                              <td className="py-2 pl-3 text-right text-slate-400 whitespace-nowrap">
-                                <span className="font-semibold text-slate-200">
-                                  {entry.changedByRole === 'ADMIN' ? 'Admin' : 'Subscriber'}
-                                </span>{' '}
-                                <span className="text-slate-500">· {entry.changedByIdentifier}</span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Fast-Moving ATM Options Momentum Scanner Overview */}
-              {(() => {
-                const adminQualifiedAtm = (
-                  foOverview?.signals?.length
-                    ? foOverview.signals
-                    : foOverview?.top2HighVolumeSignals || []
-                ).filter((s) => s.isValidSignal === true);
-                return (
-                  <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-                    <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-center justify-between gap-2">
-                      <div className="flex items-start gap-2.5">
-                        <IconBadge icon={ChartCandlestick} tone="blue" size="md" className="mt-0.5" />
-                        <div>
-                          <h3 className="font-display text-sm font-bold text-white">
-                            Fast-Moving ATM Options Momentum Scanner ({adminQualifiedAtm.length} Qualified)
-                          </h3>
-                          <p className="text-[11px] text-slate-400 mt-0.5">
-                            Live ATM CE/PE signals passing ≥1% 1m move, volume surge, OI &gt;5%, 1m+5m trend &amp; 1:2 R:R
-                          </p>
+                    {/* Active Open Positions Table */}
+                    <div>
+                      <div className="px-5 py-3 bg-[#080E1B] flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                          <BriefcaseBusiness size={14} strokeWidth={PB_ICON_STROKE} className="text-emerald-400" />
+                          <span>Open Positions ({activePositions.length})</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            · {foOverview?.aggregate?.totalTradesToday ?? 0} executed today
+                          </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => handleNavigate('live-trading')}
+                          title="Open full Live Trading Monitor"
+                          className="text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <span>Monitor</span>
+                          <ArrowRight size={13} strokeWidth={PB_ICON_STROKE} />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleNavigate('qualified')}
-                        className="text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                      >
-                        <span>Open Scanner</span>
-                        <ArrowRight size={13} strokeWidth={PB_ICON_STROKE} />
-                      </button>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse text-xs">
-                        <thead>
-                          <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                            <th className="py-2.5 px-4">Option &amp; Strike</th>
-                            <th className="py-2.5 px-3">ATM / Type</th>
-                            <th className="py-2.5 px-3 text-right">Premium</th>
-                            <th className="py-2.5 px-3 text-right">1m Move</th>
-                            <th className="py-2.5 px-3 text-right">Vol Inc</th>
-                            <th className="py-2.5 px-3 text-right">OI Chg</th>
-                            <th className="py-2.5 px-3">Momentum</th>
-                            <th className="py-2.5 px-3 text-right">Entry / SL / Target</th>
-                            <th className="py-2.5 px-4 text-right">Order Status</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/70">
-                          {adminQualifiedAtm.length === 0 ? (
-                            <tr>
-                              <td colSpan={9} className="py-8 px-4 text-center">
-                                <div className="font-mono text-xs font-bold tracking-wide text-slate-200">
-                                  NO HIGH-MOMENTUM ATM TRADE AVAILABLE
-                                </div>
-                                <div className="text-[11px] text-slate-400 mt-1">
-                                  Only fast-moving ATM options with confirmed volume, OI, and aligned 1m/5m momentum qualify.
-                                </div>
-                              </td>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-[#0F182B]/40 border-y border-slate-800/80 text-slate-400 font-semibold">
+                              <th className="py-2 px-4">Contract</th>
+                              <th className="py-2 px-4">Side</th>
+                              <th className="py-2 px-4 text-right">Entry</th>
+                              <th className="py-2 px-4 text-right">Current</th>
+                              <th className="py-2 px-4 text-right">Target / SL</th>
+                              <th className="py-2 px-4 text-right">P&amp;L</th>
                             </tr>
-                          ) : (
-                            adminQualifiedAtm.slice(0, 5).map((sig) => {
-                              const premMove = Number(sig.premiumMove1mPct ?? 0);
-                              const volInc = Number(
-                                sig.volumeIncreasePct ?? ((sig.volumeSpikeRatio ?? 1) - 1) * 100
-                              );
-                              const oiChg = sig.oiChangePercent;
-                              return (
-                                <tr key={sig.signalId} className="hover:bg-[#0F182B]/70 transition-colors">
-                                  <td className="py-2.5 px-4 font-semibold text-white whitespace-nowrap">
-                                    {sig.optionSymbol}
-                                  </td>
-                                  <td className="py-2.5 px-3 whitespace-nowrap">
-                                    <span
-                                      className={`inline-flex items-center gap-1 font-semibold ${
-                                        sig.optionType === 'CE' ? 'text-emerald-400' : 'text-rose-400'
-                                      }`}
-                                    >
-                                      {sig.optionType === 'CE' ? (
-                                        <TrendingUp size={13} strokeWidth={PB_ICON_STROKE} />
-                                      ) : (
-                                        <TrendingDown size={13} strokeWidth={PB_ICON_STROKE} />
-                                      )}
-                                      <span>{sig.moneyness || 'ATM'} {sig.optionType} BUY</span>
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-white">
-                                    ₹{sig.entryPrice.toFixed(2)}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-emerald-400">
-                                    +{premMove.toFixed(2)}%
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
-                                    {volInc >= 0 ? '+' : ''}
-                                    {volInc.toFixed(0)}%
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">
-                                    {oiChg !== null && oiChg !== undefined
-                                      ? `+${oiChg.toFixed(1)}%`
-                                      : 'N/A'}
-                                  </td>
-                                  <td className="py-2.5 px-3 font-semibold text-emerald-400">
-                                    {sig.momentumStrength || 'MODERATE'}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                                    ₹{sig.entryPrice.toFixed(1)} ·{' '}
-                                    <span className="text-rose-400">₹{sig.stopLossPrice.toFixed(1)}</span> /{' '}
-                                    <span className="text-emerald-400">₹{sig.targetPrice.toFixed(1)}</span>
-                                  </td>
-                                  <td className="py-2.5 px-4 text-right font-semibold text-slate-200 whitespace-nowrap">
-                                    {sig.orderExecutionStatus === 'OPEN'
-                                      ? 'Open'
-                                      : sig.orderExecutionStatus === 'EXECUTED'
-                                      ? 'Executed'
-                                      : sig.orderExecutionStatus === 'API_DISCONNECTED'
-                                      ? 'API Disconnected'
-                                      : 'Ready'}
-                                  </td>
-                                </tr>
-                              );
-                            })
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Live Snapshot Row: Active Trades + Pending Approvals */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                {/* Active Trades Compact Table */}
-                <div className="lg:col-span-2 bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-                  <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={BriefcaseBusiness}
-                        tone={activePositions.length > 0 ? 'green' : 'navy'}
-                        size="sm"
-                      />
-                      <h3 className="font-display text-sm font-bold text-white">
-                        Open Positions ({activePositions.length})
-                      </h3>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleNavigate('live-trading')}
-                      className="text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <span>Open Monitor</span>
-                      <ArrowRight size={13} strokeWidth={PB_ICON_STROKE} />
-                    </button>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                          <th className="py-2.5 px-4">Contract</th>
-                          <th className="py-2.5 px-4">Side</th>
-                          <th className="py-2.5 px-4 text-right">Entry</th>
-                          <th className="py-2.5 px-4 text-right">Current</th>
-                          <th className="py-2.5 px-4 text-right">Target / SL</th>
-                          <th className="py-2.5 px-4 text-right">P&amp;L</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {activePositions.length === 0 ? (
-                          <tr>
-                            <td colSpan={6} className="py-8 text-center text-slate-400">
-                              No open positions right now.
-                            </td>
-                          </tr>
-                        ) : (
-                          activePositions.slice(0, 5).map((pos) => {
-                            const pnl = Number(pos.netPnl ?? pos.pnl ?? 0);
-                            const curr = Number(
-                              pos.currentOptionPremium ?? pos.currentPrice ?? pos.entryPrice
-                            );
-                            return (
-                              <tr key={pos.id} className="hover:bg-[#0F182B]/70 transition-colors">
-                                <td className="py-2.5 px-4 font-semibold text-white">
-                                  {pos.optionSymbol || pos.symbol}
-                                </td>
-                                <td className="py-2.5 px-4">
-                                  <span
-                                    className={`font-semibold ${
-                                      pos.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
-                                    }`}
-                                  >
-                                    {pos.side}
-                                  </span>
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">
-                                  ₹{Number(pos.entryPrice).toFixed(2)}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-white">
-                                  ₹{curr.toFixed(2)}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-400">
-                                  <span className="text-emerald-400">₹{Number(pos.targetPrice).toFixed(1)}</span>
-                                  {' / '}
-                                  <span className="text-rose-400">₹{Number(pos.stopLossPrice).toFixed(1)}</span>
-                                </td>
-                                <td
-                                  className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
-                                    pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                                  }`}
-                                >
-                                  {formatInr(pnl, true)}
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70">
+                            {activePositions.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="py-6 text-center text-slate-400">
+                                  No open positions right now.
                                 </td>
                               </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
+                            ) : (
+                              activePositions.slice(0, 5).map((pos) => {
+                                const pnl = Number(pos.netPnl ?? pos.pnl ?? 0);
+                                const curr = Number(
+                                  pos.currentOptionPremium ?? pos.currentPrice ?? pos.entryPrice
+                                );
+                                return (
+                                  <tr key={pos.id} className="hover:bg-[#0F182B]/70 transition-colors">
+                                    <td className="py-2.5 px-4 font-semibold text-white whitespace-nowrap">
+                                      {pos.optionSymbol || pos.symbol}
+                                    </td>
+                                    <td className="py-2.5 px-4">
+                                      <span
+                                        className={`font-semibold ${
+                                          pos.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
+                                        }`}
+                                      >
+                                        {pos.side}
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">
+                                      ₹{Number(pos.entryPrice).toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-white">
+                                      ₹{curr.toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                      <span className="text-emerald-400">₹{Number(pos.targetPrice).toFixed(1)}</span>
+                                      {' / '}
+                                      <span className="text-rose-400">₹{Number(pos.stopLossPrice).toFixed(1)}</span>
+                                    </td>
+                                    <td
+                                      className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                                        pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                      }`}
+                                    >
+                                      {formatInr(pnl, true)}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Integrated Top Opportunities & Fast-Moving ATM Scanner */}
+                    <div className="p-4 space-y-4 bg-[#080E1B]/50">
+                      <IntegratedTopOpportunitiesCard
+                        compact
+                        onViewAll={() => handleNavigate('qualified')}
+                        onRefreshMarket={() => onRefreshMarket(true)}
+                      />
+
+                      {(() => {
+                        const adminQualifiedAtm = (
+                          foOverview?.signals?.length
+                            ? foOverview.signals
+                            : foOverview?.top2HighVolumeSignals || []
+                        ).filter((s) => s.isValidSignal === true);
+                        return (
+                          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+                            <div className="px-4 py-3 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5">
+                                <IconBadge icon={ChartCandlestick} tone="blue" size="sm" />
+                                <div>
+                                  <h3 className="font-display text-xs sm:text-sm font-bold text-white">
+                                    Fast-Moving ATM Options Momentum ({adminQualifiedAtm.length} Qualified)
+                                  </h3>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleNavigate('qualified')}
+                                title="Open full Qualified Options Scanner"
+                                className="text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <span>Scanner</span>
+                                <ArrowRight size={13} strokeWidth={PB_ICON_STROKE} />
+                              </button>
+                            </div>
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="bg-[#0F182B]/40 border-b border-slate-800/90 text-slate-400 font-semibold">
+                                    <th className="py-2 px-4">Option &amp; Strike</th>
+                                    <th className="py-2 px-3">Type</th>
+                                    <th className="py-2 px-3 text-right">Premium</th>
+                                    <th className="py-2 px-3 text-right">1m Move</th>
+                                    <th className="py-2 px-3 text-right">OI Chg</th>
+                                    <th className="py-2 px-3 text-right">Entry / SL / Target</th>
+                                    <th className="py-2 px-4 text-right">Status</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/70">
+                                  {adminQualifiedAtm.length === 0 ? (
+                                    <tr>
+                                      <td colSpan={7} className="py-6 px-4 text-center text-slate-400">
+                                        NO HIGH-MOMENTUM ATM TRADE AVAILABLE
+                                      </td>
+                                    </tr>
+                                  ) : (
+                                    adminQualifiedAtm.slice(0, 5).map((sig) => {
+                                      const premMove = Number(sig.premiumMove1mPct ?? 0);
+                                      const oiChg = sig.oiChangePercent;
+                                      return (
+                                        <tr key={sig.signalId} className="hover:bg-[#0F182B]/70 transition-colors">
+                                          <td className="py-2 px-4 font-semibold text-white whitespace-nowrap">
+                                            {sig.optionSymbol}
+                                          </td>
+                                          <td className="py-2 px-3 whitespace-nowrap">
+                                            <span
+                                              className={`inline-flex items-center gap-1 font-semibold ${
+                                                sig.optionType === 'CE' ? 'text-emerald-400' : 'text-rose-400'
+                                              }`}
+                                            >
+                                              {sig.optionType === 'CE' ? (
+                                                <TrendingUp size={13} strokeWidth={PB_ICON_STROKE} />
+                                              ) : (
+                                                <TrendingDown size={13} strokeWidth={PB_ICON_STROKE} />
+                                              )}
+                                              <span>{sig.moneyness || 'ATM'} {sig.optionType}</span>
+                                            </span>
+                                          </td>
+                                          <td className="py-2 px-3 text-right font-mono font-semibold tabular-nums text-white">
+                                            ₹{sig.entryPrice.toFixed(2)}
+                                          </td>
+                                          <td className="py-2 px-3 text-right font-mono font-bold tabular-nums text-emerald-400">
+                                            +{premMove.toFixed(2)}%
+                                          </td>
+                                          <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-400">
+                                            {oiChg !== null && oiChg !== undefined
+                                              ? `+${oiChg.toFixed(1)}%`
+                                              : 'N/A'}
+                                          </td>
+                                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                                            ₹{sig.entryPrice.toFixed(1)} ·{' '}
+                                            <span className="text-rose-400">₹{sig.stopLossPrice.toFixed(1)}</span> /{' '}
+                                            <span className="text-emerald-400">₹{sig.targetPrice.toFixed(1)}</span>
+                                          </td>
+                                          <td className="py-2 px-4 text-right font-semibold text-slate-200 whitespace-nowrap">
+                                            {sig.orderExecutionStatus === 'OPEN'
+                                              ? 'Open'
+                                              : sig.orderExecutionStatus === 'EXECUTED'
+                                              ? 'Executed'
+                                              : sig.orderExecutionStatus === 'API_DISCONNECTED'
+                                              ? 'API Off'
+                                              : 'Ready'}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })
+                                  )}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      <ErrorBoundary compact sectionTitle="Precision Engine Summary">
+                        <Suspense fallback={<AdminSectionFallback />}>
+                          <PrecisionTradingPanel
+                            isAdmin
+                            compact
+                            onNotify={notify}
+                            onOpenFullSection={() => handleNavigate('precision-engine')}
+                            onOpenMasterControl={() => handleNavigate('settings')}
+                          />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* ===========================================================
+                  CARD 2: RISK & TARGET CONTROLS (Profit-Protection TSL)
+              =========================================================== */}
+              <section className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <IconBadge
+                      icon={Target}
+                      tone={selectedProtectionOverview.targetAchieved ? 'green' : 'orange'}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm sm:text-base font-bold text-white flex items-center gap-2">
+                        <span>Risk &amp; Target Controls</span>
+                        <span className="font-mono tabular-nums text-xs font-bold text-orange-400">
+                          · Floor ₹{selectedScopeCurrentTarget.toLocaleString('en-IN')}
+                        </span>
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Profit-Protection Trailing Mode locks Set Target Limit as a mandatory minimum floor instead of auto-exiting.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleNavigate('settings')}
+                      title="Edit Daily Target Limit, Stop-Loss, R:R, and Lot Sizing in Settings Console"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+                    >
+                      <SlidersHorizontal size={13} strokeWidth={PB_ICON_STROKE} />
+                      <span>Settings Console</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleDashboardCard('riskTarget')}
+                      title={collapsedCards.riskTarget ? 'Expand Risk & Target Controls' : 'Collapse Risk & Target Controls'}
+                      aria-label={collapsedCards.riskTarget ? 'Expand Risk & Target Controls' : 'Collapse Risk & Target Controls'}
+                      aria-expanded={!collapsedCards.riskTarget}
+                      className="min-h-[36px] w-9 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-800 text-slate-300 inline-flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      {collapsedCards.riskTarget ? (
+                        <ChevronDown size={16} strokeWidth={PB_ICON_STROKE} />
+                      ) : (
+                        <ChevronUp size={16} strokeWidth={PB_ICON_STROKE} />
+                      )}
+                    </button>
                   </div>
                 </div>
 
-                {/* Pending Approvals & Quick Status Card */}
-                <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden flex flex-col">
-                  <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <IconBadge
-                        icon={CreditCard}
-                        tone={pendingApprovalCount > 0 ? 'orange' : 'navy'}
-                        size="sm"
-                      />
-                      <h3 className="font-display text-sm font-bold text-white">
-                        Pending Approvals ({pendingApprovalCount})
-                      </h3>
+                {!collapsedCards.riskTarget && (
+                  <div className="divide-y divide-slate-800/90">
+                    {/* Account Telemetry Scope Selector */}
+                    <div className="px-5 py-3 bg-[#080E1B] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <label
+                          htmlFor="admin-profit-target-scope"
+                          className="text-xs font-semibold text-slate-300 whitespace-nowrap"
+                        >
+                          Inspect Account:
+                        </label>
+                        <select
+                          id="admin-profit-target-scope"
+                          value={targetScopeSubscriberId}
+                          onChange={(e) => setTargetScopeSubscriberId(e.target.value)}
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs text-slate-100 focus:outline-none focus:border-orange-500"
+                        >
+                          <option value="ALL">
+                            All Accounts (Global Target · ₹{activeGlobalProfitTarget.toLocaleString('en-IN')})
+                          </option>
+                          {targetSubscribersList.map((sub) => (
+                            <option key={sub.subscriberId} value={sub.subscriberId}>
+                              {sub.subscriberName}
+                              {sub.mobileNumber ? ` (${sub.mobileNumber})` : ''} · ₹
+                              {(sub.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget).toLocaleString('en-IN')}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <span className="text-[11px] text-slate-400">
+                        All strategy thresholds &amp; targets are centrally managed in Settings Console.
+                      </span>
                     </div>
+
+                    {/* Live Daily Profit Protection Status Grid (8 Core Metrics) */}
+                    <div className="px-5 py-4 grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-4 text-xs">
+                      <div>
+                        <div className="text-[11px] text-slate-500">Set Target Limit</div>
+                        <div className="font-mono font-bold text-white tabular-nums mt-0.5">
+                          ₹{selectedProtectionOverview.dailyTarget.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Current Net Profit</div>
+                        <div
+                          className={`font-mono font-bold tabular-nums mt-0.5 ${
+                            selectedProtectionOverview.currentNetProfit >= 0
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {formatInr(selectedProtectionOverview.currentNetProfit, true)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Target Status</div>
+                        <div
+                          className={`font-semibold mt-0.5 inline-flex items-center gap-1 ${
+                            selectedProtectionOverview.targetAchieved
+                              ? 'text-emerald-400'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          {selectedProtectionOverview.targetAchieved && (
+                            <CheckCircle2 size={13} strokeWidth={PB_ICON_STROKE} />
+                          )}
+                          <span>{selectedProtectionOverview.targetAchieved ? 'Achieved · Trailing' : 'Pending'}</span>
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Trailing Stop-Loss</div>
+                        <div
+                          className={`font-semibold mt-0.5 ${
+                            selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
+                              ? 'text-emerald-400'
+                              : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
+                              ? 'text-amber-400'
+                              : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
+                              ? 'text-sky-400'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          {selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
+                            ? 'Active (Profit Lock)'
+                            : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
+                            ? 'Triggered · Squaring Off'
+                            : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
+                            ? 'Completed'
+                            : 'Standby'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Max Trailing Step</div>
+                        <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
+                          {selectedProtectionOverview.maxTrailingPoints} Points
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Mandatory Profit Floor</div>
+                        <div className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
+                          ₹{selectedProtectionOverview.protectedMinProfit.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Monitored Open Positions</div>
+                        <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
+                          {selectedProtectionOverview.openPositions}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Realized Net Profit</div>
+                        <div
+                          className={`font-mono font-semibold tabular-nums mt-0.5 ${
+                            selectedProtectionOverview.finalRealizedNetProfit >= 0
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {formatInr(selectedProtectionOverview.finalRealizedNetProfit, true)}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* ===========================================================
+                  CARD 3: SUBSCRIBER MANAGEMENT
+              =========================================================== */}
+              <section className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <IconBadge
+                      icon={Users}
+                      tone={pendingApprovalCount > 0 ? 'orange' : 'blue'}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm sm:text-base font-bold text-white flex items-center gap-2">
+                        <span>Subscriber Management</span>
+                        <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-400">
+                          · {subData?.summary.activeSubscriptionsCount ?? 0} Active · {pendingApprovalCount} Pending
+                        </span>
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Firestore-persisted subscriber access, active sessions, and pending approval queue.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleNavigate('subscribers')}
+                      title="Open full Subscriber Management directory"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      <Users size={13} strokeWidth={PB_ICON_STROKE} />
+                      <span>Directory</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleNavigate('approvals')}
-                      className="text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer"
+                      title="Review pending subscription requests"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                     >
-                      <span>Review</span>
-                      <ArrowRight size={13} strokeWidth={PB_ICON_STROKE} />
+                      <UserCheck size={13} strokeWidth={PB_ICON_STROKE} />
+                      <span>Approvals ({pendingApprovalCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleDashboardCard('subscribers')}
+                      title={collapsedCards.subscribers ? 'Expand Subscriber Management' : 'Collapse Subscriber Management'}
+                      aria-label={collapsedCards.subscribers ? 'Expand Subscriber Management' : 'Collapse Subscriber Management'}
+                      aria-expanded={!collapsedCards.subscribers}
+                      className="min-h-[36px] w-9 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-800 text-slate-300 inline-flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      {collapsedCards.subscribers ? (
+                        <ChevronDown size={16} strokeWidth={PB_ICON_STROKE} />
+                      ) : (
+                        <ChevronUp size={16} strokeWidth={PB_ICON_STROKE} />
+                      )}
                     </button>
                   </div>
+                </div>
 
-                  <div className="flex-1 divide-y divide-slate-800/70">
-                    {pendingApprovalCount === 0 ? (
-                      <div className="p-5 text-xs text-slate-400 flex items-center gap-2">
-                        <CheckCircle2 size={15} className="text-emerald-400" />
-                        <span>No pending subscription requests.</span>
+                {!collapsedCards.subscribers && (
+                  <div className="divide-y divide-slate-800/90">
+                    {/* Subscriber Summary Metrics */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-800/90 bg-[#080E1B]">
+                      <div className="p-4">
+                        <div className="text-[11px] text-slate-400">Active Subscriptions</div>
+                        <div className="mt-1 text-xl font-bold font-mono tabular-nums text-white">
+                          {subData?.summary.activeSubscriptionsCount ?? 0}
+                        </div>
                       </div>
-                    ) : (
-                      (subData?.subscriptionRequests || [])
-                        .filter((r) => r.status === 'PENDING')
-                        .slice(0, 4)
-                        .map((req) => (
-                          <div
-                            key={req.id}
-                            className="px-5 py-3 flex items-center justify-between gap-2 text-xs hover:bg-[#0F182B]/60 transition-colors"
-                          >
-                            <div>
-                              <div className="font-mono font-semibold text-white">
-                                {req.mobileNumber}
-                              </div>
-                              <div className="text-[11px] text-slate-400">
-                                {req.subscriberName || 'Subscriber'} ·{' '}
-                                {req.selectedPlanName || 'Plan pending'}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleNavigate('approvals')}
-                              className="px-2.5 py-1 rounded-md bg-orange-500 hover:bg-orange-400 text-white font-semibold cursor-pointer whitespace-nowrap transition-colors"
-                            >
-                              Approve
-                            </button>
-                          </div>
-                        ))
-                    )}
-                  </div>
+                      <div className="p-4">
+                        <div className="text-[11px] text-slate-400">Online Sessions</div>
+                        <div className="mt-1 text-xl font-bold font-mono tabular-nums text-emerald-400">
+                          {subData?.summary.activeSessionCount ?? 0}
+                        </div>
+                      </div>
+                      <div className="p-4">
+                        <div className="text-[11px] text-slate-400">Pending Approvals</div>
+                        <div
+                          className={`mt-1 text-xl font-bold font-mono tabular-nums ${
+                            pendingApprovalCount > 0 ? 'text-orange-400' : 'text-white'
+                          }`}
+                        >
+                          {pendingApprovalCount}
+                        </div>
+                      </div>
+                      <div className="p-4">
+                        <div className="text-[11px] text-slate-400">Static Outbound IP</div>
+                        <div
+                          className={`mt-1 text-sm font-mono font-bold ${
+                            ipVerified ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          {ipVerified ? 'Verified' : conn?.staticIpVerificationStatus || 'Pending'}
+                        </div>
+                      </div>
+                    </div>
 
-                  <div className="px-5 py-3 bg-[#0F182B]/70 border-t border-slate-800/90 flex items-center justify-between text-xs">
-                    <span className="text-slate-400 flex items-center gap-1.5">
-                      <ShieldCheck size={14} className="text-slate-300" />
-                      <span>Static IP</span>
-                    </span>
-                    <span
-                      className={`font-mono font-semibold ${
-                        ipVerified ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
+                    {/* Pending Requests Quick List */}
+                    <div className="divide-y divide-slate-800/70">
+                      {pendingApprovalCount === 0 ? (
+                        <div className="px-5 py-4 text-xs text-slate-400 flex items-center gap-2">
+                          <CheckCircle2 size={15} className="text-emerald-400" />
+                          <span>All subscriber requests are up to date. No pending approvals.</span>
+                        </div>
+                      ) : (
+                        (subData?.subscriptionRequests || [])
+                          .filter((r) => r.status === 'PENDING')
+                          .slice(0, 4)
+                          .map((req) => (
+                            <div
+                              key={req.id}
+                              className="px-5 py-3 flex items-center justify-between gap-3 text-xs hover:bg-[#0F182B]/60 transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-mono font-semibold text-white truncate">
+                                  {req.mobileNumber}
+                                </div>
+                                <div className="text-[11px] text-slate-400 truncate">
+                                  {req.subscriberName || 'Subscriber'} ·{' '}
+                                  {req.selectedPlanName || 'Plan pending'}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleNavigate('approvals')}
+                                title={`Review and approve ${req.subscriberName || req.mobileNumber}`}
+                                className="min-h-[32px] px-3 py-1 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                              >
+                                <UserCheck size={13} strokeWidth={2} />
+                                <span>Review</span>
+                              </button>
+                            </div>
+                          ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* ===========================================================
+                  CARD 4: SYSTEM LOGS (Alerts, Audit Trail & Target History)
+              =========================================================== */}
+              <section className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <IconBadge
+                      icon={FileText}
+                      tone={unresolvedAlertsList.length > 0 ? 'red' : 'navy'}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm sm:text-base font-bold text-white flex items-center gap-2">
+                        <span>System Logs</span>
+                        <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-400">
+                          · {unresolvedAlertsList.length} Alerts · {recentAuditLogs.length} Audit Events
+                        </span>
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Broker/risk alerts, admin audit trail, and daily target adjustment history.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleNavigate('notifications')}
+                      title="Open full Notifications and Alert Center"
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                     >
-                      {ipVerified ? 'Verified' : conn?.staticIpVerificationStatus || 'Pending'}
-                    </span>
+                      <Bell size={13} strokeWidth={PB_ICON_STROKE} />
+                      <span>All Alerts</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleDashboardCard('systemLogs')}
+                      title={collapsedCards.systemLogs ? 'Expand System Logs' : 'Collapse System Logs'}
+                      aria-label={collapsedCards.systemLogs ? 'Expand System Logs' : 'Collapse System Logs'}
+                      aria-expanded={!collapsedCards.systemLogs}
+                      className="min-h-[36px] w-9 rounded-lg bg-[#080E1B] hover:bg-slate-800 border border-slate-800 text-slate-300 inline-flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      {collapsedCards.systemLogs ? (
+                        <ChevronDown size={16} strokeWidth={PB_ICON_STROKE} />
+                      ) : (
+                        <ChevronUp size={16} strokeWidth={PB_ICON_STROKE} />
+                      )}
+                    </button>
                   </div>
                 </div>
-              </div>
 
-              {/* Upgraded Precision Auto-Trading Rules Engine Live Summary */}
-              <Suspense fallback={<AdminSectionFallback />}>
-                <PrecisionTradingPanel
-                  isAdmin
-                  compact
-                  onNotify={notify}
-                  onOpenFullSection={() => handleNavigate('precision-engine')}
-                  onOpenMasterControl={() => setMasterControlOpen(true)}
-                />
-              </Suspense>
+                {!collapsedCards.systemLogs && (
+                  <div className="divide-y divide-slate-800/90">
+                    {/* Unresolved Broker / Risk Alerts */}
+                    {unresolvedAlertsList.length > 0 && (
+                      <div className="p-4 bg-rose-500/5 space-y-2">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                          <ShieldAlert size={13} strokeWidth={PB_ICON_STROKE} />
+                          <span>Unresolved Broker &amp; Risk Alerts ({unresolvedAlertsList.length})</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {unresolvedAlertsList.slice(0, 4).map((alert) => (
+                            <div
+                              key={alert.id}
+                              className="px-3 py-2 rounded-lg bg-[#080E1B] border border-rose-500/30 flex items-start justify-between gap-3 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono font-semibold text-white">
+                                  {alert.symbol}
+                                </span>
+                                <span className="text-slate-400 ml-2">{alert.message}</span>
+                              </div>
+                              <span className="font-mono text-[10px] text-rose-300 whitespace-nowrap shrink-0">
+                                {alert.severity}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Recent Audit Log Table */}
+                    <div className="px-5 py-3.5">
+                      <div className="flex items-center justify-between gap-2 mb-2.5">
+                        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                          <ShieldCheck size={14} className="text-slate-400" />
+                          <span>Recent Admin Audit Events ({recentAuditLogs.length})</span>
+                        </h3>
+                      </div>
+                      {recentAuditLogs.length === 0 ? (
+                        <div className="text-xs text-slate-400 py-2">
+                          No recent admin audit events recorded yet.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                                <th className="py-2 pr-3 font-semibold">Timestamp</th>
+                                <th className="py-2 px-3 font-semibold">Action</th>
+                                <th className="py-2 px-3 font-semibold">Target / Entity</th>
+                                <th className="py-2 pl-3 font-semibold text-right">Actor</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {recentAuditLogs.map((log) => (
+                                <tr key={log.id} className="hover:bg-[#0F182B]/70 transition-colors">
+                                  <td className="py-2 pr-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                    {new Date(log.createdAt).toLocaleString('en-IN', {
+                                      day: '2-digit',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono font-semibold text-slate-200 whitespace-nowrap">
+                                    {log.action}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-300 truncate max-w-[240px]">
+                                    {log.targetEmail || log.entityType}
+                                  </td>
+                                  <td className="py-2 pl-3 text-right font-mono text-slate-400 whitespace-nowrap">
+                                    {log.actorEmail}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Target Change History Log */}
+                    <div className="px-5 py-3.5">
+                      <div className="flex items-center justify-between gap-2 mb-2.5">
+                        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                          <History size={14} className="text-slate-400" />
+                          <span>Daily Target Change History ({profitTargetHistory.length})</span>
+                        </h3>
+                        <span className="text-[11px] text-slate-500">Date · Time · Updated Amount</span>
+                      </div>
+
+                      {profitTargetHistory.length === 0 ? (
+                        <div className="text-xs text-slate-400 py-2">
+                          No target changes recorded yet. Active global target is ₹
+                          {activeGlobalProfitTarget.toLocaleString('en-IN')}.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                                <th className="py-2 pr-3 font-semibold">Date</th>
+                                <th className="py-2 px-3 font-semibold">Time</th>
+                                <th className="py-2 px-3 font-semibold">Account / Scope</th>
+                                <th className="py-2 px-3 font-semibold">Previous</th>
+                                <th className="py-2 px-3 font-semibold">Updated Amount</th>
+                                <th className="py-2 pl-3 font-semibold text-right">Updated By</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {profitTargetHistory.slice(0, 6).map((entry) => (
+                                <tr key={entry.id} className="hover:bg-[#0F182B]/70 transition-colors">
+                                  <td className="py-2 pr-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                                    {entry.changeDate}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                    {entry.changeTime}
+                                  </td>
+                                  <td className="py-2 px-3 font-medium text-white whitespace-nowrap">
+                                    {entry.subscriberName ||
+                                      (entry.scope === 'GLOBAL'
+                                        ? 'All Subscribers (Global)'
+                                        : entry.subscriberId)}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                    ₹{entry.previousTargetInr.toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono font-bold tabular-nums text-orange-400 whitespace-nowrap">
+                                    ₹{entry.updatedTargetInr.toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="py-2 pl-3 text-right text-slate-400 whitespace-nowrap">
+                                    <span className="font-semibold text-slate-200">
+                                      {entry.changedByRole === 'ADMIN' ? 'Admin' : 'Subscriber'}
+                                    </span>{' '}
+                                    <span className="text-slate-500">· {entry.changedByIdentifier}</span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -1898,27 +1930,29 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           {(activeSection === 'subscribers' ||
             activeSection === 'approvals' ||
             activeSection === 'plans') && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminSubscribersAndPlansView
-                section={activeSection}
-                data={subData}
-                loading={loadingSub}
-                onDataUpdated={(next) => {
-                  setSubData(next);
-                  const pending =
-                    (next.summary?.pendingRequestsCount || 0) +
-                    (next.summary?.pendingApprovalCount || 0);
-                  onPendingCountChange?.(pending);
-                }}
-                onNotify={notify}
-                onConfirm={openConfirm}
-                onViewSubscriberTrades={handleViewSubscriberTrades}
-              />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="Subscriber Management">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <AdminSubscribersAndPlansView
+                  section={activeSection}
+                  data={subData}
+                  loading={loadingSub}
+                  onDataUpdated={(next) => {
+                    setSubData(next);
+                    const pending =
+                      (next.summary?.pendingRequestsCount || 0) +
+                      (next.summary?.pendingApprovalCount || 0);
+                    onPendingCountChange?.(pending);
+                  }}
+                  onNotify={notify}
+                  onConfirm={openConfirm}
+                  onViewSubscriberTrades={handleViewSubscriberTrades}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* ===============================================================
-              5–11. LIVE TRADING, QUALIFIED, HISTORY, API, REPORTS, ALERTS, SETTINGS
+              5–11. LIVE TRADING, QUALIFIED, HISTORY, API, REPORTS, ALERTS, SETTINGS CONSOLE
           =============================================================== */}
           {(activeSection === 'live-trading' ||
             activeSection === 'qualified' ||
@@ -1927,63 +1961,80 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             activeSection === 'reports' ||
             activeSection === 'notifications' ||
             activeSection === 'settings') && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminTradingAndSystemViews
-                section={activeSection}
-                scannerState={scannerState}
-                subData={subData}
-                foOverview={foOverview}
-                initialTradeSubscriberFilter={tradeSubFilter}
-                onClearInitialTradeSubscriberFilter={() => setTradeSubFilter(null)}
-                onRefreshAll={refreshAll}
-                onFoOverviewUpdated={(next) => setFoOverview(next)}
-                onSubDataUpdated={(next) => setSubData(next)}
-                onNotify={notify}
-                onConfirm={openConfirm}
-                soundEnabled={soundEnabled}
-                onToggleSound={onToggleSound}
-                vibrationEnabled={vibrationEnabled}
-                setVibrationEnabled={setVibrationEnabled}
-                notificationsEnabled={notificationsEnabled}
-                setNotificationsEnabled={setNotificationsEnabled}
-                sessionMode={scannerState?.mode || 'LIVE'}
-                onSetSessionMode={onSetSessionMode}
-              />
-            </Suspense>
+            <ErrorBoundary
+              compact
+              sectionTitle={activeSection === 'settings' ? 'Settings Console' : activeSectionTitle}
+            >
+              <Suspense fallback={<AdminSectionFallback />}>
+                <AdminTradingAndSystemViews
+                  section={activeSection}
+                  scannerState={scannerState}
+                  subData={subData}
+                  foOverview={foOverview}
+                  initialTradeSubscriberFilter={tradeSubFilter}
+                  onClearInitialTradeSubscriberFilter={() => setTradeSubFilter(null)}
+                  onRefreshAll={refreshAll}
+                  onFoOverviewUpdated={(next) => setFoOverview(next)}
+                  onSubDataUpdated={(next) => setSubData(next)}
+                  onNotify={notify}
+                  onConfirm={openConfirm}
+                  soundEnabled={soundEnabled}
+                  onToggleSound={onToggleSound}
+                  vibrationEnabled={vibrationEnabled}
+                  setVibrationEnabled={setVibrationEnabled}
+                  notificationsEnabled={notificationsEnabled}
+                  setNotificationsEnabled={setNotificationsEnabled}
+                  sessionMode={scannerState?.mode || 'LIVE'}
+                  onSetSessionMode={onSetSessionMode}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'autonomous-trading' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="24/7 Auto Trading">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'precision-engine' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <PrecisionTradingPanel
-                isAdmin
-                onNotify={notify}
-                onOpenMasterControl={() => setMasterControlOpen(true)}
-              />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="Precision Rules Engine">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <PrecisionTradingPanel
+                  isAdmin
+                  onNotify={notify}
+                  onOpenMasterControl={() => handleNavigate('settings')}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'directional-momentum' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <DirectionalMomentumPanel isAdmin onNotify={notify} />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="Directional Momentum">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <DirectionalMomentumPanel isAdmin onNotify={notify} />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'high-volume-options' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <HighVolumeOptionsPanel isAdmin onNotify={notify} />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="High Vol Options">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <HighVolumeOptionsPanel isAdmin onNotify={notify} />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'sensex-options' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminSensexControlsPanel onNotify={notify} />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="SENSEX Options">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <AdminSensexControlsPanel onNotify={notify} />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeSection === 'static-ip' && (
-            <Suspense fallback={<AdminSectionFallback />}>
-              <AdminStaticIpManagementPanel onNotify={notify} />
-            </Suspense>
+            <ErrorBoundary compact sectionTitle="Static Outbound IP">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <AdminStaticIpManagementPanel onNotify={notify} />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </main>
       </div>
@@ -2035,27 +2086,29 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         </div>
       </nav>
 
-      {/* Unified Master Trading Control Panel Modal */}
+      {/* Unified Settings Console Modal */}
       {masterControlOpen && (
-        <Suspense fallback={null}>
-          <MasterTradingControlPanel
-            isModal
-            onClose={() => setMasterControlOpen(false)}
-            sessionMode={scannerState?.mode || 'LIVE'}
-            onSetSessionMode={onSetSessionMode}
-            soundEnabled={soundEnabled}
-            onToggleSound={onToggleSound}
-            vibrationEnabled={vibrationEnabled}
-            setVibrationEnabled={setVibrationEnabled}
-            notificationsEnabled={notificationsEnabled}
-            setNotificationsEnabled={setNotificationsEnabled}
-            onNotify={notify}
-            onConfirm={openConfirm}
-            onSaved={() => {
-              refreshAll(true);
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary compact sectionTitle="Settings Console">
+          <Suspense fallback={null}>
+            <MasterTradingControlPanel
+              isModal
+              onClose={() => setMasterControlOpen(false)}
+              sessionMode={scannerState?.mode || 'LIVE'}
+              onSetSessionMode={onSetSessionMode}
+              soundEnabled={soundEnabled}
+              onToggleSound={onToggleSound}
+              vibrationEnabled={vibrationEnabled}
+              setVibrationEnabled={setVibrationEnabled}
+              notificationsEnabled={notificationsEnabled}
+              setNotificationsEnabled={setNotificationsEnabled}
+              onNotify={notify}
+              onConfirm={openConfirm}
+              onSaved={() => {
+                refreshAll(true);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Confirmation Dialog for all Sensitive Actions */}

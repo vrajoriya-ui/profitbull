@@ -6,6 +6,7 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { precisionTradingEngine } from './precisionTradingEngine';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import { nifty50SectorOptionsEngine } from './nifty50SectorOptionsEngine';
 import {
   mergeAdminConsoleStateInFirestore,
   readAdminConsoleStateFromFirestore,
@@ -13,7 +14,11 @@ import {
   writeGlobalAdminSettingsToFirestore,
   type FirestoreAdminConsoleStateDoc,
 } from './firebaseAdminFirestore';
-import type { GlobalTradingMode, SystemTradingConfig } from '../src/types/scanner';
+import type {
+  CentralizedConfigReadiness,
+  GlobalTradingMode,
+  SystemTradingConfig,
+} from '../src/types/scanner';
 
 // ============================================================================
 // DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
@@ -87,6 +92,7 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   max_consecutive_losses: 2,
   cooldown_after_2_losses_min: 60,
   daily_max_loss_inr: 1500,
+  daily_profit_target_inr: 2000,
   daily_profit_lock_trigger_pct: 3.0,
   daily_profit_lock_protect_pct: 50,
   no_recovery_averaging: true,
@@ -135,6 +141,30 @@ function sanitizeBool(val: unknown, fallback: boolean): boolean {
 class SystemTradingConfigService {
   private schemaReady = false;
   private lastCloudHydratedAt: string | null = null;
+  private persistentConfigReady = false;
+  private persistentConfigError: string | null = null;
+
+  public isPersistentConfigReady(): boolean {
+    return this.persistentConfigReady;
+  }
+
+  public markPersistentConfigFailed(errorMessage: string): void {
+    this.persistentConfigReady = false;
+    this.persistentConfigError = String(errorMessage || 'Persistent configuration failed to load.');
+  }
+
+  public getConfigReadiness(): CentralizedConfigReadiness {
+    const cfg = this.getConfig();
+    return {
+      ready: this.persistentConfigReady,
+      failClosedBlocked: !this.persistentConfigReady,
+      source: this.persistentConfigReady ? 'FIRESTORE_SYNCED' : 'FAIL_CLOSED_UNLOADED',
+      lastSyncedAt: this.lastCloudHydratedAt,
+      error: this.persistentConfigError,
+      configVersion: Number(cfg.version || 1),
+      dailyProfitTargetInr: Number(cfg.daily_profit_target_inr || 2000),
+    };
+  }
 
   public ensureSchema(): void {
     if (this.schemaReady) return;
@@ -386,6 +416,13 @@ class SystemTradingConfigService {
         true
       ),
       daily_max_loss_inr: clampNum(patch.daily_max_loss_inr, 300, 500000, base.daily_max_loss_inr, true),
+      daily_profit_target_inr: clampNum(
+        patch.daily_profit_target_inr,
+        100,
+        1000000,
+        base.daily_profit_target_inr || 2000,
+        true
+      ),
       daily_profit_lock_trigger_pct: clampNum(
         patch.daily_profit_lock_trigger_pct,
         0.5,
@@ -555,6 +592,8 @@ class SystemTradingConfigService {
     );
 
     this.lastCloudHydratedAt = persisted.updatedAt;
+    this.persistentConfigReady = true;
+    this.persistentConfigError = null;
     return this.saveAndApplyAll(candidate, cleanActor, {
       explicitVersion: persisted.version,
       updatedAtIso: persisted.updatedAt,
@@ -563,16 +602,16 @@ class SystemTradingConfigService {
 
   /**
    * Propagates the persistent DB config to every active Paper and Live engine.
-   * Called both on server boot AND immediately upon saving in the Master Control Panel.
+   * Called both on server boot AND immediately upon saving in the Settings Console.
    */
   public syncAllEngines(cfg: SystemTradingConfig, actorEmail = 'system'): void {
-    const dailyProfitTriggerInr = Math.round(
-      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
+    const effectiveDailyTargetInr = clampNum(
+      cfg.daily_profit_target_inr,
+      100,
+      1000000,
+      Math.max(500, Math.round((cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100)),
+      true
     );
-    const dailyProfitFloorInr = Math.round(
-      (dailyProfitTriggerInr * cfg.daily_profit_lock_protect_pct) / 100
-    );
-
     const effectiveMaxConcurrent = clampNum(
       cfg.max_concurrent_trades ?? cfg.max_open_positions,
       1,
@@ -580,17 +619,19 @@ class SystemTradingConfigService {
       2,
       true
     );
+    // Fail-closed: if persistent cloud config has not successfully loaded yet, block auto-trading entries
+    const effectiveAutoEnabled = this.persistentConfigReady ? cfg.auto_trading_enabled : false;
+    const effectiveCfg: SystemTradingConfig = {
+      ...cfg,
+      auto_trading_enabled: effectiveAutoEnabled,
+      daily_profit_target_inr: effectiveDailyTargetInr,
+      max_concurrent_trades: effectiveMaxConcurrent,
+      max_open_positions: effectiveMaxConcurrent,
+    };
 
     // 1. Sync Upgraded Precision Engine
     try {
-      precisionTradingEngine.applySystemTradingConfig(
-        {
-          ...cfg,
-          max_concurrent_trades: effectiveMaxConcurrent,
-          max_open_positions: effectiveMaxConcurrent,
-        },
-        actorEmail
-      );
+      precisionTradingEngine.applySystemTradingConfig(effectiveCfg, actorEmail);
     } catch {
       // Non-fatal
     }
@@ -604,14 +645,14 @@ class SystemTradingConfigService {
 
       foTradingEngine.updateStrategyConfig(
         {
-          isAutoEnabled: cfg.auto_trading_enabled,
+          isAutoEnabled: effectiveAutoEnabled,
           scannerEnabled: cfg.scanner_enabled,
           trailingSlEnabled: cfg.trailing_sl_enabled,
           riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
           fixedLots: effectiveFixedLots,
           riskAmountPerTradeInr: cfg.max_risk_per_trade_inr,
           dailyLossLimitInr: cfg.daily_max_loss_inr,
-          dailyProfitTargetInr: dailyProfitTriggerInr,
+          dailyProfitTargetInr: effectiveDailyTargetInr,
           maxNormalTrades: cfg.max_trades_per_day,
           maxOpenPositions: effectiveMaxConcurrent,
           noRecoveryAveraging: cfg.no_recovery_averaging,
@@ -631,10 +672,11 @@ class SystemTradingConfigService {
 
     // 3. Sync Algo Engine
     try {
-      algoEngine.setAlgoEnabled(cfg.auto_trading_enabled);
+      algoEngine.setAlgoEnabled(effectiveAutoEnabled);
       algoEngine.updateRiskSettings({
         maxOpenPositions: effectiveMaxConcurrent,
         trailingStopLossEnabled: cfg.trailing_sl_enabled,
+        dailyProfitTargetInr: effectiveDailyTargetInr,
       });
     } catch {
       // Non-fatal
@@ -644,13 +686,18 @@ class SystemTradingConfigService {
     try {
       sensexOptionsEngine.updateConfig(
         {
-          enabled: cfg.auto_trading_enabled && cfg.enabled_segments.SENSEX,
+          enabled: effectiveAutoEnabled && cfg.enabled_segments.SENSEX,
           riskPerTradeInr: cfg.max_risk_per_trade_inr,
           trailingStopLossEnabled: cfg.trailing_sl_enabled,
           maxDailyLossInr: cfg.daily_max_loss_inr,
+          maxDailyTrades: cfg.max_trades_per_day,
+          riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
         },
         actorEmail
       );
+      if (typeof (sensexOptionsEngine as any).setDailyProfitTargetInr === 'function') {
+        (sensexOptionsEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
+      }
     } catch {
       // Non-fatal
     }
@@ -659,13 +706,16 @@ class SystemTradingConfigService {
     try {
       highVolumeOptionsEngine.updateConfig(
         {
-          autoExecuteEnabled: cfg.auto_trading_enabled,
+          autoExecuteEnabled: effectiveAutoEnabled,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
         },
         actorEmail
       );
+      if (typeof (highVolumeOptionsEngine as any).setDailyProfitTargetInr === 'function') {
+        (highVolumeOptionsEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
+      }
     } catch {
       // Non-fatal
     }
@@ -674,7 +724,7 @@ class SystemTradingConfigService {
     try {
       directionalMomentumEngine.updateConfig(
         {
-          autoExecuteEnabled: cfg.auto_trading_enabled,
+          autoExecuteEnabled: effectiveAutoEnabled,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
@@ -684,11 +734,27 @@ class SystemTradingConfigService {
         },
         actorEmail
       );
+      if (typeof (directionalMomentumEngine as any).setDailyProfitTargetInr === 'function') {
+        (directionalMomentumEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
+      }
     } catch {
       // Non-fatal
     }
 
-    // 7. Sync Drawdown Trade Settings
+    // 7. Sync Nifty 50 Sector Options Engine
+    try {
+      nifty50SectorOptionsEngine.updateConfig(
+        {
+          enabled: effectiveAutoEnabled && cfg.enabled_segments.FO_STOCKS,
+          maxConcurrentTrades: effectiveMaxConcurrent,
+        },
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    // 8. Sync Drawdown Trade Settings
     try {
       drawdownTradeSettingsService.updateSettings({
         is_enabled: cfg.drawdown_mode_enabled,
@@ -699,9 +765,6 @@ class SystemTradingConfigService {
     } catch {
       // Non-fatal
     }
-
-    // Keep lint/unused happy
-    void dailyProfitFloorInr;
   }
 
   /**
@@ -737,6 +800,8 @@ class SystemTradingConfigService {
         updatedAtIso: persisted.updatedAt,
       });
       this.lastCloudHydratedAt = persisted.updatedAt;
+      this.persistentConfigReady = true;
+      this.persistentConfigError = null;
       return {
         hydrated: true,
         config: seededConfig,
@@ -763,6 +828,8 @@ class SystemTradingConfigService {
           : Number(rawLotOverride),
     };
 
+    this.persistentConfigReady = true;
+    this.persistentConfigError = null;
     const hydratedConfig = this.saveAndApplyAll(
       patch,
       typeof decoded.updatedByUid === 'string' && decoded.updatedByUid.trim()

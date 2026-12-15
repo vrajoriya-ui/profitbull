@@ -36,6 +36,8 @@ import {
 } from '../types/scanner';
 import type { AppTab } from './Header';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { CombinedEnginePnlCard } from './CombinedEnginePnlCard';
+import { ErrorBoundary } from './ErrorBoundary';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
 import { TradingModeBadge } from './TradingModeBadge';
@@ -1266,6 +1268,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
         {/* ==================== 1. DASHBOARD ==================== */}
         {navKey === 'dashboard' && (
           <div className="space-y-6 pb-fade-in">
+            {/* Combined Real-Time P/L Across All Trading Engines */}
+            <ErrorBoundary compact sectionTitle="Combined Engine P/L">
+              <CombinedEnginePnlCard scope="SUBSCRIBER" />
+            </ErrorBoundary>
+
             {/* At-a-Glance Summary: Today's Net P&L + Daily Profit Target & Progress */}
             <section className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 sm:p-6">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

@@ -164,6 +164,23 @@ function buildFallbackExpiries(now = new Date()): SensexExpiryInfo[] {
 class SensexOptionsEngine {
   private tablesInitialized = false;
   private config: SensexAdminConfig;
+  private dailyProfitTargetInr = 2000;
+  private profitProtectionArmedDates = new Map<string, { floorInr: number; peakInr: number }>();
+
+  public setDailyProfitTargetInr(targetInr: number): void {
+    if (Number.isFinite(targetInr) && targetInr >= 100) {
+      this.dailyProfitTargetInr = Math.round(targetInr);
+    }
+  }
+
+  public getProfitProtectionState(tradingDate: string): { active: boolean; floorInr: number | null; peakInr: number } {
+    const entry = this.profitProtectionArmedDates.get(tradingDate);
+    return {
+      active: Boolean(entry),
+      floorInr: entry ? entry.floorInr : null,
+      peakInr: entry ? entry.peakInr : 0,
+    };
+  }
 
   // Live market state
   private lastRefreshedAtMs = 0;
@@ -2263,6 +2280,16 @@ class SensexOptionsEngine {
         ((netPnl / Math.max(1, pos.entryPrice * pos.quantity)) * 100).toFixed(2)
       );
 
+      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target):
+      // Lock targetPrice as the mandatory minimum SL floor and trail dynamically upward.
+      let effectiveSl = nextSl;
+      let effectiveTrailing = nextTrailingActive;
+      if (currentPremium >= pos.targetPrice) {
+        const trailStep = Number(Math.min(10, Math.max(1, nextHighest * 0.035)).toFixed(2));
+        effectiveSl = Number(Math.max(nextSl, pos.targetPrice, nextHighest - trailStep).toFixed(2));
+        effectiveTrailing = true;
+      }
+
       db.prepare(
         `UPDATE Sensex_Options_Trades
          SET current_premium = ?,
@@ -2277,8 +2304,8 @@ class SensexOptionsEngine {
       ).run(
         currentPremium,
         nextHighest,
-        nextSl,
-        nextTrailingActive ? 1 : 0,
+        effectiveSl,
+        effectiveTrailing ? 1 : 0,
         grossPnl,
         chargesInr,
         netPnl,
@@ -2293,33 +2320,87 @@ class SensexOptionsEngine {
         role: 'ADMIN',
       };
 
-      if (currentPremium >= pos.targetPrice) {
+      if (currentPremium <= effectiveSl) {
+        const isTargetProtectedWin = effectiveTrailing && effectiveSl >= pos.targetPrice;
         try {
           await this.closePosition(
             sysActor,
             pos.id,
-            `Target ₹${pos.targetPrice.toFixed(2)} achieved`,
-            'TARGET_HIT',
-            currentPremium
-          );
-        } catch {
-          // ignore
-        }
-      } else if (currentPremium <= nextSl) {
-        try {
-          await this.closePosition(
-            sysActor,
-            pos.id,
-            nextTrailingActive
-              ? `Trailing Stop-Loss ₹${nextSl.toFixed(2)} triggered`
-              : `Stop-Loss ₹${nextSl.toFixed(2)} triggered`,
-            nextTrailingActive ? 'TRAILING_SL_HIT' : 'SL_HIT',
+            isTargetProtectedWin
+              ? `Profit-Protection Trailing SL ₹${effectiveSl.toFixed(2)} triggered (Target ₹${pos.targetPrice.toFixed(2)} locked)`
+              : effectiveTrailing
+              ? `Trailing Stop-Loss ₹${effectiveSl.toFixed(2)} triggered`
+              : `Stop-Loss ₹${effectiveSl.toFixed(2)} triggered`,
+            isTargetProtectedWin ? 'TARGET_HIT' : effectiveTrailing ? 'TRAILING_SL_HIT' : 'SL_HIT',
             currentPremium
           );
         } catch {
           // ignore
         }
       }
+    }
+
+    // Daily Set Target Limit Hard-Floor Protection across SENSEX open positions
+    try {
+      const todayKey = ist.dateStr;
+      const sumRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(net_pnl), 0) AS total_pnl,
+                  SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_cnt
+           FROM Sensex_Options_Trades WHERE trade_date = ?`
+        )
+        .get(todayKey) as { total_pnl?: number; open_cnt?: number } | undefined;
+      const totalPnl = Number(sumRow?.total_pnl || 0);
+      const openCnt = Number(sumRow?.open_cnt || 0);
+      const targetInr = Math.max(100, this.dailyProfitTargetInr);
+      const existingGuard = this.profitProtectionArmedDates.get(todayKey);
+
+      if (openCnt > 0 && (totalPnl >= targetInr || existingGuard)) {
+        if (!existingGuard) {
+          this.profitProtectionArmedDates.set(todayKey, {
+            floorInr: targetInr,
+            peakInr: totalPnl,
+          });
+        } else {
+          const nextPeak = Math.max(existingGuard.peakInr, totalPnl);
+          const trailedFloor =
+            nextPeak > targetInr
+              ? Number(Math.max(targetInr, targetInr + (nextPeak - targetInr) * 0.5).toFixed(2))
+              : targetInr;
+          const nextFloor = Math.max(existingGuard.floorInr, trailedFloor, targetInr);
+          this.profitProtectionArmedDates.set(todayKey, {
+            floorInr: nextFloor,
+            peakInr: nextPeak,
+          });
+
+          if (totalPnl <= nextFloor) {
+            const remainingOpen = db
+              .prepare(`SELECT * FROM Sensex_Options_Trades WHERE trade_date = ? AND status = 'OPEN'`)
+              .all(todayKey) as any[];
+            for (const openRow of remainingOpen) {
+              const p = this.mapTradeRow(openRow);
+              try {
+                await this.closePosition(
+                  {
+                    subscriberId: p.subscriberId,
+                    email: p.subscriberEmail,
+                    fullName: p.subscriberName,
+                    role: 'ADMIN',
+                  },
+                  p.id,
+                  `Daily Profit-Protection Target Floor ₹${nextFloor.toLocaleString('en-IN')} touched — locked daily profit`,
+                  'TRAILING_SL_HIT',
+                  p.currentPremium
+                );
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // non-fatal
     }
   }
 
