@@ -10,6 +10,13 @@ import {
   evaluateStrikeTrailingSl,
   roundToOptionTick,
 } from '../src/utils/trailingSlRules';
+import {
+  DEFAULT_DAILY_TARGET_AMOUNT_INR,
+  DEFAULT_PROFIT_LOCK_RULE_CONFIG,
+  evaluateProfitLockTsl,
+  sanitizeProfitLockConfig,
+  type ProfitLockRuleConfig,
+} from './profitLockTslRule';
 import type {
   DirectionalCheckItem,
   DirectionalMarketStructure,
@@ -226,13 +233,27 @@ class DirectionalMomentumEngine {
   >();
   private inFlightExecutions = new Set<string>();
   private recentOrderCooldowns = new Map<string, number>();
-  private dailyProfitTargetInr = 2000;
+  private dailyProfitTargetInr = DEFAULT_DAILY_TARGET_AMOUNT_INR;
+  private profitLockConfig: ProfitLockRuleConfig = { ...DEFAULT_PROFIT_LOCK_RULE_CONFIG };
   private profitProtectionByDate = new Map<string, { floorInr: number; peakInr: number }>();
+  private profitFloorExitInFlight = new Set<string>();
 
   public setDailyProfitTargetInr(targetInr: number): void {
     if (Number.isFinite(targetInr) && targetInr >= 100) {
       this.dailyProfitTargetInr = Math.round(targetInr);
+      this.profitLockConfig = sanitizeProfitLockConfig({
+        ...this.profitLockConfig,
+        dailyTargetAmount: this.dailyProfitTargetInr,
+      });
     }
+  }
+
+  public setProfitLockConfig(cfg: Partial<ProfitLockRuleConfig>): void {
+    this.profitLockConfig = sanitizeProfitLockConfig({
+      ...this.profitLockConfig,
+      ...cfg,
+    });
+    this.dailyProfitTargetInr = this.profitLockConfig.dailyTargetAmount;
   }
 
   public getProfitProtectionState(tradingDate: string): { active: boolean; floorInr: number | null; peakInr: number } {
@@ -1754,20 +1775,27 @@ class DirectionalMomentumEngine {
       const openCnt = Number(sumRow?.open_cnt || 0);
       const targetInr = Math.max(100, this.dailyProfitTargetInr);
       const guard = this.profitProtectionByDate.get(todayIst);
+      const lockEval = evaluateProfitLockTsl({
+        currentMTM: totalPnl,
+        state: {
+          isProfitLocked: Boolean(guard),
+          peakMTM: guard ? guard.peakInr : null,
+          activeProfitFloor: guard ? guard.floorInr : null,
+          isExiting: this.profitFloorExitInFlight.has(todayIst),
+        },
+        config: { ...this.profitLockConfig, dailyTargetAmount: targetInr },
+        hasOpenPositions: openCnt > 0,
+      });
 
-      if (openCnt > 0 && (totalPnl >= targetInr || guard)) {
-        if (!guard) {
-          this.profitProtectionByDate.set(todayIst, { floorInr: targetInr, peakInr: totalPnl });
-        } else {
-          const nextPeak = Math.max(guard.peakInr, totalPnl);
-          const trailedFloor =
-            nextPeak > targetInr
-              ? Number(Math.max(targetInr, targetInr + (nextPeak - targetInr) * 0.5).toFixed(2))
-              : targetInr;
-          const nextFloor = Math.max(guard.floorInr, trailedFloor, targetInr);
-          this.profitProtectionByDate.set(todayIst, { floorInr: nextFloor, peakInr: nextPeak });
+      if (lockEval.isProfitLocked) {
+        this.profitProtectionByDate.set(todayIst, {
+          floorInr: lockEval.activeProfitFloor,
+          peakInr: lockEval.peakMTM ?? totalPnl,
+        });
 
-          if (totalPnl <= nextFloor) {
+        if (lockEval.shouldSquareOffAll && !this.profitFloorExitInFlight.has(todayIst)) {
+          this.profitFloorExitInFlight.add(todayIst);
+          try {
             const openRows = db
               .prepare(`SELECT * FROM Directional_Momentum_Trades WHERE trade_date = ? AND status = 'OPEN'`)
               .all(todayIst) as any[];
@@ -1779,10 +1807,13 @@ class DirectionalMomentumEngine {
                 t.activeTrailingSl,
                 t.highestPremium,
                 'TRAILING_SL_EXIT',
-                `Daily Profit-Protection Target Floor ₹${nextFloor.toLocaleString('en-IN')} touched — immediately squared off`
+                lockEval.triggerReason ||
+                  `Active Profit Floor ₹${lockEval.activeProfitFloor.toLocaleString('en-IN')} touched — immediately squared off`
               );
               exited.push(t.id);
             }
+          } finally {
+            this.profitFloorExitInFlight.delete(todayIst);
           }
         }
       }

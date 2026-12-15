@@ -36,6 +36,12 @@ import {
   evaluateThetaShieldStagnation,
   type IvSample,
 } from './tradingSafeguardsRules';
+import {
+  DEFAULT_PROFIT_LOCK_RULE_CONFIG,
+  evaluateProfitLockTsl,
+  sanitizeProfitLockConfig,
+  type ProfitLockRuleConfig,
+} from './profitLockTslRule';
 import type {
   NseOptionChainSnapshot,
   NseOptionChainStrikeData,
@@ -1583,6 +1589,17 @@ class PrecisionTradingEngine {
     return this.getConfig();
   }
 
+  private profitLockRuleConfig: ProfitLockRuleConfig = { ...DEFAULT_PROFIT_LOCK_RULE_CONFIG };
+  private profitFloorExitInFlight = new Set<string>();
+  private activeProfitFloorBySubDate = new Map<string, number>();
+
+  public setProfitLockConfig(cfg: Partial<ProfitLockRuleConfig>): void {
+    this.profitLockRuleConfig = sanitizeProfitLockConfig({
+      ...this.profitLockRuleConfig,
+      ...cfg,
+    });
+  }
+
   /**
    * Synchronizes all parameters from the centralized persistent `system_trading_config` table.
    */
@@ -1597,6 +1614,15 @@ class PrecisionTradingEngine {
       typeof sysCfg.daily_profit_target_inr === 'number' && sysCfg.daily_profit_target_inr >= 100
         ? Math.round(sysCfg.daily_profit_target_inr)
         : Math.round((sysCfg.account_capital_inr * sysCfg.daily_profit_lock_trigger_pct) / 100);
+    this.setProfitLockConfig({
+      dailyTargetAmount: triggerInr,
+      trailingMode: sysCfg.profit_trail_mode,
+      trailStepTriggerInr: sysCfg.trail_step_trigger_inr,
+      trailStepRaiseInr: sysCfg.trail_step_raise_inr,
+      trailingBufferInr: sysCfg.trailing_buffer_inr,
+      slippageBufferInr: sysCfg.slippage_buffer_inr,
+      adminEnforced: sysCfg.admin_target_enforced,
+    });
     // Mandatory hard floor is at least the Set Target Limit once achieved
     const floorInr = triggerInr;
 
@@ -2086,15 +2112,27 @@ class PrecisionTradingEngine {
     const consecutiveLossLocked = cb.consecutiveSlKillSwitchHit || portfolioCooldownActive;
     const dailyLossLocked = cb.dailyLossKillSwitchHit;
 
-    // Trailing daily profit lock: arm when daily P&L exceeds +3% of capital; protect 50% of peak intraday profit
-    const triggerInr = Math.round(
-      (cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100
-    );
-    const peakPnl = Number(Math.max(Number(row.profit_lock_peak_pnl || 0), dailyMtm).toFixed(2));
-    const profitLockArmed = Boolean(row.profit_lock_armed) || dailyMtm >= triggerInr;
-    const dynamicFloorInr = profitLockArmed
-      ? Number(((peakPnl * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2))
-      : Number(((triggerInr * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2));
+    // Monotonic Daily Profit Lock & Dynamic TSL evaluation
+    const triggerInr =
+      typeof cfg.daily_profit_lock_trigger_inr === 'number' && cfg.daily_profit_lock_trigger_inr >= 100
+        ? Math.round(cfg.daily_profit_lock_trigger_inr)
+        : this.profitLockRuleConfig.dailyTargetAmount;
+    const subDateKey = `${subscriberId}:${tradeDate}`;
+    const prevFloorStored = this.activeProfitFloorBySubDate.get(subDateKey) ?? null;
+    const lockEval = evaluateProfitLockTsl({
+      currentMTM: dailyMtm,
+      state: {
+        isProfitLocked: Boolean(row.profit_lock_armed),
+        peakMTM: row.profit_lock_peak_pnl !== null && row.profit_lock_peak_pnl !== undefined ? Number(row.profit_lock_peak_pnl) : null,
+        activeProfitFloor: prevFloorStored,
+        isExiting: this.profitFloorExitInFlight.has(subDateKey),
+      },
+      config: { ...this.profitLockRuleConfig, dailyTargetAmount: triggerInr },
+      hasOpenPositions: openRows.length > 0,
+    });
+    const peakPnl = Number((lockEval.peakMTM ?? Math.max(Number(row.profit_lock_peak_pnl || 0), dailyMtm)).toFixed(2));
+    const profitLockArmed = lockEval.isProfitLocked;
+    const dynamicFloorInr = lockEval.activeProfitFloor;
     const profitLockTriggered = Boolean(row.profit_lock_triggered);
 
     let autoTradingLocked = Boolean(row.auto_trading_locked);
@@ -2108,7 +2146,7 @@ class PrecisionTradingEngine {
           `Daily Kill-Switch active (${DAILY_KILL_SWITCH_LOSS_PCT}% loss cap or ${DAILY_KILL_SWITCH_CONSECUTIVE_SL} consecutive SLs).`;
       } else if (profitLockTriggered) {
         autoTradingLocked = true;
-        lockReason = `Trailing Daily Profit Lock (${cfg.daily_profit_lock_protect_pct}% of ₹${peakPnl.toFixed(0)} peak = ₹${dynamicFloorInr.toFixed(0)}) triggered.`;
+        lockReason = `Active Profit Floor ₹${dynamicFloorInr.toFixed(0)} (Peak ₹${peakPnl.toFixed(0)}, Target ₹${triggerInr.toLocaleString('en-IN')}) triggered.`;
       } else if (portfolioCooldownActive) {
         lockReason = `${cfg.cooldown_after_2_losses_min}-min cooldown active after ${cfg.max_consecutive_losses} consecutive losses (${portfolioCooldownRemainingMin}m left).`;
       } else if (tradeCapReached) {
@@ -4158,28 +4196,38 @@ class PrecisionTradingEngine {
     const triggerInr =
       typeof cfg.daily_profit_lock_trigger_inr === 'number' && cfg.daily_profit_lock_trigger_inr >= 100
         ? Math.round(cfg.daily_profit_lock_trigger_inr)
-        : Math.round((cfg.account_capital_inr * cfg.daily_profit_lock_trigger_pct) / 100);
-    let profitLockArmed = Boolean(row.profit_lock_armed);
-    const wasAlreadyArmed = profitLockArmed;
-    const peakPnl = Math.max(Number(row.profit_lock_peak_pnl || 0), state.dailyMtmPnl);
+        : this.profitLockRuleConfig.dailyTargetAmount;
+    const subDateKey = `${subscriberId}:${ist.dateStr}`;
+    const prevFloorStored = this.activeProfitFloorBySubDate.get(subDateKey) ?? null;
+    const isExitingNow = this.profitFloorExitInFlight.has(subDateKey);
 
-    if (!profitLockArmed && state.dailyMtmPnl >= triggerInr) {
-      profitLockArmed = true;
+    const lockEval = evaluateProfitLockTsl({
+      currentMTM: state.dailyMtmPnl,
+      state: {
+        isProfitLocked: Boolean(row.profit_lock_armed),
+        peakMTM: row.profit_lock_peak_pnl !== null && row.profit_lock_peak_pnl !== undefined ? Number(row.profit_lock_peak_pnl) : null,
+        activeProfitFloor: prevFloorStored,
+        isExiting: isExitingNow,
+      },
+      config: { ...this.profitLockRuleConfig, dailyTargetAmount: triggerInr },
+      hasOpenPositions: openTrades.length > 0,
+    });
+
+    const profitLockArmed = lockEval.isProfitLocked;
+    const peakPnl = Number((lockEval.peakMTM ?? Math.max(Number(row.profit_lock_peak_pnl || 0), state.dailyMtmPnl)).toFixed(2));
+    const dynamicProfitFloor = lockEval.activeProfitFloor;
+    if (profitLockArmed) {
+      this.activeProfitFloorBySubDate.set(subDateKey, dynamicProfitFloor);
+    }
+
+    if (lockEval.activatedNow) {
       this.logAlert(
         'INFO',
         'PROFIT_LOCK',
-        `Profit-Protection Trailing ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (Set Target Limit ₹${triggerInr.toLocaleString('en-IN')} achieved). Hard profit floor locked at ₹${triggerInr.toLocaleString('en-IN')} — riding extended momentum.`,
+        `Profit-Lock Trailing ARMED at +₹${state.dailyMtmPnl.toFixed(0)} (Daily Target ₹${triggerInr.toLocaleString('en-IN')} reached). Active Profit Floor initialized at ₹${dynamicProfitFloor.toLocaleString('en-IN')} — unlimited upside active.`,
         `Subscriber=${subscriberId}`
       );
     }
-
-    // Hard Floor Guarantee: once Set Target Limit is achieved, floor NEVER drops below triggerInr,
-    // and trails upward dynamically as intraday profit exceeds the Set Target Limit.
-    const dynamicTrailedFloor =
-      peakPnl > triggerInr
-        ? Number((triggerInr + ((peakPnl - triggerInr) * cfg.daily_profit_lock_protect_pct) / 100).toFixed(2))
-        : triggerInr;
-    const dynamicProfitFloor = Math.max(triggerInr, dynamicTrailedFloor);
 
     db.prepare(
       `UPDATE Precision_Engine_Daily_State
@@ -4215,9 +4263,11 @@ class PrecisionTradingEngine {
         `Hard Daily Loss Cap (-₹${cb.effectiveDailyLossCapInr}) breached (MTM ₹${state.dailyMtmPnl.toFixed(0)}). All open positions squared off and Live Trading auto-paused to Paper Mode.`;
       lockForDay = true;
       pauseLiveToPaper = true;
-    } else if (wasAlreadyArmed && profitLockArmed && state.dailyMtmPnl <= dynamicProfitFloor) {
+    } else if (lockEval.shouldSquareOffAll) {
       triggerStatus = 'PROFIT_LOCK_FLOOR_EXIT';
-      triggerReason = `Profit-Protection Target Floor (₹${dynamicProfitFloor.toFixed(0)}, Target ₹${triggerInr.toLocaleString('en-IN')}, Peak ₹${peakPnl.toFixed(0)}) touched. Immediately squared off all open positions to lock daily profit.`;
+      triggerReason =
+        lockEval.triggerReason ||
+        `Active Profit Floor ₹${dynamicProfitFloor.toFixed(0)} (Target ₹${triggerInr.toLocaleString('en-IN')}, Peak ₹${peakPnl.toFixed(0)}) touched. Immediately squared off all open positions.`;
       lockForDay = true;
       markProfitLockTriggered = true;
     } else if (sessionWindow.shouldSquareOff && openTrades.length > 0) {
@@ -4229,19 +4279,29 @@ class PrecisionTradingEngine {
       return { squaredOffCount: 0, reason: null };
     }
 
+    // Atomic in-flight lock so concurrent rapid ticks never fire duplicate SQUARE_OFF_ALL orders
+    if (this.profitFloorExitInFlight.has(subDateKey)) {
+      return { squaredOffCount: 0, reason: triggerReason };
+    }
+    this.profitFloorExitInFlight.add(subDateKey);
+
     let squaredOffCount = 0;
-    for (const trade of openTrades) {
-      const ltp =
-        livePremiumMap?.get(trade.tradingsymbol) ||
-        livePremiumMap?.get(`${trade.symbol}|${trade.strikePrice}|${trade.optionType}`) ||
-        trade.currentPremium;
-      await this.processPositionTick({
-        trade,
-        currentPremium: ltp,
-        forceCloseStatus: triggerStatus,
-        forceCloseReason: triggerReason || undefined,
-      });
-      squaredOffCount += 1;
+    try {
+      for (const trade of openTrades) {
+        const ltp =
+          livePremiumMap?.get(trade.tradingsymbol) ||
+          livePremiumMap?.get(`${trade.symbol}|${trade.strikePrice}|${trade.optionType}`) ||
+          trade.currentPremium;
+        await this.processPositionTick({
+          trade,
+          currentPremium: ltp,
+          forceCloseStatus: triggerStatus,
+          forceCloseReason: triggerReason || undefined,
+        });
+        squaredOffCount += 1;
+      }
+    } finally {
+      this.profitFloorExitInFlight.delete(subDateKey);
     }
 
     if (lockForDay) {

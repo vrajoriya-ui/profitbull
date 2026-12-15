@@ -12,8 +12,15 @@ import {
   getOptionLotSize,
   estimateATMOptionPremium,
 } from '../src/utils/optionUtils.ts';
+import {
+  DEFAULT_DAILY_TARGET_AMOUNT_INR,
+  DEFAULT_PROFIT_LOCK_RULE_CONFIG,
+  evaluateProfitLockTsl,
+  sanitizeProfitLockConfig,
+  type ProfitLockRuleConfig,
+} from './profitLockTslRule.ts';
 
-const DEFAULT_DAILY_PROFIT_TARGET_INR = 2000;
+const DEFAULT_DAILY_PROFIT_TARGET_INR = DEFAULT_DAILY_TARGET_AMOUNT_INR;
 
 function getCurrentISTDateStr(): string {
   const now = new Date();
@@ -73,6 +80,7 @@ export class AlgoTradingEngine {
 
   // Centralized Daily Profit Target & Profit-Protection Trailing Mode — auto-resets next IST trading day
   private dailyProfitTargetInr: number = DEFAULT_DAILY_PROFIT_TARGET_INR;
+  private profitLockConfig: ProfitLockRuleConfig = { ...DEFAULT_PROFIT_LOCK_RULE_CONFIG };
   private dailyProfitTargetDate: string = getCurrentISTDateStr();
   private dailyProfitTargetAchieved: boolean = false;
   private dailyProfitProtectionActive: boolean = false;
@@ -680,43 +688,39 @@ export class AlgoTradingEngine {
     this.activePositions = this.dedupeOrders(updatedPositions);
     this.totalUnrealizedPnl = Number(netUnrealized.toFixed(2));
 
-    // CENTRALIZED DAILY PROFIT TARGET + PROFIT-PROTECTION TRAILING MODE:
-    // 1. When cumulative net P&L reaches the configured Set Target Limit, DO NOT immediately square off.
-    // 2. Enter Profit-Protection Trailing Mode: lock Set Target Limit as mandatory minimum profit floor,
-    //    trail upward dynamically as profits rise, and block fresh entries.
-    // 3. If net P&L reverses back down to touch the locked floor (<= dailyProfitFloorInr),
-    //    IMMEDIATELY square off ALL open positions to lock in the daily target profit.
+    // CENTRALIZED DAILY PROFIT TARGET + MONOTONIC DYNAMIC TSL EXIT RULE:
     const totalOrdersCount = this.tradeHistory.length + this.activePositions.length;
     const estCharges = Number((totalOrdersCount * 55).toFixed(2));
     const cumulativeNetPnl = Number((this.totalRealizedPnl + this.totalUnrealizedPnl - estCharges).toFixed(2));
-    const configuredTargetInr = Math.max(100, this.dailyProfitTargetInr);
+    const activeRuleCfg = sanitizeProfitLockConfig({
+      ...this.profitLockConfig,
+      dailyTargetAmount: this.dailyProfitTargetInr,
+    });
 
-    if (
-      (cumulativeNetPnl >= configuredTargetInr || this.dailyProfitTargetAchieved) &&
-      !this.dailyProfitTargetSquareOffInFlight
-    ) {
-      const firstHit = !this.dailyProfitTargetAchieved;
+    const lockEval = evaluateProfitLockTsl({
+      currentMTM: cumulativeNetPnl,
+      state: {
+        isProfitLocked: this.dailyProfitTargetAchieved,
+        peakMTM: this.dailyProfitTargetAchieved ? this.dailyPeakNetPnlInr : null,
+        activeProfitFloor: this.dailyProfitTargetAchieved ? this.dailyProfitFloorInr : null,
+        isExiting: this.dailyProfitTargetSquareOffInFlight,
+      },
+      config: activeRuleCfg,
+      hasOpenPositions: this.activePositions.length > 0,
+    });
+
+    if (lockEval.isProfitLocked) {
       this.dailyProfitTargetAchieved = true;
-      this.dailyPeakNetPnlInr = Math.max(this.dailyPeakNetPnlInr, cumulativeNetPnl);
-      // Hard floor is ALWAYS at least the Set Target Limit; trails upward as profits expand beyond target
-      const dynamicTrailedFloor =
-        this.dailyPeakNetPnlInr > configuredTargetInr
-          ? Number(
-              Math.max(
-                configuredTargetInr,
-                configuredTargetInr + (this.dailyPeakNetPnlInr - configuredTargetInr) * 0.5
-              ).toFixed(2)
-            )
-          : configuredTargetInr;
-      this.dailyProfitFloorInr = Math.max(this.dailyProfitFloorInr, dynamicTrailedFloor, configuredTargetInr);
+      this.dailyPeakNetPnlInr = lockEval.peakMTM ?? cumulativeNetPnl;
+      this.dailyProfitFloorInr = lockEval.activeProfitFloor;
 
-      if (firstHit) {
+      if (lockEval.activatedNow) {
         this.dailyProfitProtectionActive = this.activePositions.length > 0;
         this.addLog(
           'PROFIT_TARGET',
           'TARGET_REACHED',
-          `PROFIT-PROTECTION TRAILING ARMED (Target ₹${configuredTargetInr.toLocaleString('en-IN')} reached @ +₹${cumulativeNetPnl.toFixed(2)}).`,
-          `Holding open positions to capture extended upside. Hard profit floor locked at ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}. New entries paused.`
+          `PROFIT LOCKED (Daily Target ₹${activeRuleCfg.dailyTargetAmount.toLocaleString('en-IN')} reached @ +₹${cumulativeNetPnl.toFixed(2)}).`,
+          `Unlimited upside active. Active Profit Floor initialized at ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}. New entries disabled.`
         );
         return;
       }
@@ -729,8 +733,7 @@ export class AlgoTradingEngine {
         return;
       }
 
-      // Hard-floor reversal protection: immediately square off ALL open positions if P/L reverses to floor
-      if (cumulativeNetPnl <= this.dailyProfitFloorInr) {
+      if (lockEval.shouldSquareOffAll) {
         this.dailyProfitTargetSquareOffInFlight = true;
         this.dailyProfitProtectionActive = false;
         this.isEnabled = false;
@@ -741,8 +744,9 @@ export class AlgoTradingEngine {
         this.addLog(
           'PROFIT_TARGET',
           'AUTO_SQUAREOFF',
-          `PROFIT FLOOR PROTECTION TRIGGERED: Net P&L ₹${cumulativeNetPnl.toFixed(2)} touched locked floor ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}.`,
-          `Immediately squared off all open positions to protect daily target profit for ${this.dailyProfitTargetDate}.`
+          `ACTIVE PROFIT FLOOR TRIGGERED: Net MTM ₹${cumulativeNetPnl.toFixed(2)} touched locked floor ₹${this.dailyProfitFloorInr.toLocaleString('en-IN')}.`,
+          lockEval.triggerReason ||
+            `Immediately squared off all open positions to lock daily profit for ${this.dailyProfitTargetDate}.`
         );
       }
       return;
@@ -1133,19 +1137,41 @@ export class AlgoTradingEngine {
     stopLossPct?: number;
     trailingStopLossEnabled?: boolean;
     dailyProfitTargetInr?: number;
+    profitLockConfig?: Partial<ProfitLockRuleConfig>;
   }): void {
     if (settings.maxOpenPositions !== undefined) this.maxOpenPositions = settings.maxOpenPositions;
     if (settings.capitalPerTrade !== undefined) this.capitalPerTrade = settings.capitalPerTrade;
     if (settings.targetPct !== undefined) this.targetPct = settings.targetPct;
     if (settings.stopLossPct !== undefined) this.stopLossPct = settings.stopLossPct;
-    if (
+    if (settings.profitLockConfig) {
+      this.profitLockConfig = sanitizeProfitLockConfig({
+        ...this.profitLockConfig,
+        ...settings.profitLockConfig,
+        dailyTargetAmount:
+          settings.profitLockConfig.dailyTargetAmount ??
+          settings.dailyProfitTargetInr ??
+          this.dailyProfitTargetInr,
+      });
+      this.dailyProfitTargetInr = this.profitLockConfig.dailyTargetAmount;
+      if (!this.dailyProfitTargetAchieved) {
+        this.dailyProfitFloorInr = this.dailyProfitTargetInr;
+      } else {
+        this.dailyProfitFloorInr = Math.max(this.dailyProfitFloorInr, this.dailyProfitTargetInr);
+      }
+    } else if (
       settings.dailyProfitTargetInr !== undefined &&
       Number.isFinite(settings.dailyProfitTargetInr) &&
       settings.dailyProfitTargetInr >= 100
     ) {
       this.dailyProfitTargetInr = Math.round(settings.dailyProfitTargetInr);
+      this.profitLockConfig = sanitizeProfitLockConfig({
+        ...this.profitLockConfig,
+        dailyTargetAmount: this.dailyProfitTargetInr,
+      });
       if (!this.dailyProfitTargetAchieved) {
         this.dailyProfitFloorInr = this.dailyProfitTargetInr;
+      } else {
+        this.dailyProfitFloorInr = Math.max(this.dailyProfitFloorInr, this.dailyProfitTargetInr);
       }
     }
     if (

@@ -7,6 +7,7 @@ import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { nifty50SectorOptionsEngine } from './nifty50SectorOptionsEngine';
 import { systemTradingConfigService } from './systemTradingConfigService';
+import { evaluateProfitLockTsl } from './profitLockTslRule';
 import type {
   CombinedPortfolioPnlSummary,
   EnginePnlBreakdownItem,
@@ -63,7 +64,7 @@ class CombinedPnlService {
     const db = getDb();
     const sysCfg = systemTradingConfigService.getConfig();
     const configReadiness = systemTradingConfigService.getConfigReadiness();
-    const dailyProfitTargetInr = Number(sysCfg.daily_profit_target_inr || 2000);
+    const dailyProfitTargetInr = Number(sysCfg.daily_profit_target_inr || 5000);
     const dailyMaxLossInr = Number(sysCfg.daily_max_loss_inr || 1500);
 
     const engines: EnginePnlBreakdownItem[] = [];
@@ -123,22 +124,24 @@ class CombinedPnlService {
         const sessRows = isSubscriber
           ? (db
               .prepare(
-                `SELECT profit_protection_active, protected_min_profit_inr
+                `SELECT profit_protection_active, is_profit_locked, protected_min_profit_inr, active_profit_floor_inr
                  FROM Daily_Trading_Sessions
                  WHERE subscriber_id = ? AND trading_date = ?`
               )
               .all(subId, tradingDate) as any[])
           : (db
               .prepare(
-                `SELECT profit_protection_active, protected_min_profit_inr
+                `SELECT profit_protection_active, is_profit_locked, protected_min_profit_inr, active_profit_floor_inr
                  FROM Daily_Trading_Sessions
                  WHERE trading_date = ?`
               )
               .all(tradingDate) as any[]);
         for (const sr of sessRows) {
-          if (Number(sr.profit_protection_active || 0) === 1) {
+          if (Number(sr.profit_protection_active || 0) === 1 || Number(sr.is_profit_locked || 0) === 1) {
             profitProtectionActive = true;
-            const floor = Number(sr.protected_min_profit_inr || dailyProfitTargetInr);
+            const floor = Number(
+              sr.active_profit_floor_inr ?? sr.protected_min_profit_inr ?? dailyProfitTargetInr
+            );
             protectedFloor = protectedFloor === null ? floor : Math.max(protectedFloor, floor);
           }
         }
@@ -669,15 +672,27 @@ class CombinedPnlService {
     const anyEngineProtection = engines.some((e) => e.profitProtectionActive);
     const combinedTargetReached = peakCombinedPnlInr >= dailyProfitTargetInr;
     const profitProtectionModeActive = anyEngineProtection || (combinedTargetReached && totalOpenPositions > 0);
-    const dynamicCombinedFloor = combinedTargetReached
-      ? round2(
-          Math.max(
-            dailyProfitTargetInr,
-            dailyProfitTargetInr +
-              ((peakCombinedPnlInr - dailyProfitTargetInr) * (sysCfg.daily_profit_lock_protect_pct || 50)) / 100
-          )
-        )
+    const combinedLockEval = combinedTargetReached
+      ? evaluateProfitLockTsl({
+          currentMTM: totalCombinedPnl,
+          state: {
+            isProfitLocked: true,
+            peakMTM: peakCombinedPnlInr,
+            activeProfitFloor: dailyProfitTargetInr,
+            isExiting: false,
+          },
+          config: {
+            dailyTargetAmount: dailyProfitTargetInr,
+            trailingMode: sysCfg.profit_trail_mode || 'STEP_TRAIL',
+            trailStepTriggerInr: sysCfg.trail_step_trigger_inr ?? 1000,
+            trailStepRaiseInr: sysCfg.trail_step_raise_inr ?? 500,
+            trailingBufferInr: sysCfg.trailing_buffer_inr ?? 500,
+            slippageBufferInr: sysCfg.slippage_buffer_inr ?? 50,
+          },
+          hasOpenPositions: totalOpenPositions > 0,
+        })
       : null;
+    const dynamicCombinedFloor = combinedLockEval ? combinedLockEval.activeProfitFloor : null;
 
     return {
       scope: params.scope,

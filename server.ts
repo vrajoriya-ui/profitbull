@@ -2677,14 +2677,29 @@ async function startServer() {
       const session = (req as any).authSession;
       const body = req.body || {};
       const subId = resolveAccountSubscriberId(session);
-      const targetInr = Number(body.dailyProfitTargetInr);
+      const targetInr = Number(body.dailyTargetAmount ?? body.dailyProfitTargetInr);
       const isAdmin = session?.role === 'ADMIN';
+      const trailingMode =
+        body.trailingMode === 'FIXED_BUFFER' || body.profitTrailMode === 'FIXED_BUFFER'
+          ? 'FIXED_BUFFER'
+          : body.trailingMode === 'STEP_TRAIL' || body.profitTrailMode === 'STEP_TRAIL'
+          ? 'STEP_TRAIL'
+          : undefined;
       const result = foTradingEngine.updateDailyProfitTarget({
         targetInr,
         scope: 'SUBSCRIBER',
         subscriberId: subId,
         changedByRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
         changedByIdentifier: session?.mobileNumber || session?.email || subId,
+        trailingMode,
+        trailStepTriggerInr:
+          body.trailStepTriggerInr !== undefined ? Number(body.trailStepTriggerInr) : undefined,
+        trailStepRaiseInr:
+          body.trailStepRaiseInr !== undefined ? Number(body.trailStepRaiseInr) : undefined,
+        trailingBufferInr:
+          body.trailingBufferInr !== undefined ? Number(body.trailingBufferInr) : undefined,
+        slippageBufferInr:
+          body.slippageBufferInr !== undefined ? Number(body.slippageBufferInr) : undefined,
       });
       subscriptionService.logAudit({
         actorEmail: session?.email || session?.mobileNumber || subId,
@@ -2695,6 +2710,7 @@ async function startServer() {
         details: {
           previousTargetInr: result.previousTargetInr,
           updatedTargetInr: result.dailyProfitTargetInr,
+          profitLockConfig: result.profitLockConfig,
           scope: 'SUBSCRIBER',
         },
         ipAddress: req.ip,
@@ -2705,13 +2721,15 @@ async function startServer() {
       res.json({
         success: true,
         dailyProfitTargetInr: result.dailyProfitTargetInr,
+        dailyTargetAmount: result.dailyProfitTargetInr,
+        profitLockConfig: result.profitLockConfig,
         historyEntry: result.historyEntry,
         dashboard,
       });
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Failed to update Daily Profit Target.',
+        error: err?.message || 'Failed to update Daily Target Amount.',
       });
     }
   });
@@ -4703,23 +4721,31 @@ async function startServer() {
   });
 
   // Admin Daily Profit Target Limit Update (Global default applied to all subscribers OR specific subscriber account)
-  app.post('/api/admin/fo/daily-profit-target', (req, res) => {
+  app.post('/api/admin/fo/daily-profit-target', async (req, res) => {
     try {
       const admin = (req as any).authSession;
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({
           success: false,
-          error: 'Only authorized Admin users can update daily profit target limits.',
+          error: 'Only authorized Admin users can update daily target limits.',
         });
       }
       const body = req.body || {};
-      const targetInr = Number(body.dailyProfitTargetInr);
+      const targetInr = Number(body.dailyTargetAmount ?? body.dailyProfitTargetInr);
       const subscriberId =
         typeof body.subscriberId === 'string' && body.subscriberId.trim()
           ? body.subscriberId.trim()
           : null;
       const scope: 'GLOBAL' | 'SUBSCRIBER' = subscriberId ? 'SUBSCRIBER' : 'GLOBAL';
       const applyToAllSubscribers = body.applyToAllSubscribers !== false;
+      const trailingMode =
+        body.trailingMode === 'FIXED_BUFFER' || body.profitTrailMode === 'FIXED_BUFFER'
+          ? 'FIXED_BUFFER'
+          : body.trailingMode === 'STEP_TRAIL' || body.profitTrailMode === 'STEP_TRAIL'
+          ? 'STEP_TRAIL'
+          : undefined;
+      const adminTargetEnforced =
+        body.adminTargetEnforced !== undefined ? Boolean(body.adminTargetEnforced) : undefined;
 
       const result = foTradingEngine.updateDailyProfitTarget({
         targetInr,
@@ -4728,7 +4754,49 @@ async function startServer() {
         applyToAllSubscribers,
         changedByRole: 'ADMIN',
         changedByIdentifier: admin.email || 'Admin',
+        trailingMode,
+        trailStepTriggerInr:
+          body.trailStepTriggerInr !== undefined ? Number(body.trailStepTriggerInr) : undefined,
+        trailStepRaiseInr:
+          body.trailStepRaiseInr !== undefined ? Number(body.trailStepRaiseInr) : undefined,
+        trailingBufferInr:
+          body.trailingBufferInr !== undefined ? Number(body.trailingBufferInr) : undefined,
+        slippageBufferInr:
+          body.slippageBufferInr !== undefined ? Number(body.slippageBufferInr) : undefined,
+        adminTargetEnforced,
       });
+
+      // When Admin updates the Global Daily Target & TSL rule, propagate across all engines and persist to Firestore
+      if (scope === 'GLOBAL') {
+        try {
+          await systemTradingConfigService.saveAndApplyAllPersistent(
+            {
+              daily_profit_target_inr: result.dailyProfitTargetInr,
+              profit_trail_mode: result.profitLockConfig.trailingMode,
+              trail_step_trigger_inr: result.profitLockConfig.trailStepTriggerInr,
+              trail_step_raise_inr: result.profitLockConfig.trailStepRaiseInr,
+              trailing_buffer_inr: result.profitLockConfig.trailingBufferInr,
+              slippage_buffer_inr: result.profitLockConfig.slippageBufferInr,
+              admin_target_enforced: Boolean(result.profitLockConfig.adminEnforced),
+            },
+            admin.email || 'Admin'
+          );
+        } catch {
+          // Ensure local engines stay synced even if Firestore network call has a transient error
+          systemTradingConfigService.saveAndApplyAll(
+            {
+              daily_profit_target_inr: result.dailyProfitTargetInr,
+              profit_trail_mode: result.profitLockConfig.trailingMode,
+              trail_step_trigger_inr: result.profitLockConfig.trailStepTriggerInr,
+              trail_step_raise_inr: result.profitLockConfig.trailStepRaiseInr,
+              trailing_buffer_inr: result.profitLockConfig.trailingBufferInr,
+              slippage_buffer_inr: result.profitLockConfig.slippageBufferInr,
+              admin_target_enforced: Boolean(result.profitLockConfig.adminEnforced),
+            },
+            admin.email || 'Admin'
+          );
+        }
+      }
 
       subscriptionService.logAudit({
         actorEmail: admin.email,
@@ -4740,6 +4808,7 @@ async function startServer() {
           scope,
           previousTargetInr: result.previousTargetInr,
           updatedTargetInr: result.dailyProfitTargetInr,
+          profitLockConfig: result.profitLockConfig,
           applyToAllSubscribers,
           affectedSubscribers: result.affectedSubscribers,
         },
@@ -4751,6 +4820,8 @@ async function startServer() {
       res.json({
         success: true,
         dailyProfitTargetInr: result.dailyProfitTargetInr,
+        dailyTargetAmount: result.dailyProfitTargetInr,
+        profitLockConfig: result.profitLockConfig,
         previousTargetInr: result.previousTargetInr,
         affectedSubscribers: result.affectedSubscribers,
         historyEntry: result.historyEntry,
@@ -4760,7 +4831,7 @@ async function startServer() {
     } catch (err: any) {
       res.status(err?.statusCode || 400).json({
         success: false,
-        error: err?.message || 'Failed to update Daily Profit Target Limit.',
+        error: err?.message || 'Failed to update Daily Target Limit.',
       });
     }
   });

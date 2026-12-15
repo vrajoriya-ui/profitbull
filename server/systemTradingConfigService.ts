@@ -92,9 +92,15 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   max_consecutive_losses: 2,
   cooldown_after_2_losses_min: 60,
   daily_max_loss_inr: 1500,
-  daily_profit_target_inr: 2000,
+  daily_profit_target_inr: 5000,
   daily_profit_lock_trigger_pct: 3.0,
   daily_profit_lock_protect_pct: 50,
+  profit_trail_mode: 'STEP_TRAIL',
+  trail_step_trigger_inr: 1000,
+  trail_step_raise_inr: 500,
+  trailing_buffer_inr: 500,
+  slippage_buffer_inr: 50,
+  admin_target_enforced: false,
   no_recovery_averaging: true,
   drawdown_mode_enabled: false,
   drawdown_trade_count: 5,
@@ -162,7 +168,7 @@ class SystemTradingConfigService {
       lastSyncedAt: this.lastCloudHydratedAt,
       error: this.persistentConfigError,
       configVersion: Number(cfg.version || 1),
-      dailyProfitTargetInr: Number(cfg.daily_profit_target_inr || 2000),
+      dailyProfitTargetInr: Number(cfg.daily_profit_target_inr || 5000),
     };
   }
 
@@ -419,8 +425,8 @@ class SystemTradingConfigService {
       daily_profit_target_inr: clampNum(
         patch.daily_profit_target_inr,
         100,
-        1000000,
-        base.daily_profit_target_inr || 2000,
+        10000000,
+        base.daily_profit_target_inr || 5000,
         true
       ),
       daily_profit_lock_trigger_pct: clampNum(
@@ -435,6 +441,44 @@ class SystemTradingConfigService {
         90,
         base.daily_profit_lock_protect_pct,
         true
+      ),
+      profit_trail_mode:
+        patch.profit_trail_mode === 'FIXED_BUFFER'
+          ? 'FIXED_BUFFER'
+          : patch.profit_trail_mode === 'STEP_TRAIL'
+          ? 'STEP_TRAIL'
+          : base.profit_trail_mode || 'STEP_TRAIL',
+      trail_step_trigger_inr: clampNum(
+        patch.trail_step_trigger_inr,
+        100,
+        500000,
+        base.trail_step_trigger_inr || 1000,
+        true
+      ),
+      trail_step_raise_inr: clampNum(
+        patch.trail_step_raise_inr,
+        50,
+        450000,
+        base.trail_step_raise_inr || 500,
+        true
+      ),
+      trailing_buffer_inr: clampNum(
+        patch.trailing_buffer_inr,
+        50,
+        500000,
+        base.trailing_buffer_inr || 500,
+        true
+      ),
+      slippage_buffer_inr: clampNum(
+        patch.slippage_buffer_inr,
+        0,
+        5000,
+        base.slippage_buffer_inr ?? 50,
+        true
+      ),
+      admin_target_enforced: sanitizeBool(
+        patch.admin_target_enforced,
+        Boolean(base.admin_target_enforced)
       ),
       no_recovery_averaging: sanitizeBool(patch.no_recovery_averaging, base.no_recovery_averaging),
       drawdown_mode_enabled: sanitizeBool(patch.drawdown_mode_enabled, base.drawdown_mode_enabled),
@@ -636,6 +680,16 @@ class SystemTradingConfigService {
       // Non-fatal
     }
 
+    const profitLockSyncPayload = {
+      dailyTargetAmount: effectiveDailyTargetInr,
+      trailingMode: cfg.profit_trail_mode || 'STEP_TRAIL',
+      trailStepTriggerInr: cfg.trail_step_trigger_inr ?? 1000,
+      trailStepRaiseInr: cfg.trail_step_raise_inr ?? 500,
+      trailingBufferInr: cfg.trailing_buffer_inr ?? 500,
+      slippageBufferInr: cfg.slippage_buffer_inr ?? 50,
+      adminEnforced: Boolean(cfg.admin_target_enforced),
+    };
+
     // 2. Sync F&O Trading Engine
     try {
       const effectiveFixedLots =
@@ -653,6 +707,12 @@ class SystemTradingConfigService {
           riskAmountPerTradeInr: cfg.max_risk_per_trade_inr,
           dailyLossLimitInr: cfg.daily_max_loss_inr,
           dailyProfitTargetInr: effectiveDailyTargetInr,
+          profitTrailMode: profitLockSyncPayload.trailingMode,
+          trailStepTriggerInr: profitLockSyncPayload.trailStepTriggerInr,
+          trailStepRaiseInr: profitLockSyncPayload.trailStepRaiseInr,
+          trailingBufferInr: profitLockSyncPayload.trailingBufferInr,
+          slippageBufferInr: profitLockSyncPayload.slippageBufferInr,
+          adminTargetEnforced: profitLockSyncPayload.adminEnforced,
           maxNormalTrades: cfg.max_trades_per_day,
           maxOpenPositions: effectiveMaxConcurrent,
           noRecoveryAveraging: cfg.no_recovery_averaging,
@@ -677,6 +737,7 @@ class SystemTradingConfigService {
         maxOpenPositions: effectiveMaxConcurrent,
         trailingStopLossEnabled: cfg.trailing_sl_enabled,
         dailyProfitTargetInr: effectiveDailyTargetInr,
+        profitLockConfig: profitLockSyncPayload,
       });
     } catch {
       // Non-fatal
@@ -695,7 +756,9 @@ class SystemTradingConfigService {
         },
         actorEmail
       );
-      if (typeof (sensexOptionsEngine as any).setDailyProfitTargetInr === 'function') {
+      if (typeof (sensexOptionsEngine as any).setProfitLockConfig === 'function') {
+        (sensexOptionsEngine as any).setProfitLockConfig(profitLockSyncPayload);
+      } else if (typeof (sensexOptionsEngine as any).setDailyProfitTargetInr === 'function') {
         (sensexOptionsEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
       }
     } catch {
@@ -713,7 +776,9 @@ class SystemTradingConfigService {
         },
         actorEmail
       );
-      if (typeof (highVolumeOptionsEngine as any).setDailyProfitTargetInr === 'function') {
+      if (typeof (highVolumeOptionsEngine as any).setProfitLockConfig === 'function') {
+        (highVolumeOptionsEngine as any).setProfitLockConfig(profitLockSyncPayload);
+      } else if (typeof (highVolumeOptionsEngine as any).setDailyProfitTargetInr === 'function') {
         (highVolumeOptionsEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
       }
     } catch {
@@ -734,7 +799,9 @@ class SystemTradingConfigService {
         },
         actorEmail
       );
-      if (typeof (directionalMomentumEngine as any).setDailyProfitTargetInr === 'function') {
+      if (typeof (directionalMomentumEngine as any).setProfitLockConfig === 'function') {
+        (directionalMomentumEngine as any).setProfitLockConfig(profitLockSyncPayload);
+      } else if (typeof (directionalMomentumEngine as any).setDailyProfitTargetInr === 'function') {
         (directionalMomentumEngine as any).setDailyProfitTargetInr(effectiveDailyTargetInr);
       }
     } catch {

@@ -651,8 +651,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const ipVerified = conn?.staticIpVerificationStatus === 'VERIFIED';
   const todayNetPnl = foOverview?.aggregate?.totalNetPnl ?? 0;
 
-  // Daily Profit Target Limit management state
-  const activeGlobalProfitTarget = cfg?.dailyProfitTargetInr ?? 2000;
+  // Daily Target Amount (₹) & Dynamic TSL Profit-Lock management state
+  const activeGlobalProfitTarget = cfg?.dailyTargetAmount ?? cfg?.dailyProfitTargetInr ?? 5000;
+  const activeGlobalTrailMode: 'STEP_TRAIL' | 'FIXED_BUFFER' =
+    cfg?.profitTrailMode === 'FIXED_BUFFER' ? 'FIXED_BUFFER' : 'STEP_TRAIL';
+  const activeGlobalAdminEnforced = Boolean(cfg?.adminTargetEnforced);
   const targetSubscribersList = useMemo(
     () => (foOverview?.subscribers || []).filter((s) => s.role !== 'ADMIN'),
     [foOverview?.subscribers]
@@ -662,8 +665,80 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const selectedScopeCurrentTarget = useMemo(() => {
     if (targetScopeSubscriberId === 'ALL') return activeGlobalProfitTarget;
     const match = targetSubscribersList.find((s) => s.subscriberId === targetScopeSubscriberId);
-    return match?.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget;
+    return match?.session?.dailyTargetAmount ?? match?.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget;
   }, [targetScopeSubscriberId, targetSubscribersList, activeGlobalProfitTarget]);
+
+  const [adminDailyTargetInput, setAdminDailyTargetInput] = useState<string>(() =>
+    String(activeGlobalProfitTarget)
+  );
+  const [adminTrailModeInput, setAdminTrailModeInput] = useState<'STEP_TRAIL' | 'FIXED_BUFFER'>(
+    activeGlobalTrailMode
+  );
+  const [adminEnforceOverrideInput, setAdminEnforceOverrideInput] = useState<boolean>(
+    activeGlobalAdminEnforced
+  );
+  const [savingAdminDailyTarget, setSavingAdminDailyTarget] = useState<boolean>(false);
+  const [adminTargetFeedback, setAdminTargetFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setAdminDailyTargetInput(String(selectedScopeCurrentTarget));
+  }, [selectedScopeCurrentTarget]);
+
+  useEffect(() => {
+    setAdminTrailModeInput(activeGlobalTrailMode);
+    setAdminEnforceOverrideInput(activeGlobalAdminEnforced);
+  }, [activeGlobalTrailMode, activeGlobalAdminEnforced]);
+
+  const handleSaveAdminDailyTarget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number(adminDailyTargetInput);
+    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 10000000) {
+      setAdminTargetFeedback({
+        type: 'error',
+        text: 'Daily Target Amount must be between ₹100 and ₹1,00,00,000.',
+      });
+      return;
+    }
+    setSavingAdminDailyTarget(true);
+    setAdminTargetFeedback(null);
+    try {
+      const payload: Record<string, any> = {
+        dailyTargetAmount: parsed,
+        dailyProfitTargetInr: parsed,
+        trailingMode: adminTrailModeInput,
+        applyToAllSubscribers: targetScopeSubscriberId === 'ALL',
+      };
+      if (targetScopeSubscriberId === 'ALL') {
+        payload.adminTargetEnforced = adminEnforceOverrideInput;
+      } else {
+        payload.subscriberId = targetScopeSubscriberId;
+      }
+      const res = await authFetch('/api/admin/fo/daily-profit-target', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Failed to save Daily Target Amount.');
+      }
+      setAdminTargetFeedback({
+        type: 'success',
+        text: `Daily Target updated to ₹${Number(json.dailyProfitTargetInr).toLocaleString('en-IN')} (${adminTrailModeInput === 'FIXED_BUFFER' ? 'Fixed-Buffer' : 'Step-Trail'}${targetScopeSubscriberId === 'ALL' && adminEnforceOverrideInput ? ' · Enforced' : ''}).`,
+      });
+      onRefreshMarket(true);
+    } catch (err: any) {
+      setAdminTargetFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to save Daily Target Amount.',
+      });
+    } finally {
+      setSavingAdminDailyTarget(false);
+    }
+  };
 
   const selectedProtectionOverview = useMemo(() => {
     const allMonitorRows = foOverview?.subscribers || [];
@@ -671,20 +746,27 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     if (targetScopeSubscriberId !== 'ALL') {
       const subRow = targetSubscribersList.find((s) => s.subscriberId === targetScopeSubscriberId);
       const sess = subRow?.session;
-      const target = sess?.dailyProfitTargetInr ?? activeGlobalProfitTarget;
+      const target = sess?.dailyTargetAmount ?? sess?.dailyProfitTargetInr ?? activeGlobalProfitTarget;
       const liveNet = sess?.liveNetPnl ?? 0;
       const realizedNet = sess?.finalRealizedNetPnl ?? sess?.realizedNetPnl ?? 0;
       const openPos = subRow?.openPositionsCount ?? sess?.openPositionsCount ?? 0;
-      const achieved = Boolean(sess?.profitTargetAchieved || (target > 0 && liveNet >= target));
+      const achieved = Boolean(
+        sess?.isProfitLocked || sess?.profitTargetAchieved || (target > 0 && liveNet >= target)
+      );
       const trailStatus =
         sess?.trailingSlStatus ?? (achieved ? (openPos > 0 ? 'ACTIVE' : 'COMPLETED') : 'STANDBY');
+      const activeFloor = sess?.activeProfitFloorInr ?? sess?.protectedMinProfitInr ?? target;
+      const peakMtm = sess?.peakMtmInr ?? sess?.trailingPeakNetPnl ?? Math.max(0, liveNet);
       return {
         dailyTarget: target,
         currentNetProfit: liveNet,
+        peakMtm,
         targetAchieved: achieved,
+        isExiting: Boolean(sess?.isExiting),
         trailingSlStatus: trailStatus,
+        trailMode: sess?.profitTrailMode ?? activeGlobalTrailMode,
         maxTrailingPoints: sess?.maxTrailingSlPoints ?? 10,
-        protectedMinProfit: sess?.protectedMinProfitInr ?? target,
+        protectedMinProfit: activeFloor,
         openPositions: openPos,
         finalRealizedNetProfit: realizedNet,
       };
@@ -699,9 +781,13 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     const anyActiveTrailing = allMonitorRows.some((r) => r.session?.trailingSlStatus === 'ACTIVE');
     const anyTriggeredTrailing = allMonitorRows.some((r) => r.session?.trailingSlStatus === 'TRIGGERED');
     const anyCompletedTrailing = allMonitorRows.some((r) => r.session?.trailingSlStatus === 'COMPLETED');
+    const anyExiting = Boolean(
+      adminFoSession?.isExiting || allMonitorRows.some((r) => r.session?.isExiting)
+    );
     const targetAchieved = Boolean(
-      adminFoSession?.profitTargetAchieved ||
-        allMonitorRows.some((r) => r.session?.profitTargetAchieved) ||
+      adminFoSession?.isProfitLocked ||
+        adminFoSession?.profitTargetAchieved ||
+        allMonitorRows.some((r) => r.session?.isProfitLocked || r.session?.profitTargetAchieved) ||
         (activeGlobalProfitTarget > 0 && todayNetPnl >= activeGlobalProfitTarget)
     );
     const trailingSlStatus: 'STANDBY' | 'ACTIVE' | 'TRIGGERED' | 'COMPLETED' = anyActiveTrailing
@@ -711,13 +797,31 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
       : anyCompletedTrailing || (targetAchieved && totalOpen === 0)
       ? 'COMPLETED'
       : adminFoSession?.trailingSlStatus ?? 'STANDBY';
+    const maxFloor = Math.max(
+      activeGlobalProfitTarget,
+      Number(adminFoSession?.activeProfitFloorInr ?? adminFoSession?.protectedMinProfitInr ?? 0),
+      ...allMonitorRows.map((r) =>
+        Number(r.session?.activeProfitFloorInr ?? r.session?.protectedMinProfitInr ?? 0)
+      )
+    );
+    const peakMtm = Math.max(
+      0,
+      todayNetPnl,
+      Number(adminFoSession?.peakMtmInr ?? adminFoSession?.trailingPeakNetPnl ?? 0),
+      ...allMonitorRows.map((r) =>
+        Number(r.session?.peakMtmInr ?? r.session?.trailingPeakNetPnl ?? 0)
+      )
+    );
     return {
       dailyTarget: activeGlobalProfitTarget,
       currentNetProfit: todayNetPnl,
+      peakMtm,
       targetAchieved,
+      isExiting: anyExiting,
       trailingSlStatus,
+      trailMode: adminFoSession?.profitTrailMode ?? activeGlobalTrailMode,
       maxTrailingPoints: adminFoSession?.maxTrailingSlPoints ?? 10,
-      protectedMinProfit: adminFoSession?.protectedMinProfitInr ?? activeGlobalProfitTarget,
+      protectedMinProfit: maxFloor,
       openPositions: totalOpen,
       finalRealizedNetProfit:
         allMonitorRows.length > 0 ? Number(totalRealized.toFixed(2)) : adminFoSession?.realizedNetPnl ?? 0,
@@ -726,6 +830,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     targetScopeSubscriberId,
     targetSubscribersList,
     activeGlobalProfitTarget,
+    activeGlobalTrailMode,
     foOverview,
     scannerState?.algoEngine?.foDashboard?.session,
     activePositions.length,
@@ -1462,48 +1567,115 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
                 {!collapsedCards.riskTarget && (
                   <div className="divide-y divide-slate-800/90">
-                    {/* Account Telemetry Scope Selector */}
-                    <div className="px-5 py-3 bg-[#080E1B] flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <label
-                          htmlFor="admin-profit-target-scope"
-                          className="text-xs font-semibold text-slate-300 whitespace-nowrap"
-                        >
-                          Inspect Account:
-                        </label>
-                        <select
-                          id="admin-profit-target-scope"
-                          value={targetScopeSubscriberId}
-                          onChange={(e) => setTargetScopeSubscriberId(e.target.value)}
-                          className="min-h-[36px] px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs text-slate-100 focus:outline-none focus:border-orange-500"
-                        >
-                          <option value="ALL">
-                            All Accounts (Global Target · ₹{activeGlobalProfitTarget.toLocaleString('en-IN')})
-                          </option>
-                          {targetSubscribersList.map((sub) => (
-                            <option key={sub.subscriberId} value={sub.subscriberId}>
-                              {sub.subscriberName}
-                              {sub.mobileNumber ? ` (${sub.mobileNumber})` : ''} · ₹
-                              {(sub.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget).toLocaleString('en-IN')}
+                    {/* Account Scope Selector + Inline Daily Target Amount (₹) & TSL Control */}
+                    <div className="px-5 py-3 bg-[#080E1B] space-y-2.5">
+                      <form
+                        onSubmit={handleSaveAdminDailyTarget}
+                        className="flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <label
+                            htmlFor="admin-profit-target-scope"
+                            className="text-xs font-semibold text-slate-300 whitespace-nowrap"
+                          >
+                            Account Scope:
+                          </label>
+                          <select
+                            id="admin-profit-target-scope"
+                            value={targetScopeSubscriberId}
+                            onChange={(e) => setTargetScopeSubscriberId(e.target.value)}
+                            className="min-h-[36px] px-3 rounded-lg border border-slate-700 bg-[#0B1221] text-xs text-slate-100 focus:outline-none focus:border-orange-500"
+                          >
+                            <option value="ALL">
+                              All Accounts (Global · ₹{activeGlobalProfitTarget.toLocaleString('en-IN')})
                             </option>
-                          ))}
-                        </select>
-                      </div>
-                      <span className="text-[11px] text-slate-400">
-                        All strategy thresholds &amp; targets are centrally managed in Settings Console.
-                      </span>
+                            {targetSubscribersList.map((sub) => (
+                              <option key={sub.subscriberId} value={sub.subscriberId}>
+                                {sub.subscriberName}
+                                {sub.mobileNumber ? ` (${sub.mobileNumber})` : ''} · ₹
+                                {(sub.session?.dailyProfitTargetInr ?? activeGlobalProfitTarget).toLocaleString('en-IN')}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label
+                            htmlFor="admin-daily-target-amount"
+                            className="text-xs font-medium text-slate-400 whitespace-nowrap"
+                          >
+                            Daily Target Amount (₹):
+                          </label>
+                          <div className="w-32 flex items-center rounded-lg border border-slate-700 bg-[#0B1221] focus-within:border-orange-500 overflow-hidden">
+                            <span className="px-2 text-xs font-semibold text-slate-400">₹</span>
+                            <input
+                              id="admin-daily-target-amount"
+                              type="number"
+                              min={100}
+                              max={10000000}
+                              step={100}
+                              value={adminDailyTargetInput}
+                              onChange={(e) => setAdminDailyTargetInput(e.target.value)}
+                              className="w-full h-9 pr-2 text-xs font-mono font-semibold text-white tabular-nums bg-transparent focus:outline-none"
+                              required
+                            />
+                          </div>
+                          <select
+                            value={adminTrailModeInput}
+                            onChange={(e) =>
+                              setAdminTrailModeInput(
+                                e.target.value === 'FIXED_BUFFER' ? 'FIXED_BUFFER' : 'STEP_TRAIL'
+                              )
+                            }
+                            aria-label="Trailing Profit Mode"
+                            className="h-9 px-2.5 rounded-lg border border-slate-700 bg-[#0B1221] text-xs text-slate-200 focus:outline-none focus:border-orange-500"
+                          >
+                            <option value="STEP_TRAIL">Step-Trail (+₹500 / ₹1k)</option>
+                            <option value="FIXED_BUFFER">Fixed-Buffer (₹500)</option>
+                          </select>
+                          {targetScopeSubscriberId === 'ALL' && (
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none px-1">
+                              <input
+                                type="checkbox"
+                                checked={adminEnforceOverrideInput}
+                                onChange={(e) => setAdminEnforceOverrideInput(e.target.checked)}
+                                className="rounded border-slate-600 accent-orange-500"
+                              />
+                              <span>Enforce Override</span>
+                            </label>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={savingAdminDailyTarget}
+                            className="h-9 px-3.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {savingAdminDailyTarget ? 'Saving...' : 'Save Target'}
+                          </button>
+                        </div>
+                      </form>
+                      {adminTargetFeedback && (
+                        <div
+                          className={`text-[11px] font-medium ${
+                            adminTargetFeedback.type === 'success'
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {adminTargetFeedback.text}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Live Daily Profit Protection Status Grid (8 Core Metrics) */}
+                    {/* Live Daily Profit-Lock & Dynamic TSL Telemetry Grid (8 Core Metrics) */}
                     <div className="px-5 py-4 grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-4 text-xs">
                       <div>
-                        <div className="text-[11px] text-slate-500">Set Target Limit</div>
+                        <div className="text-[11px] text-slate-500">Daily Target Amount (₹)</div>
                         <div className="font-mono font-bold text-white tabular-nums mt-0.5">
                           ₹{selectedProtectionOverview.dailyTarget.toLocaleString('en-IN')}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">Current Net Profit</div>
+                        <div className="text-[11px] text-slate-500">Current Net MTM</div>
                         <div
                           className={`font-mono font-bold tabular-nums mt-0.5 ${
                             selectedProtectionOverview.currentNetProfit >= 0
@@ -1515,10 +1687,25 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">Target Status</div>
+                        <div className="text-[11px] text-slate-500">Peak MTM</div>
+                        <div
+                          className={`font-mono font-bold tabular-nums mt-0.5 ${
+                            selectedProtectionOverview.peakMtm > 0
+                              ? 'text-emerald-400'
+                              : 'text-slate-200'
+                          }`}
+                        >
+                          {formatInr(selectedProtectionOverview.peakMtm, true)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Profit Lock Status</div>
                         <div
                           className={`font-semibold mt-0.5 inline-flex items-center gap-1 ${
-                            selectedProtectionOverview.targetAchieved
+                            selectedProtectionOverview.isExiting ||
+                            selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
+                              ? 'text-amber-400'
+                              : selectedProtectionOverview.targetAchieved
                               ? 'text-emerald-400'
                               : 'text-slate-300'
                           }`}
@@ -1526,41 +1713,34 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                           {selectedProtectionOverview.targetAchieved && (
                             <CheckCircle2 size={13} strokeWidth={PB_ICON_STROKE} />
                           )}
-                          <span>{selectedProtectionOverview.targetAchieved ? 'Achieved · Trailing' : 'Pending'}</span>
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-slate-500">Trailing Stop-Loss</div>
-                        <div
-                          className={`font-semibold mt-0.5 ${
-                            selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
-                              ? 'text-emerald-400'
+                          <span>
+                            {selectedProtectionOverview.isExiting
+                              ? 'Exiting (Square-Off)'
+                              : selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
+                              ? selectedProtectionOverview.protectedMinProfit >
+                                selectedProtectionOverview.dailyTarget
+                                ? 'Locked · Trailing Up'
+                                : 'Profit Locked'
                               : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
-                              ? 'text-amber-400'
+                              ? 'Floor Hit · Exiting'
                               : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
-                              ? 'text-sky-400'
-                              : 'text-slate-300'
-                          }`}
-                        >
-                          {selectedProtectionOverview.trailingSlStatus === 'ACTIVE'
-                            ? 'Active (Profit Lock)'
-                            : selectedProtectionOverview.trailingSlStatus === 'TRIGGERED'
-                            ? 'Triggered · Squaring Off'
-                            : selectedProtectionOverview.trailingSlStatus === 'COMPLETED'
-                            ? 'Completed'
-                            : 'Standby'}
+                              ? 'Locked & Closed'
+                              : 'Standby'}
+                          </span>
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">Max Trailing Step</div>
-                        <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                          {selectedProtectionOverview.maxTrailingPoints} Points
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-slate-500">Mandatory Profit Floor</div>
+                        <div className="text-[11px] text-slate-500">Active Profit Floor (₹)</div>
                         <div className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
                           ₹{selectedProtectionOverview.protectedMinProfit.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Trailing Mode</div>
+                        <div className="font-semibold text-white mt-0.5">
+                          {selectedProtectionOverview.trailMode === 'FIXED_BUFFER'
+                            ? 'Fixed-Buffer'
+                            : 'Step-Trail'}
                         </div>
                       </div>
                       <div>

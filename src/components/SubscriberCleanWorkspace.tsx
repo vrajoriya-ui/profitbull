@@ -305,13 +305,29 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   const isEmergencyStop = Boolean(foConfig?.emergencyStopActive);
   const isScannerOff = foConfig?.scannerEnabled === false;
   const dailyProfitTargetInr =
-    foSession?.dailyProfitTargetInr ?? foConfig?.dailyProfitTargetInr ?? 2000;
+    foSession?.dailyTargetAmount ??
+    foSession?.dailyProfitTargetInr ??
+    foConfig?.dailyTargetAmount ??
+    foConfig?.dailyProfitTargetInr ??
+    5000;
   const isProfitTargetAchieved = Boolean(
-    foSession?.profitTargetAchieved ||
+    foSession?.isProfitLocked ||
+      foSession?.profitTargetAchieved ||
       (dailyProfitTargetInr > 0 && todayPnl >= dailyProfitTargetInr)
   );
   const maxTrailingSlPoints = foSession?.maxTrailingSlPoints ?? 10;
-  const protectedMinProfitInr = foSession?.protectedMinProfitInr ?? dailyProfitTargetInr;
+  const protectedMinProfitInr =
+    foSession?.activeProfitFloorInr ?? foSession?.protectedMinProfitInr ?? dailyProfitTargetInr;
+  const peakMtmInr =
+    foSession?.peakMtmInr ??
+    foSession?.trailingPeakNetPnl ??
+    (isProfitTargetAchieved ? Math.max(todayPnl, dailyProfitTargetInr) : Math.max(0, todayPnl));
+  const profitTrailMode: 'STEP_TRAIL' | 'FIXED_BUFFER' =
+    foSession?.profitTrailMode ?? foConfig?.profitTrailMode ?? 'STEP_TRAIL';
+  const adminTargetEnforced = Boolean(
+    foSession?.adminTargetEnforced ?? foConfig?.adminTargetEnforced
+  );
+  const isExitingProfitFloor = Boolean(foSession?.isExiting);
   const trailingSlStatus =
     foSession?.trailingSlStatus ??
     (isProfitTargetAchieved
@@ -323,14 +339,17 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     foSession?.profitProtectionActive || (isProfitTargetAchieved && activePositions.length > 0)
   );
   const finalRealizedNetPnl = foSession?.finalRealizedNetPnl ?? realizedPnl;
-  const trailingSlStatusLabel =
-    trailingSlStatus === 'ACTIVE'
-      ? 'Active (Trailing)'
-      : trailingSlStatus === 'TRIGGERED'
-      ? 'Triggered · Exiting'
-      : trailingSlStatus === 'COMPLETED'
-      ? 'Completed'
-      : 'Standby';
+  const trailingSlStatusLabel = isExitingProfitFloor
+    ? 'Exiting (Square-Off)'
+    : trailingSlStatus === 'ACTIVE'
+    ? protectedMinProfitInr > dailyProfitTargetInr
+      ? 'Locked · Trailing Up'
+      : 'Profit Locked'
+    : trailingSlStatus === 'TRIGGERED'
+    ? 'Floor Hit · Exiting'
+    : trailingSlStatus === 'COMPLETED'
+    ? 'Locked & Closed'
+    : 'Standby';
   const remainingProfitTargetInr = Math.max(
     0,
     Number((dailyProfitTargetInr - Math.max(0, todayPnl)).toFixed(2))
@@ -343,26 +362,30 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
         )
       : 0;
 
-  // Subscriber editable Daily Profit Target
+  // Subscriber editable Daily Target Amount (₹) & TSL mode
   const [isEditingProfitTarget, setIsEditingProfitTarget] = useState<boolean>(false);
   const [subscriberTargetInput, setSubscriberTargetInput] = useState<string>(() =>
     String(dailyProfitTargetInr)
+  );
+  const [subscriberTrailMode, setSubscriberTrailMode] = useState<'STEP_TRAIL' | 'FIXED_BUFFER'>(
+    profitTrailMode
   );
   const [savingSubscriberTarget, setSavingSubscriberTarget] = useState<boolean>(false);
 
   useEffect(() => {
     if (!isEditingProfitTarget) {
       setSubscriberTargetInput(String(dailyProfitTargetInr));
+      setSubscriberTrailMode(profitTrailMode);
     }
-  }, [dailyProfitTargetInr, isEditingProfitTarget]);
+  }, [dailyProfitTargetInr, profitTrailMode, isEditingProfitTarget]);
 
   const handleSaveSubscriberProfitTarget = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = Number(subscriberTargetInput);
-    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 1000000) {
+    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 10000000) {
       setFeedback({
         type: 'error',
-        text: 'Enter a Daily Profit Target between ₹100 and ₹10,00,000.',
+        text: 'Enter a Daily Target Amount between ₹100 and ₹1,00,00,000.',
       });
       return;
     }
@@ -372,22 +395,26 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
       const res = await authFetch('/api/fo/daily-profit-target', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dailyProfitTargetInr: parsed }),
+        body: JSON.stringify({
+          dailyTargetAmount: parsed,
+          dailyProfitTargetInr: parsed,
+          trailingMode: subscriberTrailMode,
+        }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Unable to update Daily Profit Target.');
+        throw new Error(json?.error || 'Unable to update Daily Target Amount.');
       }
       setIsEditingProfitTarget(false);
       setFeedback({
         type: 'success',
-        text: `Daily Profit Target updated to ₹${Number(json.dailyProfitTargetInr).toLocaleString('en-IN')}.`,
+        text: `Daily Target Amount updated to ₹${Number(json.dailyProfitTargetInr).toLocaleString('en-IN')} (${subscriberTrailMode === 'FIXED_BUFFER' ? 'Fixed-Buffer' : 'Step-Trail'}).`,
       });
       onRefreshMarket(true);
     } catch (err: any) {
       setFeedback({
         type: 'error',
-        text: err?.message || 'Failed to save Daily Profit Target.',
+        text: err?.message || 'Failed to save Daily Target Amount.',
       });
     } finally {
       setSavingSubscriberTarget(false);
@@ -1345,7 +1372,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                   </div>
                 </div>
 
-                {/* Right: Daily Profit Target & Progress */}
+                {/* Right: Daily Target Amount (₹) & Progress */}
                 <div className="lg:col-span-6 space-y-4">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 text-xs">
@@ -1354,22 +1381,23 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                         tone={isProfitTargetAchieved ? 'green' : 'orange'}
                         size="sm"
                       />
-                      <span className="font-medium text-slate-300">Daily Profit Target</span>
+                      <span className="font-medium text-slate-300">Daily Target Amount (₹)</span>
                       <span aria-hidden="true" className="text-slate-700">·</span>
                       <span
                         className={`font-semibold ${
                           isProfitTargetAchieved ? 'text-emerald-400' : 'text-orange-400'
                         }`}
                       >
-                        {isProfitTargetAchieved ? 'Achieved' : 'Pending'}
+                        {isProfitTargetAchieved ? 'Profit Locked' : 'Pending'}
                       </span>
                     </div>
 
-                    {!isEditingProfitTarget && (
+                    {!isEditingProfitTarget && !adminTargetEnforced && (
                       <button
                         type="button"
                         onClick={() => {
                           setSubscriberTargetInput(String(dailyProfitTargetInr));
+                          setSubscriberTrailMode(profitTrailMode);
                           setIsEditingProfitTarget(true);
                         }}
                         className="text-xs font-medium text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer transition-colors"
@@ -1377,6 +1405,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                         <Pencil size={12} strokeWidth={PB_ICON_STROKE} />
                         <span>Edit</span>
                       </button>
+                    )}
+                    {adminTargetEnforced && (
+                      <span className="text-[11px] font-medium text-amber-300">
+                        Admin Enforced
+                      </span>
                     )}
                   </div>
 
@@ -1388,10 +1421,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                           <input
                             type="number"
                             min={100}
-                            max={1000000}
-                            step={50}
+                            max={10000000}
+                            step={100}
                             value={subscriberTargetInput}
                             onChange={(e) => setSubscriberTargetInput(e.target.value)}
+                            aria-label="Daily Target Amount (₹)"
                             className="w-full h-9 pr-3 text-sm font-mono font-semibold text-white tabular-nums bg-transparent focus:outline-none"
                             required
                           />
@@ -1408,27 +1442,54 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                           onClick={() => {
                             setIsEditingProfitTarget(false);
                             setSubscriberTargetInput(String(dailyProfitTargetInr));
+                            setSubscriberTrailMode(profitTrailMode);
                           }}
                           className="h-9 px-3 rounded-lg border border-slate-800 text-slate-400 hover:text-white text-xs cursor-pointer"
                         >
                           Cancel
                         </button>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {[1000, 2000, 3000, 5000].map((preset) => (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {[2000, 3000, 5000, 10000].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setSubscriberTargetInput(String(preset))}
+                              className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums cursor-pointer transition-colors ${
+                                Number(subscriberTargetInput) === preset
+                                  ? 'bg-orange-500 text-slate-950 font-semibold'
+                                  : 'bg-slate-800/70 text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              ₹{preset.toLocaleString('en-IN')}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1 text-[11px]">
                           <button
-                            key={preset}
                             type="button"
-                            onClick={() => setSubscriberTargetInput(String(preset))}
-                            className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums cursor-pointer transition-colors ${
-                              Number(subscriberTargetInput) === preset
-                                ? 'bg-orange-500 text-slate-950 font-semibold'
-                                : 'bg-slate-800/70 text-slate-300 hover:text-white'
+                            onClick={() => setSubscriberTrailMode('STEP_TRAIL')}
+                            className={`px-2 py-1 rounded cursor-pointer transition-colors ${
+                              subscriberTrailMode === 'STEP_TRAIL'
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                                : 'bg-slate-800/70 text-slate-400 hover:text-white'
                             }`}
                           >
-                            ₹{preset.toLocaleString('en-IN')}
+                            Step-Trail
                           </button>
-                        ))}
+                          <button
+                            type="button"
+                            onClick={() => setSubscriberTrailMode('FIXED_BUFFER')}
+                            className={`px-2 py-1 rounded cursor-pointer transition-colors ${
+                              subscriberTrailMode === 'FIXED_BUFFER'
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                                : 'bg-slate-800/70 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Fixed-Buffer
+                          </button>
+                        </div>
                       </div>
                     </form>
                   ) : (
@@ -1483,31 +1544,19 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </div>
               </div>
 
-              {/* Compact Daily Profit Protection & Trailing Stop-Loss Strip */}
+              {/* Compact Daily Profit-Lock & Dynamic Trailing Stop-Loss Strip */}
               <div className="mt-5 pt-4 border-t border-slate-800/70 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-x-5 gap-y-3 text-xs">
-                <div>
-                  <div className="text-[11px] text-slate-500">Target Status</div>
-                  <div
-                    className={`font-semibold mt-0.5 ${
-                      isProfitTargetAchieved ? 'text-emerald-400' : 'text-slate-200'
-                    }`}
-                  >
-                    {isProfitTargetAchieved ? 'Achieved' : 'Pending'}
-                  </div>
-                </div>
                 <div>
                   <div className="text-[11px] text-slate-500 flex items-center gap-1">
                     <ShieldAlert size={11} strokeWidth={PB_ICON_STROKE} className="text-slate-400" />
-                    <span>Trailing SL Status</span>
+                    <span>Profit Lock Status</span>
                   </div>
                   <div
                     className={`font-semibold mt-0.5 ${
-                      trailingSlStatus === 'ACTIVE'
-                        ? 'text-emerald-400'
-                        : trailingSlStatus === 'TRIGGERED'
+                      isExitingProfitFloor || trailingSlStatus === 'TRIGGERED'
                         ? 'text-amber-400'
-                        : trailingSlStatus === 'COMPLETED'
-                        ? 'text-sky-400'
+                        : isProfitTargetAchieved
+                        ? 'text-emerald-400'
                         : 'text-slate-300'
                     }`}
                   >
@@ -1515,15 +1564,25 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Max Trailing Distance</div>
-                  <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                    {maxTrailingSlPoints} Points
+                  <div className="text-[11px] text-slate-500">Peak MTM</div>
+                  <div
+                    className={`font-mono font-semibold tabular-nums mt-0.5 ${
+                      peakMtmInr > 0 ? 'text-emerald-400' : 'text-slate-200'
+                    }`}
+                  >
+                    {fmtInr(peakMtmInr, true)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Protected Min Profit</div>
+                  <div className="text-[11px] text-slate-500">Active Profit Floor (₹)</div>
                   <div className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
                     ₹{protectedMinProfitInr.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-500">Trailing Mode</div>
+                  <div className="font-semibold text-slate-200 mt-0.5">
+                    {profitTrailMode === 'FIXED_BUFFER' ? 'Fixed-Buffer' : 'Step-Trail'}
                   </div>
                 </div>
                 <div>
