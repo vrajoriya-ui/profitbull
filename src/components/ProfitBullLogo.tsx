@@ -7,7 +7,8 @@ interface ProfitBullLogoProps {
   className?: string;
 }
 
-export const PROFIT_BULL_LOGO_SRC = '/assets/aistudio/IMG_4194_5edf6b2f.jpeg';
+export const PROFIT_BULL_LOGO_SRC =
+  '/assets/aistudio/watermarked_img_6900054152650388836_04e82bb0.png';
 
 const SIZE_MAP = {
   xs: { box: 30, title: 'text-sm', sub: 'text-[10px]', radius: 'rounded-lg' },

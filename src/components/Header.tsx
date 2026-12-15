@@ -69,7 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
           className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer hover:text-orange-400 transition-colors duration-150 inline-flex items-center gap-2"
         >
           <img
-            src="/assets/aistudio/IMG_4194_5edf6b2f.jpeg"
+            src="/assets/aistudio/watermarked_img_6900054152650388836_04e82bb0.png"
             alt="Profit Bull"
             className="w-6 h-6 rounded-md border border-amber-500/40 object-cover"
           />

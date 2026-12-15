@@ -62,6 +62,7 @@
         "max_consecutive_losses": { "type": "number" },
         "cooldown_after_2_losses_min": { "type": "number" },
         "daily_max_loss_inr": { "type": "number" },
+        "daily_profit_target_inr": { "type": "number", "description": "Daily Set Target Limit in INR (100..1000000) that activates Profit-Protection Trailing Mode" },
         "daily_profit_lock_trigger_pct": { "type": "number" },
         "daily_profit_lock_protect_pct": { "type": "number" },
         "no_recovery_averaging": { "type": "boolean" },
