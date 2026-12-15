@@ -40,25 +40,6 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[ErrorBoundary]', this.props.sectionTitle || 'App', error, info.componentStack);
-    if (!this.props.compact && typeof window !== 'undefined') {
-      const msg = String(error?.message || '');
-      const isStaleBundleMismatch =
-        /Invalid hook call|Cannot read properties of null \(reading 'use|Failed to fetch dynamically imported module|Importing a module script failed/i.test(
-          msg
-        );
-      if (isStaleBundleMismatch) {
-        const key = 'profitbull_stale_bundle_reload_ts';
-        try {
-          const lastReload = Number(window.sessionStorage.getItem(key) || '0');
-          if (!Number.isFinite(lastReload) || Date.now() - lastReload > 15000) {
-            window.sessionStorage.setItem(key, String(Date.now()));
-            window.location.reload();
-          }
-        } catch {
-          // ignore storage errors
-        }
-      }
-    }
   }
 
   handleRecover = (): void => {

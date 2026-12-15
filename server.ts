@@ -6839,19 +6839,7 @@ async function startServer() {
       next();
     });
 
-    // Prevent browsers from mixing a cached /src/main.tsx (pointing to an older ?v= React chunk)
-    // with freshly loaded /src/* modules across dev restarts when HMR is disabled.
     app.use((req, res, next) => {
-      const reqPath = req.path || '';
-      if (
-        reqPath === '/' ||
-        reqPath === '/index.html' ||
-        reqPath.startsWith('/src/')
-      ) {
-        delete req.headers['if-none-match'];
-        delete req.headers['if-modified-since'];
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      }
       viteReadyPromise
         .then((vite) => vite.middlewares(req, res, next))
         .catch((err) => next(err));
