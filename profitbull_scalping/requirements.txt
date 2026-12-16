@@ -1,0 +1,4 @@
+# Profitbull Scalping Module — Cloud Run Python Runtime Dependencies
+google-cloud-firestore>=2.16.0,<3.0.0
+smartapi-python>=1.4.8,<2.0.0
+pyotp>=2.9.0,<3.0.0

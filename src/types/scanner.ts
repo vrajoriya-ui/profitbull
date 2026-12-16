@@ -973,13 +973,6 @@ export interface FOStrategyConfig {
   targetPct: number;
   dailyLossLimitInr: number;
   dailyProfitTargetInr: number;
-  dailyTargetAmount?: number;
-  profitTrailMode?: 'STEP_TRAIL' | 'FIXED_BUFFER';
-  trailStepTriggerInr?: number;
-  trailStepRaiseInr?: number;
-  trailingBufferInr?: number;
-  slippageBufferInr?: number;
-  adminTargetEnforced?: boolean;
   maxNormalTrades: number;
   maxRecoveryTrades: number;
   noRecoveryAveraging: boolean;
@@ -1260,7 +1253,6 @@ export interface DailyTradingSessionSummary {
   liveNetPnl: number;
   dailyLossLimitInr: number;
   dailyProfitTargetInr: number;
-  dailyTargetAmount?: number;
   profitTargetAchieved: boolean;
   profitTargetAchievedAt: string | null;
   actualProfitAchieved: number | null;
@@ -1272,16 +1264,6 @@ export interface DailyTradingSessionSummary {
   protectedMinProfitInr: number;
   trailingPeakNetPnl: number | null;
   trailingTriggeredAt: string | null;
-  isProfitLocked?: boolean;
-  peakMtmInr?: number | null;
-  activeProfitFloorInr?: number;
-  isExiting?: boolean;
-  profitTrailMode?: 'STEP_TRAIL' | 'FIXED_BUFFER';
-  trailStepTriggerInr?: number;
-  trailStepRaiseInr?: number;
-  trailingBufferInr?: number;
-  slippageBufferInr?: number;
-  adminTargetEnforced?: boolean;
   openPositionsCount: number;
   finalRealizedNetPnl: number;
   tradingLocked: boolean;
@@ -2815,15 +2797,8 @@ export interface SystemTradingConfig {
   max_consecutive_losses: number;
   cooldown_after_2_losses_min: number;
   daily_max_loss_inr: number;
-  daily_profit_target_inr: number;
   daily_profit_lock_trigger_pct: number;
   daily_profit_lock_protect_pct: number;
-  profit_trail_mode?: 'STEP_TRAIL' | 'FIXED_BUFFER';
-  trail_step_trigger_inr?: number;
-  trail_step_raise_inr?: number;
-  trailing_buffer_inr?: number;
-  slippage_buffer_inr?: number;
-  admin_target_enforced?: boolean;
   no_recovery_averaging: boolean;
   drawdown_mode_enabled: boolean;
   drawdown_trade_count: number;
@@ -2840,59 +2815,6 @@ export interface SystemTradingConfig {
   // Audit metadata (persisted in backend DB — survives admin logout)
   version: number;
   updatedBy: string;
-  updatedAt: string;
-}
-
-export interface CentralizedConfigReadiness {
-  ready: boolean;
-  failClosedBlocked: boolean;
-  source: 'FIRESTORE_SYNCED' | 'FAIL_CLOSED_UNLOADED';
-  lastSyncedAt: string | null;
-  error: string | null;
-  configVersion: number;
-  dailyProfitTargetInr: number;
-}
-
-export interface EnginePnlBreakdownItem {
-  engineId:
-    | 'fo_daily'
-    | 'precision'
-    | 'algo_core'
-    | 'sensex'
-    | 'directional_momentum'
-    | 'high_volume'
-    | 'nifty50_sector';
-  engineName: string;
-  shortLabel: string;
-  isActive: boolean;
-  executionMode: 'PAPER' | 'LIVE' | 'MIXED';
-  openPositionsCount: number;
-  closedTradesCount: number;
-  realizedPnl: number;
-  unrealizedPnl: number;
-  netPnl: number;
-  profitProtectionActive: boolean;
-  protectedFloorInr: number | null;
-  statusNote: string;
-}
-
-export interface CombinedPortfolioPnlSummary {
-  scope: 'ADMIN_ALL' | 'SUBSCRIBER';
-  tradingDate: string;
-  totalRealizedPnl: number;
-  totalUnrealizedPnl: number;
-  totalCombinedPnl: number;
-  totalOpenPositions: number;
-  totalClosedTrades: number;
-  activeEnginesCount: number;
-  inactiveEnginesCount: number;
-  dailyProfitTargetInr: number;
-  dailyMaxLossInr: number;
-  profitProtectionModeActive: boolean;
-  profitProtectionFloorInr: number | null;
-  peakCombinedPnlInr: number;
-  configReadiness: CentralizedConfigReadiness;
-  engines: EnginePnlBreakdownItem[];
   updatedAt: string;
 }
 
@@ -3280,3 +3202,8 @@ export interface PersistentSubscriberRecord {
   days_remaining: number;
   updated_at: string;
 }
+
+
+
+
+

@@ -62,7 +62,6 @@
         "max_consecutive_losses": { "type": "number" },
         "cooldown_after_2_losses_min": { "type": "number" },
         "daily_max_loss_inr": { "type": "number" },
-        "daily_profit_target_inr": { "type": "number", "description": "Daily Set Target Limit in INR (100..1000000) that activates Profit-Protection Trailing Mode" },
         "daily_profit_lock_trigger_pct": { "type": "number" },
         "daily_profit_lock_protect_pct": { "type": "number" },
         "no_recovery_averaging": { "type": "boolean" },
@@ -207,6 +206,52 @@
         "updatedAt",
         "firestoreUpdatedAt"
       ]
+    },
+    "ScalpingDailyState": {
+      "title": "Scalping Daily Circuit Breaker State",
+      "description": "Persistent per-user daily risk & circuit breaker state for the Profitbull Scalping Module (2-loss 30m cooldown, 3-loss daily lock, -2.5% max drawdown, +4.0% profit ratchet).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tradeDate": { "type": "string", "maxLength": 10, "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" },
+        "dailyStartingCapital": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "unrealizedPnl": { "type": "number" },
+        "intradayPeakPnl": { "type": "number" },
+        "consecutiveLosses": { "type": "number" },
+        "totalTrades": { "type": "number" },
+        "winningTrades": { "type": "number" },
+        "losingTrades": { "type": "number" },
+        "activePositions": { "type": "number" },
+        "cooldownUntilIso": { "type": "string", "maxLength": 64 },
+        "circuitBreakerLocked": { "type": "boolean" },
+        "lockReason": { "type": "string", "maxLength": 128 },
+        "profitRatchetArmed": { "type": "boolean" },
+        "profitRatchetFloorInr": { "type": "number" },
+        "createdAtIso": { "type": "string", "maxLength": 64 },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "tradeDate",
+        "dailyStartingCapital",
+        "realizedPnl",
+        "unrealizedPnl",
+        "intradayPeakPnl",
+        "consecutiveLosses",
+        "totalTrades",
+        "winningTrades",
+        "losingTrades",
+        "activePositions",
+        "circuitBreakerLocked",
+        "profitRatchetArmed",
+        "createdAtIso",
+        "updatedAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -221,6 +266,10 @@
     "/subscribers/{subscriberId}": {
       "schema": { "$ref": "#/entities/SubscriberRecord" },
       "description": "Dedicated persistent collection storing all ProfitBull subscriber records (PII isolated strictly to verified Administrators)."
+    },
+    "/users/{userId}/scalping_state/{tradeDate}": {
+      "schema": { "$ref": "#/entities/ScalpingDailyState" },
+      "description": "Persistent daily capital protection & circuit breaker state per user for the Profitbull Scalping Module."
     }
   }
 }
