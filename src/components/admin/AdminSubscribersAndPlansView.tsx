@@ -4,10 +4,12 @@ import {
   CircleUser,
   ClipboardCheck,
   CreditCard,
+  Globe2,
   History,
   LogOut,
   Plus,
   Search,
+  Target,
   UserCheck,
   UserX,
   XCircle,
@@ -26,6 +28,10 @@ import {
   formatDateTimeShort,
   formatInrCompact,
 } from './AdminConsoleShared';
+import {
+  AdminProfitLockOverrideModal,
+  AdminProfitLockTargetSubscriber,
+} from './AdminProfitLockOverrideModal';
 
 interface AdminSubscribersAndPlansViewProps {
   section: 'subscribers' | 'approvals' | 'plans';
@@ -56,6 +62,24 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   const [newMobile, setNewMobile] = useState('');
   const [newPlan, setNewPlan] = useState<SubscriptionPlanCode>('MONTHLY');
   const [addingSub, setAddingSub] = useState(false);
+
+  // Profit Lock & Dynamic TSL Override / Global Defaults Modal state
+  const [profitLockModalOpen, setProfitLockModalOpen] = useState(false);
+  const [profitLockModalMode, setProfitLockModalMode] = useState<'SUBSCRIBER' | 'GLOBAL'>('GLOBAL');
+  const [profitLockTargetSub, setProfitLockTargetSub] =
+    useState<AdminProfitLockTargetSubscriber | null>(null);
+
+  const openGlobalProfitLockModal = () => {
+    setProfitLockTargetSub(null);
+    setProfitLockModalMode('GLOBAL');
+    setProfitLockModalOpen(true);
+  };
+
+  const openSubscriberProfitLockModal = (subscriberId: string, label: string) => {
+    setProfitLockTargetSub({ subscriberId, label });
+    setProfitLockModalMode('SUBSCRIBER');
+    setProfitLockModalOpen(true);
+  };
 
   // Approval plan selector map
   const [reqPlanMap, setReqPlanMap] = useState<Record<string, SubscriptionPlanCode>>({});
@@ -341,14 +365,24 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowAddForm((v) => !v)}
-              className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-            >
-              <Plus size={14} />
-              <span>{showAddForm ? 'Close Form' : 'Add Subscriber'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={openGlobalProfitLockModal}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <Globe2 size={14} className="text-emerald-400" />
+                <span>Global Target Defaults</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddForm((v) => !v)}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <Plus size={14} />
+                <span>{showAddForm ? 'Close Form' : 'Add Subscriber'}</span>
+              </button>
+            </div>
           </div>
 
           {showAddForm && (
@@ -526,6 +560,17 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openSubscriberProfitLockModal(rec.subscriberId || rec.id, label)
+                              }
+                              title="Configure subscriber Daily Profit Target, TSL & Admin Override"
+                              className="px-2.5 py-1 rounded border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <Target size={12} />
+                              <span>Target / TSL</span>
+                            </button>
                             {rec.subscriberId && (
                               <button
                                 type="button"
@@ -576,6 +621,14 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
             </table>
           </div>
         </div>
+
+        <AdminProfitLockOverrideModal
+          isOpen={profitLockModalOpen}
+          initialMode={profitLockModalMode}
+          subscriber={profitLockTargetSub}
+          onClose={() => setProfitLockModalOpen(false)}
+          onNotify={onNotify}
+        />
       </div>
     );
   }

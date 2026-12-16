@@ -610,5 +610,316 @@ service cloud.firestore {
         isAdmin();
       allow delete: if false;
     }
+
+    // =========================================================================
+    // Daily Minimum Profit Lock-In & Dynamic Trailing Stop-Loss (TSL) Rules
+    // =========================================================================
+
+    function isValidProfitLockTrailingMode(mode) {
+      return mode is string && mode.size() <= 16 && (mode == 'STEP' || mode == 'FIXED_BUFFER');
+    }
+
+    function allowedGlobalTradingRulesKeys() {
+      return [
+        'configKey',
+        'defaultDailyTargetAmount',
+        'defaultSlippageBuffer',
+        'defaultTrailingMode',
+        'defaultStepTriggerIncrement',
+        'defaultStepFloorIncrement',
+        'defaultTrailingBuffer',
+        'updatedBy',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function mutableGlobalTradingRulesKeys() {
+      return [
+        'defaultDailyTargetAmount',
+        'defaultSlippageBuffer',
+        'defaultTrailingMode',
+        'defaultStepTriggerIncrement',
+        'defaultStepFloorIncrement',
+        'defaultTrailingBuffer',
+        'updatedBy',
+        'updatedAt'
+      ];
+    }
+
+    function isValidGlobalTradingRules(data) {
+      return data.keys().hasAll(allowedGlobalTradingRulesKeys()) &&
+        data.keys().hasOnly(allowedGlobalTradingRulesKeys()) &&
+        data.configKey is string && data.configKey == 'globalTradingRules' && data.configKey.size() <= 64 &&
+        data.defaultDailyTargetAmount is number && data.defaultDailyTargetAmount >= 100 && data.defaultDailyTargetAmount <= 10000000 &&
+        data.defaultSlippageBuffer is number && data.defaultSlippageBuffer >= 0 && data.defaultSlippageBuffer <= 50000 &&
+        isValidProfitLockTrailingMode(data.defaultTrailingMode) &&
+        data.defaultStepTriggerIncrement is number && data.defaultStepTriggerIncrement >= 50 && data.defaultStepTriggerIncrement <= 500000 &&
+        data.defaultStepFloorIncrement is number && data.defaultStepFloorIncrement >= 50 && data.defaultStepFloorIncrement <= 500000 &&
+        data.defaultTrailingBuffer is number && data.defaultTrailingBuffer >= 50 && data.defaultTrailingBuffer <= 500000 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function requiredSubscriberTradingConfigKeys() {
+      return [
+        'userId',
+        'dailyTargetAmount',
+        'slippageBuffer',
+        'trailingMode',
+        'stepTriggerIncrement',
+        'stepFloorIncrement',
+        'trailingBuffer',
+        'adminEnforcedTarget',
+        'updatedBy',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function allowedSubscriberTradingConfigKeys() {
+      return [
+        'userId',
+        'dailyTargetAmount',
+        'slippageBuffer',
+        'trailingMode',
+        'stepTriggerIncrement',
+        'stepFloorIncrement',
+        'trailingBuffer',
+        'adminEnforcedTarget',
+        'adminOverrideTargetAmount',
+        'updatedBy',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function adminMutableSubscriberTradingConfigKeys() {
+      return [
+        'dailyTargetAmount',
+        'slippageBuffer',
+        'trailingMode',
+        'stepTriggerIncrement',
+        'stepFloorIncrement',
+        'trailingBuffer',
+        'adminEnforcedTarget',
+        'adminOverrideTargetAmount',
+        'updatedBy',
+        'updatedAt'
+      ];
+    }
+
+    function ownerMutableSubscriberTradingConfigKeys() {
+      return [
+        'dailyTargetAmount',
+        'slippageBuffer',
+        'trailingMode',
+        'stepTriggerIncrement',
+        'stepFloorIncrement',
+        'trailingBuffer',
+        'updatedBy',
+        'updatedAt'
+      ];
+    }
+
+    function ownerEnforcedMutableSubscriberTradingConfigKeys() {
+      return [
+        'slippageBuffer',
+        'trailingMode',
+        'stepTriggerIncrement',
+        'stepFloorIncrement',
+        'trailingBuffer',
+        'updatedBy',
+        'updatedAt'
+      ];
+    }
+
+    function isValidSubscriberTradingConfig(data, userId) {
+      return data.keys().hasAll(requiredSubscriberTradingConfigKeys()) &&
+        data.keys().hasOnly(allowedSubscriberTradingConfigKeys()) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        data.dailyTargetAmount is number && data.dailyTargetAmount >= 100 && data.dailyTargetAmount <= 10000000 &&
+        data.slippageBuffer is number && data.slippageBuffer >= 0 && data.slippageBuffer <= 50000 &&
+        isValidProfitLockTrailingMode(data.trailingMode) &&
+        data.stepTriggerIncrement is number && data.stepTriggerIncrement >= 50 && data.stepTriggerIncrement <= 500000 &&
+        data.stepFloorIncrement is number && data.stepFloorIncrement >= 50 && data.stepFloorIncrement <= 500000 &&
+        data.trailingBuffer is number && data.trailingBuffer >= 50 && data.trailingBuffer <= 500000 &&
+        data.adminEnforcedTarget is bool &&
+        (!('adminOverrideTargetAmount' in data) || data.adminOverrideTargetAmount == null || (data.adminOverrideTargetAmount is number && data.adminOverrideTargetAmount >= 100 && data.adminOverrideTargetAmount <= 10000000)) &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function requiredIntradayProfitStateKeys() {
+      return [
+        'userId',
+        'tradingDate',
+        'isProfitLocked',
+        'peakMTM',
+        'sessionLockedOut',
+        'lastNetMTM',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function allowedIntradayProfitStateKeys() {
+      return [
+        'userId',
+        'tradingDate',
+        'isProfitLocked',
+        'peakMTM',
+        'activeProfitFloor',
+        'sessionLockedOut',
+        'lastNetMTM',
+        'lockedAt',
+        'floorBreachedAt',
+        'breachReason',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function mutableIntradayProfitStateKeys() {
+      return [
+        'isProfitLocked',
+        'peakMTM',
+        'activeProfitFloor',
+        'sessionLockedOut',
+        'lastNetMTM',
+        'lockedAt',
+        'floorBreachedAt',
+        'breachReason',
+        'updatedAt'
+      ];
+    }
+
+    function isValidIntradayProfitState(data, userId, tradeDate) {
+      return data.keys().hasAll(requiredIntradayProfitStateKeys()) &&
+        data.keys().hasOnly(allowedIntradayProfitStateKeys()) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        isValidTradeDate(data.tradingDate) &&
+        data.tradingDate == tradeDate &&
+        data.isProfitLocked is bool &&
+        data.peakMTM is number &&
+        (!('activeProfitFloor' in data) || data.activeProfitFloor == null || data.activeProfitFloor is number) &&
+        data.sessionLockedOut is bool &&
+        data.lastNetMTM is number &&
+        (!('lockedAt' in data) || isOptionalString(data.lockedAt, 64)) &&
+        (!('floorBreachedAt' in data) || isOptionalString(data.floorBreachedAt, 64)) &&
+        (!('breachReason' in data) || isOptionalString(data.breachReason, 240)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Platform-Wide Default Profit Lock & TSL Rules (Non-PII defaults; Admin write only)
+    match /adminConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'globalTradingRules';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(configId) &&
+        configId == 'globalTradingRules' &&
+        isValidGlobalTradingRules(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(configId) &&
+        configId == 'globalTradingRules' &&
+        isValidGlobalTradingRules(incoming()) &&
+        incoming().configKey == existing().configKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableGlobalTradingRulesKeys()) &&
+        isAdmin();
+      allow delete: if false;
+    }
+
+    // Per-Subscriber Profit Lock & TSL Configuration (with Admin Override enforcement)
+    match /users/{userId}/tradingConfig/{configId} {
+      allow get: if isValidId(userId) &&
+        isValidId(configId) &&
+        configId == 'default' &&
+        ((isVerifiedEmail() && request.auth.uid == userId) || isAdmin());
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(configId) &&
+        configId == 'default' &&
+        isValidSubscriberTradingConfig(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isVerifiedEmail() &&
+            request.auth.uid == userId &&
+            incoming().adminEnforcedTarget == false &&
+            (!('adminOverrideTargetAmount' in incoming()) || incoming().adminOverrideTargetAmount == null)
+          )
+        );
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(configId) &&
+        configId == 'default' &&
+        isValidSubscriberTradingConfig(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(adminMutableSubscriberTradingConfigKeys()) &&
+            isAdmin()
+          ) ||
+          (
+            isVerifiedEmail() &&
+            request.auth.uid == userId &&
+            incoming().adminEnforcedTarget == existing().adminEnforcedTarget &&
+            incoming().get('adminOverrideTargetAmount', null) == existing().get('adminOverrideTargetAmount', null) &&
+            (
+              (
+                existing().adminEnforcedTarget == false &&
+                incoming().diff(existing()).affectedKeys().hasOnly(ownerMutableSubscriberTradingConfigKeys())
+              ) ||
+              (
+                existing().adminEnforcedTarget == true &&
+                incoming().dailyTargetAmount == existing().dailyTargetAmount &&
+                incoming().diff(existing()).affectedKeys().hasOnly(ownerEnforcedMutableSubscriberTradingConfigKeys())
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Per-Subscriber Intraday Profit Lock State (Server/Admin write only to prevent lockout tampering)
+    match /users/{userId}/intradayProfitState/{tradeDate} {
+      allow get: if isValidId(userId) &&
+        isValidTradeDate(tradeDate) &&
+        ((isVerifiedEmail() && request.auth.uid == userId) || isAdmin());
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidTradeDate(tradeDate) &&
+        isValidIntradayProfitState(incoming(), userId, tradeDate) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidTradeDate(tradeDate) &&
+        isValidIntradayProfitState(incoming(), userId, tradeDate) &&
+        incoming().userId == existing().userId &&
+        incoming().tradingDate == existing().tradingDate &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableIntradayProfitStateKeys()) &&
+        isAdmin();
+      allow delete: if false;
+    }
   }
 }

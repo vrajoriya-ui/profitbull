@@ -30,6 +30,7 @@ import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
 import { combinedPnlService } from './server/combinedPnlService.ts';
+import { profitLockMtmEngine } from './server/profitLockMtmEngine.ts';
 import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
 import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
 import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
@@ -2672,6 +2673,99 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // SUBSCRIBER DAILY PROFIT LOCK-IN & DYNAMIC TSL CONFIG ENDPOINTS
+  // ============================================================================
+  app.get('/api/profit-lock/config', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const subId = resolveAccountSubscriberId(session);
+      const userConfig = profitLockMtmEngine.getSubscriberConfig(subId);
+      const globalConfig = profitLockMtmEngine.getGlobalRules();
+      const effective = profitLockMtmEngine.getEffectiveParameters(subId);
+      const intradayState = profitLockMtmEngine.getOrInitIntradayState(subId);
+      res.json({
+        success: true,
+        userConfig,
+        globalConfig,
+        effective,
+        intradayState,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Daily Profit Lock configuration.',
+      });
+    }
+  });
+
+  app.post('/api/profit-lock/config', (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body || {};
+      const subId = resolveAccountSubscriberId(session);
+      const isAdmin = session?.role === 'ADMIN';
+      const saved = profitLockMtmEngine.updateSubscriberConfig({
+        userId: subId,
+        patch: {
+          dailyTargetAmount:
+            body.dailyTargetAmount !== undefined ? Number(body.dailyTargetAmount) : undefined,
+          slippageBuffer:
+            body.slippageBuffer !== undefined ? Number(body.slippageBuffer) : undefined,
+          trailingMode: body.trailingMode,
+          stepTriggerIncrement:
+            body.stepTriggerIncrement !== undefined ? Number(body.stepTriggerIncrement) : undefined,
+          stepFloorIncrement:
+            body.stepFloorIncrement !== undefined ? Number(body.stepFloorIncrement) : undefined,
+          trailingBuffer:
+            body.trailingBuffer !== undefined ? Number(body.trailingBuffer) : undefined,
+        },
+        actorRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
+        actorEmail: session?.email || session?.mobileNumber || subId,
+      });
+
+      const effective = profitLockMtmEngine.getEffectiveParameters(subId);
+      // Keep legacy FO_Strategy_Config target column synchronized
+      try {
+        foTradingEngine.updateDailyProfitTarget({
+          targetInr: effective.effectiveDailyTarget,
+          scope: 'SUBSCRIBER',
+          subscriberId: subId,
+          changedByRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
+          changedByIdentifier: session?.mobileNumber || session?.email || subId,
+        });
+      } catch {
+        // Non-fatal legacy sync
+      }
+
+      subscriptionService.logAudit({
+        actorEmail: session?.email || session?.mobileNumber || subId,
+        actorRole: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
+        action: 'PROFIT_LOCK_TSL_CONFIG_UPDATED',
+        entityType: 'Subscriber_Profit_Lock_Config',
+        entityId: subId,
+        details: { saved, effective },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        userConfig: saved,
+        globalConfig: profitLockMtmEngine.getGlobalRules(),
+        effective,
+        intradayState: profitLockMtmEngine.getOrInitIntradayState(subId),
+      });
+    } catch (err: any) {
+      const status = String(err?.message || '').toLowerCase().includes('managed by admin')
+        ? 403
+        : err?.statusCode || 400;
+      res.status(status).json({
+        success: false,
+        error: err?.message || 'Failed to update Daily Profit Lock configuration.',
+      });
+    }
+  });
+
   app.post('/api/fo/daily-profit-target', (req, res) => {
     try {
       const session = (req as any).authSession;
@@ -4716,6 +4810,174 @@ async function startServer() {
         success: false,
         errorCode: err?.errorCode,
         error: err?.message || 'Failed to update Drawdown Trade Settings.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // ADMIN GLOBAL & PER-SUBSCRIBER PROFIT LOCK-IN & TSL OVERRIDE ENDPOINTS
+  // ============================================================================
+  app.get('/api/admin/profit-lock/global', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    res.json({
+      success: true,
+      globalConfig: profitLockMtmEngine.getGlobalRules(),
+    });
+  });
+
+  app.post('/api/admin/profit-lock/global', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const body = req.body || {};
+      const updated = profitLockMtmEngine.updateGlobalRules(
+        {
+          defaultDailyTargetAmount:
+            body.defaultDailyTargetAmount !== undefined
+              ? Number(body.defaultDailyTargetAmount)
+              : undefined,
+          defaultSlippageBuffer:
+            body.defaultSlippageBuffer !== undefined
+              ? Number(body.defaultSlippageBuffer)
+              : undefined,
+          defaultTrailingMode: body.defaultTrailingMode,
+          defaultStepTriggerIncrement:
+            body.defaultStepTriggerIncrement !== undefined
+              ? Number(body.defaultStepTriggerIncrement)
+              : undefined,
+          defaultStepFloorIncrement:
+            body.defaultStepFloorIncrement !== undefined
+              ? Number(body.defaultStepFloorIncrement)
+              : undefined,
+          defaultTrailingBuffer:
+            body.defaultTrailingBuffer !== undefined
+              ? Number(body.defaultTrailingBuffer)
+              : undefined,
+        },
+        admin.email || 'Admin'
+      );
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email || 'Admin',
+        actorRole: 'ADMIN',
+        action: 'ADMIN_GLOBAL_PROFIT_LOCK_RULES_UPDATED',
+        entityType: 'Profit_Lock_Global_Rules',
+        entityId: 'globalTradingRules',
+        details: { ...updated },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        globalConfig: updated,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update global trading rules.',
+      });
+    }
+  });
+
+  app.get('/api/admin/profit-lock/subscriber/:subscriberId', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    const subId = String(req.params.subscriberId || '').trim();
+    if (!subId) {
+      return res.status(400).json({ success: false, error: 'Invalid subscriberId.' });
+    }
+    const userConfig = profitLockMtmEngine.getSubscriberConfig(subId);
+    const globalConfig = profitLockMtmEngine.getGlobalRules();
+    const effective = profitLockMtmEngine.getEffectiveParameters(subId);
+    const intradayState = profitLockMtmEngine.getOrInitIntradayState(subId);
+    res.json({
+      success: true,
+      userConfig,
+      globalConfig,
+      effective,
+      intradayState,
+    });
+  });
+
+  app.post('/api/admin/profit-lock/subscriber/:subscriberId', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const subId = String(req.params.subscriberId || '').trim();
+      if (!subId) {
+        return res.status(400).json({ success: false, error: 'Invalid subscriberId.' });
+      }
+      const body = req.body || {};
+      const saved = profitLockMtmEngine.updateSubscriberConfig({
+        userId: subId,
+        patch: {
+          dailyTargetAmount:
+            body.dailyTargetAmount !== undefined ? Number(body.dailyTargetAmount) : undefined,
+          slippageBuffer:
+            body.slippageBuffer !== undefined ? Number(body.slippageBuffer) : undefined,
+          trailingMode: body.trailingMode,
+          stepTriggerIncrement:
+            body.stepTriggerIncrement !== undefined ? Number(body.stepTriggerIncrement) : undefined,
+          stepFloorIncrement:
+            body.stepFloorIncrement !== undefined ? Number(body.stepFloorIncrement) : undefined,
+          trailingBuffer:
+            body.trailingBuffer !== undefined ? Number(body.trailingBuffer) : undefined,
+          adminEnforcedTarget:
+            body.adminEnforcedTarget !== undefined ? Boolean(body.adminEnforcedTarget) : undefined,
+          adminOverrideTargetAmount:
+            body.adminOverrideTargetAmount === null
+              ? null
+              : body.adminOverrideTargetAmount !== undefined
+              ? Number(body.adminOverrideTargetAmount)
+              : undefined,
+        },
+        actorRole: 'ADMIN',
+        actorEmail: admin.email || 'Admin',
+      });
+
+      const effective = profitLockMtmEngine.getEffectiveParameters(subId);
+      try {
+        foTradingEngine.updateDailyProfitTarget({
+          targetInr: effective.effectiveDailyTarget,
+          scope: 'SUBSCRIBER',
+          subscriberId: subId,
+          changedByRole: 'ADMIN',
+          changedByIdentifier: admin.email || 'Admin',
+        });
+      } catch {
+        // Non-fatal legacy sync
+      }
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email || 'Admin',
+        actorRole: 'ADMIN',
+        action: 'ADMIN_SUBSCRIBER_PROFIT_LOCK_OVERRIDDEN',
+        entityType: 'Subscriber_Profit_Lock_Config',
+        entityId: subId,
+        details: { saved, effective },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        userConfig: saved,
+        globalConfig: profitLockMtmEngine.getGlobalRules(),
+        effective,
+        intradayState: profitLockMtmEngine.getOrInitIntradayState(subId),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to update subscriber Profit Lock override.',
       });
     }
   });

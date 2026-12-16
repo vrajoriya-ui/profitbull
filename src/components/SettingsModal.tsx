@@ -1,11 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import { X, Volume2, Smartphone, Bell, LogOut, CircleUser, Settings, Target } from 'lucide-react';
+import React from 'react';
+import { X, Volume2, Smartphone, Bell, LogOut, CircleUser, Settings } from 'lucide-react';
 import { IconBadge, PB_ICON_STROKE } from './ui/PremiumIcon';
 import { alertSoundManager } from '../utils/audioAlert';
 import { useSubscriberLanguage } from '../i18n/LanguageContext';
 import { LanguageSelector } from './LanguageSelector';
 import { TradingModeBadge } from './TradingModeBadge';
-import { authFetch, safeJsonResponse } from '../utils/authClient';
+import { DailyProfitLockSettingsCard } from './DailyProfitLockSettingsCard';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -53,101 +53,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onLogout,
 }) => {
   const { t } = useSubscriberLanguage();
-
-  const [dailyTargetInput, setDailyTargetInput] = useState<string>('5000');
-  const [trailMode, setTrailMode] = useState<'STEP_TRAIL' | 'FIXED_BUFFER'>('STEP_TRAIL');
-  const [adminEnforced, setAdminEnforced] = useState<boolean>(false);
-  const [liveProfitLock, setLiveProfitLock] = useState<{
-    isLocked: boolean;
-    peakMtm: number;
-    activeFloor: number;
-    status: string;
-  }>({ isLocked: false, peakMtm: 0, activeFloor: 5000, status: 'Standby' });
-  const [savingTarget, setSavingTarget] = useState<boolean>(false);
-  const [targetFeedback, setTargetFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    let cancelled = false;
-    setTargetFeedback(null);
-    (async () => {
-      try {
-        const res = await authFetch('/api/fo/dashboard');
-        const json = await safeJsonResponse(res);
-        if (cancelled || !res.ok || !json?.dashboard) return;
-        const sess = json.dashboard.session;
-        const cfg = json.dashboard.config;
-        const target = Number(
-          sess?.dailyTargetAmount ?? sess?.dailyProfitTargetInr ?? cfg?.dailyProfitTargetInr ?? 5000
-        );
-        setDailyTargetInput(String(target));
-        setTrailMode(
-          (sess?.profitTrailMode ?? cfg?.profitTrailMode) === 'FIXED_BUFFER'
-            ? 'FIXED_BUFFER'
-            : 'STEP_TRAIL'
-        );
-        setAdminEnforced(Boolean(sess?.adminTargetEnforced ?? cfg?.adminTargetEnforced));
-        const isLocked = Boolean(sess?.isProfitLocked || sess?.profitTargetAchieved);
-        const activeFloor = Number(sess?.activeProfitFloorInr ?? sess?.protectedMinProfitInr ?? target);
-        const peakMtm = Number(sess?.peakMtmInr ?? sess?.trailingPeakNetPnl ?? 0);
-        const status = sess?.isExiting
-          ? 'Exiting'
-          : isLocked
-          ? activeFloor > target
-            ? 'Locked · Trailing Up'
-            : 'Profit Locked'
-          : 'Standby';
-        setLiveProfitLock({ isLocked, peakMtm, activeFloor, status });
-      } catch {
-        // Non-fatal
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen]);
-
-  const handleSaveDailyTarget = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = Number(dailyTargetInput);
-    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 10000000) {
-      setTargetFeedback({ type: 'error', text: 'Enter an amount between ₹100 and ₹1,00,00,000.' });
-      return;
-    }
-    setSavingTarget(true);
-    setTargetFeedback(null);
-    try {
-      const endpoint =
-        userRole === 'ADMIN' ? '/api/admin/fo/daily-profit-target' : '/api/fo/daily-profit-target';
-      const res = await authFetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          dailyTargetAmount: parsed,
-          dailyProfitTargetInr: parsed,
-          trailingMode: trailMode,
-        }),
-      });
-      const json = await safeJsonResponse(res);
-      if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Failed to save Daily Target Amount.');
-      }
-      const savedTarget = Number(json.dailyTargetAmount ?? json.dailyProfitTargetInr ?? parsed);
-      setDailyTargetInput(String(savedTarget));
-      setLiveProfitLock((prev) => ({
-        ...prev,
-        activeFloor: prev.isLocked ? Math.max(prev.activeFloor, savedTarget) : savedTarget,
-      }));
-      setTargetFeedback({
-        type: 'success',
-        text: `Saved Daily Target ₹${savedTarget.toLocaleString('en-IN')} (${trailMode === 'FIXED_BUFFER' ? 'Fixed-Buffer' : 'Step-Trail'}).`,
-      });
-    } catch (err: any) {
-      setTargetFeedback({ type: 'error', text: err?.message || 'Unable to save target.' });
-    } finally {
-      setSavingTarget(false);
-    }
-  };
 
   if (!isOpen) return null;
 
@@ -207,103 +112,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <TradingModeBadge mode={globalTradingMode} compact />
           </div>
 
-          {/* Daily Target Amount (₹) & Trailing Profit-Lock Exit Rule */}
-          <form
-            onSubmit={handleSaveDailyTarget}
-            className="p-3.5 rounded-xl bg-[#080f1f] border border-slate-800 space-y-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <IconBadge
-                  icon={Target}
-                  tone={liveProfitLock.isLocked ? 'green' : 'orange'}
-                  size="sm"
-                />
-                <div>
-                  <div className="text-xs font-semibold text-white">Daily Target Amount (₹)</div>
-                  <div className="text-[11px] text-slate-400">
-                    Locks hard profit floor at target and trails upward with unlimited upside
-                  </div>
-                </div>
-              </div>
-              {adminEnforced && userRole !== 'ADMIN' && (
-                <span className="text-[10px] font-semibold text-amber-300 shrink-0">
-                  Admin Enforced
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <div className="flex-1 flex items-center rounded-lg border border-slate-700 bg-[#070B14] focus-within:border-orange-500 overflow-hidden">
-                <span className="px-2.5 text-xs font-semibold text-slate-400">₹</span>
-                <input
-                  type="number"
-                  min={100}
-                  max={10000000}
-                  step={100}
-                  disabled={adminEnforced && userRole !== 'ADMIN'}
-                  value={dailyTargetInput}
-                  onChange={(e) => setDailyTargetInput(e.target.value)}
-                  className="w-full h-9 pr-2.5 text-xs font-mono font-semibold text-white tabular-nums bg-transparent focus:outline-none disabled:opacity-50"
-                  required
-                />
-              </div>
-              <select
-                value={trailMode}
-                disabled={adminEnforced && userRole !== 'ADMIN'}
-                onChange={(e) =>
-                  setTrailMode(e.target.value === 'FIXED_BUFFER' ? 'FIXED_BUFFER' : 'STEP_TRAIL')
-                }
-                aria-label="Trailing Profit Mode"
-                className="h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070B14] text-[11px] text-slate-200 focus:outline-none focus:border-orange-500 disabled:opacity-50"
-              >
-                <option value="STEP_TRAIL">Step-Trail</option>
-                <option value="FIXED_BUFFER">Fixed-Buffer</option>
-              </select>
-              <button
-                type="submit"
-                disabled={savingTarget || (adminEnforced && userRole !== 'ADMIN')}
-                className="h-9 px-3 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50 shrink-0"
-              >
-                {savingTarget ? '...' : 'Save'}
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
-              <div>
-                <div className="text-slate-500">Profit Lock Status</div>
-                <div
-                  className={`font-semibold mt-0.5 ${
-                    liveProfitLock.isLocked ? 'text-emerald-400' : 'text-slate-300'
-                  }`}
-                >
-                  {liveProfitLock.status}
-                </div>
-              </div>
-              <div>
-                <div className="text-slate-500">Peak MTM</div>
-                <div className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                  ₹{liveProfitLock.peakMtm.toLocaleString('en-IN')}
-                </div>
-              </div>
-              <div className="text-right">
-                <div className="text-slate-500">Active Profit Floor</div>
-                <div className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
-                  ₹{liveProfitLock.activeFloor.toLocaleString('en-IN')}
-                </div>
-              </div>
-            </div>
-
-            {targetFeedback && (
-              <div
-                className={`text-[11px] font-medium ${
-                  targetFeedback.type === 'success' ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {targetFeedback.text}
-              </div>
-            )}
-          </form>
+          {/* Daily Profit Lock & Trailing Stop-Loss Settings Card */}
+          <DailyProfitLockSettingsCard compact />
 
           {/* Subscriber Display Language */}
           <LanguageSelector variant="card" />

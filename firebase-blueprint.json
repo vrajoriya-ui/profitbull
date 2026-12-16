@@ -252,6 +252,96 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AdminGlobalTradingRules": {
+      "title": "Admin Global Trading Rules",
+      "description": "Platform-wide default Daily Profit Lock & Dynamic Trailing Stop-Loss (TSL) rules managed by Admin at adminConfig/globalTradingRules.",
+      "type": "object",
+      "properties": {
+        "configKey": { "type": "string", "enum": ["globalTradingRules"], "maxLength": 64 },
+        "defaultDailyTargetAmount": { "type": "number" },
+        "defaultSlippageBuffer": { "type": "number" },
+        "defaultTrailingMode": { "type": "string", "enum": ["STEP", "FIXED_BUFFER"], "maxLength": 16 },
+        "defaultStepTriggerIncrement": { "type": "number" },
+        "defaultStepFloorIncrement": { "type": "number" },
+        "defaultTrailingBuffer": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "configKey",
+        "defaultDailyTargetAmount",
+        "defaultSlippageBuffer",
+        "defaultTrailingMode",
+        "defaultStepTriggerIncrement",
+        "defaultStepFloorIncrement",
+        "defaultTrailingBuffer",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubscriberTradingProfitLockConfig": {
+      "title": "Subscriber Trading Profit Lock Config",
+      "description": "Per-subscriber Daily Profit Lock & Dynamic TSL configuration with Admin Override controls stored at users/{userId}/tradingConfig/default.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dailyTargetAmount": { "type": "number" },
+        "slippageBuffer": { "type": "number" },
+        "trailingMode": { "type": "string", "enum": ["STEP", "FIXED_BUFFER"], "maxLength": 16 },
+        "stepTriggerIncrement": { "type": "number" },
+        "stepFloorIncrement": { "type": "number" },
+        "trailingBuffer": { "type": "number" },
+        "adminEnforcedTarget": { "type": "boolean" },
+        "adminOverrideTargetAmount": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "dailyTargetAmount",
+        "slippageBuffer",
+        "trailingMode",
+        "stepTriggerIncrement",
+        "stepFloorIncrement",
+        "trailingBuffer",
+        "adminEnforcedTarget",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IntradayProfitLockState": {
+      "title": "Intraday Profit Lock State",
+      "description": "Per-user daily tick-level MTM profit lock state (isProfitLocked, peakMTM, activeProfitFloor, sessionLockedOut) for dashboard visibility and crash recovery.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tradingDate": { "type": "string", "maxLength": 10, "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" },
+        "isProfitLocked": { "type": "boolean" },
+        "peakMTM": { "type": "number" },
+        "activeProfitFloor": { "type": "number" },
+        "sessionLockedOut": { "type": "boolean" },
+        "lastNetMTM": { "type": "number" },
+        "lockedAt": { "type": "string", "maxLength": 64 },
+        "floorBreachedAt": { "type": "string", "maxLength": 64 },
+        "breachReason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "tradingDate",
+        "isProfitLocked",
+        "peakMTM",
+        "sessionLockedOut",
+        "lastNetMTM",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -270,6 +360,18 @@
     "/users/{userId}/scalping_state/{tradeDate}": {
       "schema": { "$ref": "#/entities/ScalpingDailyState" },
       "description": "Persistent daily capital protection & circuit breaker state per user for the Profitbull Scalping Module."
+    },
+    "/adminConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AdminGlobalTradingRules" },
+      "description": "Platform-wide default Daily Profit Lock & Dynamic TSL rules (document ID: globalTradingRules)."
+    },
+    "/users/{userId}/tradingConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SubscriberTradingProfitLockConfig" },
+      "description": "Per-subscriber Daily Profit Lock & Dynamic TSL configuration and Admin override controls (document ID: default)."
+    },
+    "/users/{userId}/intradayProfitState/{tradeDate}": {
+      "schema": { "$ref": "#/entities/IntradayProfitLockState" },
+      "description": "Per-subscriber daily intraday profit lock state for real-time dashboard readouts and crash recovery."
     }
   }
 }

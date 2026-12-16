@@ -37,6 +37,7 @@ import {
 import type { AppTab } from './Header';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { CombinedEnginePnlCard } from './CombinedEnginePnlCard';
+import { DailyProfitLockSettingsCard } from './DailyProfitLockSettingsCard';
 import { ErrorBoundary } from './ErrorBoundary';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
@@ -1407,8 +1408,8 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                       </button>
                     )}
                     {adminTargetEnforced && (
-                      <span className="text-[11px] font-medium text-amber-300">
-                        Admin Enforced
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-semibold text-amber-300">
+                        Managed by Admin
                       </span>
                     )}
                   </div>
@@ -1603,6 +1604,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 </div>
               </div>
             </section>
+
+            {/* Configurable Daily Profit Lock & Dynamic Trailing Stop-Loss Card */}
+            <ErrorBoundary compact sectionTitle="Daily Profit Lock & Trailing Stop-Loss">
+              <DailyProfitLockSettingsCard onConfigSaved={() => onRefreshMarket(true)} />
+            </ErrorBoundary>
 
             {/* Active Positions */}
             {renderPositionsSection(true)}

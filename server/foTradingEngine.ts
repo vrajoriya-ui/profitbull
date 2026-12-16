@@ -4,6 +4,7 @@ import { angelBrokerService, type AngelBrokerSessionContext } from './angelBroke
 import { tradeHistoryService } from './tradeHistoryService';
 import { liveMarketFetcher } from './liveMarketFetcher';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import { profitLockMtmEngine } from './profitLockMtmEngine';
 import {
   calculateATMStrike,
   calculateFOCharges,
@@ -449,6 +450,16 @@ class FOTradingEngine {
   }
 
   public getEffectiveDailyProfitTarget(subscriberId?: string | null): number {
+    if (subscriberId) {
+      const eff = profitLockMtmEngine.getEffectiveParameters(subscriberId);
+      if (Number.isFinite(eff.effectiveDailyTarget) && eff.effectiveDailyTarget >= this.MIN_DAILY_PROFIT_TARGET_INR) {
+        return Number(Math.min(this.MAX_DAILY_PROFIT_TARGET_INR, eff.effectiveDailyTarget).toFixed(2));
+      }
+    }
+    const globalTarget = profitLockMtmEngine.getGlobalRules().defaultDailyTargetAmount;
+    if (Number.isFinite(globalTarget) && globalTarget >= this.MIN_DAILY_PROFIT_TARGET_INR) {
+      return Number(Math.min(this.MAX_DAILY_PROFIT_TARGET_INR, globalTarget).toFixed(2));
+    }
     const cfg = this.getStrategyConfig(subscriberId);
     const raw = Number(cfg.dailyProfitTargetInr ?? this.DEFAULT_DAILY_PROFIT_TARGET_INR);
     if (!Number.isFinite(raw) || raw < this.MIN_DAILY_PROFIT_TARGET_INR) {
@@ -502,11 +513,26 @@ class FOTradingEngine {
     applyToAllSubscribers?: boolean;
     changedByRole: 'ADMIN' | 'SUBSCRIBER';
     changedByIdentifier: string;
+    trailingMode?: 'STEP' | 'STEP_TRAIL' | 'FIXED_BUFFER';
+    trailStepTriggerInr?: number;
+    trailStepRaiseInr?: number;
+    trailingBufferInr?: number;
+    slippageBufferInr?: number;
+    adminTargetEnforced?: boolean;
   }): {
     dailyProfitTargetInr: number;
     previousTargetInr: number;
     historyEntry: DailyProfitTargetHistoryEntry;
     affectedSubscribers: number;
+    profitLockConfig: {
+      dailyTargetAmount: number;
+      trailingMode: 'STEP_TRAIL' | 'FIXED_BUFFER';
+      trailStepTriggerInr: number;
+      trailStepRaiseInr: number;
+      trailingBufferInr: number;
+      slippageBufferInr: number;
+      adminEnforced: boolean;
+    };
   } {
     const parsedTarget = Number(params.targetInr);
     if (
@@ -698,11 +724,101 @@ class FOTradingEngine {
       historyEntry.createdAt
     );
 
+    // Synchronize the canonical Profit Lock & Dynamic TSL hierarchy
+    const normalizedMode =
+      params.trailingMode === 'FIXED_BUFFER'
+        ? ('FIXED_BUFFER' as const)
+        : params.trailingMode === 'STEP' || params.trailingMode === 'STEP_TRAIL'
+        ? ('STEP' as const)
+        : undefined;
+
+    let syncedProfitLockConfig: {
+      dailyTargetAmount: number;
+      trailingMode: 'STEP_TRAIL' | 'FIXED_BUFFER';
+      trailStepTriggerInr: number;
+      trailStepRaiseInr: number;
+      trailingBufferInr: number;
+      slippageBufferInr: number;
+      adminEnforced: boolean;
+    };
+
+    if (isGlobal) {
+      const updatedGlobal = profitLockMtmEngine.updateGlobalRules(
+        {
+          defaultDailyTargetAmount: nextTarget,
+          ...(params.slippageBufferInr !== undefined
+            ? { defaultSlippageBuffer: params.slippageBufferInr }
+            : {}),
+          ...(normalizedMode ? { defaultTrailingMode: normalizedMode } : {}),
+          ...(params.trailStepTriggerInr !== undefined
+            ? { defaultStepTriggerIncrement: params.trailStepTriggerInr }
+            : {}),
+          ...(params.trailStepRaiseInr !== undefined
+            ? { defaultStepFloorIncrement: params.trailStepRaiseInr }
+            : {}),
+          ...(params.trailingBufferInr !== undefined
+            ? { defaultTrailingBuffer: params.trailingBufferInr }
+            : {}),
+        },
+        params.changedByIdentifier
+      );
+      syncedProfitLockConfig = {
+        dailyTargetAmount: updatedGlobal.defaultDailyTargetAmount,
+        trailingMode:
+          updatedGlobal.defaultTrailingMode === 'FIXED_BUFFER' ? 'FIXED_BUFFER' : 'STEP_TRAIL',
+        trailStepTriggerInr: updatedGlobal.defaultStepTriggerIncrement,
+        trailStepRaiseInr: updatedGlobal.defaultStepFloorIncrement,
+        trailingBufferInr: updatedGlobal.defaultTrailingBuffer,
+        slippageBufferInr: updatedGlobal.defaultSlippageBuffer,
+        adminEnforced: Boolean(params.adminTargetEnforced),
+      };
+    } else {
+      const targetSubId = String(params.subscriberId);
+      const updatedSub = profitLockMtmEngine.updateSubscriberConfig({
+        userId: targetSubId,
+        patch: {
+          ...(params.changedByRole === 'ADMIN' && params.adminTargetEnforced !== undefined
+            ? {
+                adminEnforcedTarget: Boolean(params.adminTargetEnforced),
+                adminOverrideTargetAmount: params.adminTargetEnforced ? nextTarget : null,
+              }
+            : { dailyTargetAmount: nextTarget }),
+          ...(params.slippageBufferInr !== undefined
+            ? { slippageBuffer: params.slippageBufferInr }
+            : {}),
+          ...(normalizedMode ? { trailingMode: normalizedMode } : {}),
+          ...(params.trailStepTriggerInr !== undefined
+            ? { stepTriggerIncrement: params.trailStepTriggerInr }
+            : {}),
+          ...(params.trailStepRaiseInr !== undefined
+            ? { stepFloorIncrement: params.trailStepRaiseInr }
+            : {}),
+          ...(params.trailingBufferInr !== undefined
+            ? { trailingBuffer: params.trailingBufferInr }
+            : {}),
+        },
+        actorRole: params.changedByRole,
+        actorEmail: params.changedByIdentifier,
+      });
+      const effectiveSub = profitLockMtmEngine.getEffectiveParameters(targetSubId);
+      syncedProfitLockConfig = {
+        dailyTargetAmount: effectiveSub.effectiveDailyTarget,
+        trailingMode:
+          effectiveSub.trailingMode === 'FIXED_BUFFER' ? 'FIXED_BUFFER' : 'STEP_TRAIL',
+        trailStepTriggerInr: effectiveSub.stepTriggerIncrement,
+        trailStepRaiseInr: effectiveSub.stepFloorIncrement,
+        trailingBufferInr: effectiveSub.trailingBuffer,
+        slippageBufferInr: effectiveSub.slippageBuffer,
+        adminEnforced: Boolean(updatedSub.adminEnforcedTarget),
+      };
+    }
+
     return {
       dailyProfitTargetInr: nextTarget,
       previousTargetInr,
       historyEntry,
       affectedSubscribers,
+      profitLockConfig: syncedProfitLockConfig,
     };
   }
 
@@ -720,6 +836,12 @@ class FOTradingEngine {
       targetPct: number;
       dailyLossLimitInr: number;
       dailyProfitTargetInr: number;
+      profitTrailMode: 'STEP' | 'STEP_TRAIL' | 'FIXED_BUFFER';
+      trailStepTriggerInr: number;
+      trailStepRaiseInr: number;
+      trailingBufferInr: number;
+      slippageBufferInr: number;
+      adminTargetEnforced: boolean;
       maxNormalTrades: number;
       maxRecoveryTrades: number;
       noRecoveryAveraging: boolean;
@@ -2399,15 +2521,26 @@ class FOTradingEngine {
     unrealizedNetPnl = Number(unrealizedNetPnl.toFixed(2));
     const liveNetPnl = Number((realizedNetPnl + unrealizedNetPnl).toFixed(2));
 
-    // Configurable Daily Net Profit Target Rule (default ₹2,000, net profit after brokerage & statutory charges)
-    // Daily Profit Protection Mode: Do NOT immediately square off open positions upon reaching target;
-    // activate 10-point max trailing Stop-Loss protection while blocking all new entries.
-    const fixedDailyTarget = this.getEffectiveDailyProfitTarget(subscriberId);
+    // Configurable Daily Minimum Profit Lock-In & Dynamic Trailing Stop-Loss (TSL)
+    // Open profitable positions are never capped at target; they trail upward monotonically
+    // above activeProfitFloor = effectiveDailyTarget + slippageBuffer, and lock out once breached.
+    const effectiveProfitLock = profitLockMtmEngine.getEffectiveParameters(subscriberId);
+    const intradayProfitState = profitLockMtmEngine.getOrInitIntradayState(subscriberId, targetDate);
+    const fixedDailyTarget = effectiveProfitLock.effectiveDailyTarget;
     const maxTrailingSlPoints = this.MAX_PROFIT_PROTECTION_TRAILING_POINTS;
-    const protectedMinProfitInr = fixedDailyTarget;
-    const wasProfitTargetAchieved = Boolean(sessionRow.profit_target_achieved);
+    const protectedMinProfitInr =
+      intradayProfitState.isProfitLocked && intradayProfitState.activeProfitFloor !== null
+        ? intradayProfitState.activeProfitFloor
+        : Number((fixedDailyTarget + effectiveProfitLock.slippageBuffer).toFixed(2));
+    const wasProfitTargetAchieved =
+      Boolean(sessionRow.profit_target_achieved) ||
+      intradayProfitState.isProfitLocked ||
+      intradayProfitState.sessionLockedOut;
     const hitDailyProfitTargetNow = !wasProfitTargetAchieved && liveNetPnl >= fixedDailyTarget;
     const profitTargetAchieved = wasProfitTargetAchieved || hitDailyProfitTargetNow;
+    const isSessionLockedOutByProfitFloor =
+      intradayProfitState.sessionLockedOut ||
+      profitLockMtmEngine.isNewEntryBlocked(subscriberId, targetDate);
     const nowIso = new Date().toISOString();
 
     let profitTargetAchievedAt: string | null = sessionRow.profit_target_achieved_at || null;
@@ -2506,14 +2639,20 @@ class FOTradingEngine {
       tradingLocked = true;
       remainingTrades = 0;
       lockReason = `Emergency STOP ALL TRADING active (stopped by ${config.emergencyStoppedBy || 'Admin'}).`;
+    } else if (isSessionLockedOutByProfitFloor) {
+      status = 'PROFIT LOCKED';
+      tradingLocked = true;
+      remainingTrades = 0;
+      const finalNet = openCount === 0 ? realizedNetPnl : liveNetPnl;
+      lockReason = `PROFIT_FLOOR_HIT: Session locked after breaching Dynamic Profit Floor ₹${protectedMinProfitInr.toLocaleString('en-IN')} (Daily Target ₹${fixedDailyTarget.toLocaleString('en-IN')}, Net ${finalNet >= 0 ? '+' : '-'}₹${Math.abs(finalNet).toFixed(2)}). All new entries blocked for today.`;
     } else if (profitTargetAchieved) {
       status = 'PROFIT LOCKED';
       tradingLocked = true;
       remainingTrades = 0;
       if (trailingSlStatus === 'ACTIVE' && openCount > 0) {
-        lockReason = `Daily Profit Target ₹${fixedDailyTarget.toLocaleString('en-IN')} achieved (+₹${liveNetPnl.toFixed(2)} live net). Daily Profit Protection Active: 10-pt max trailing SL protecting min ₹${protectedMinProfitInr.toLocaleString('en-IN')}. New entries disabled.`;
+        lockReason = `Daily Target ₹${fixedDailyTarget.toLocaleString('en-IN')} reached (+₹${liveNetPnl.toFixed(2)} live net). Dynamic ${effectiveProfitLock.trailingMode === 'FIXED_BUFFER' ? 'Fixed-Buffer' : 'Step-Trail'} Profit Floor locked at ₹${protectedMinProfitInr.toLocaleString('en-IN')}. Unlimited upside open; new entries disabled.`;
       } else if (trailingSlStatus === 'TRIGGERED' && openCount > 0) {
-        lockReason = `Trailing Stop-Loss triggered under Daily Profit Protection — squaring off remaining open positions & confirming broker execution.`;
+        lockReason = `Dynamic Profit Floor ₹${protectedMinProfitInr.toLocaleString('en-IN')} breached — squaring off remaining open positions & confirming broker execution.`;
       } else {
         const finalNet = realizedNetPnl;
         lockReason = `Daily Profit Target ₹${fixedDailyTarget.toLocaleString('en-IN')} achieved (Final Realised Net ${finalNet >= 0 ? '+' : '-'}₹${Math.abs(finalNet).toFixed(2)}). All positions closed (${profitTargetSquareOffTime || 'Completed'}). Automated trading stopped for today.`;
@@ -4440,11 +4579,15 @@ class FOTradingEngine {
 
     const db = getDb();
     const nowIso = new Date().toISOString();
-    const protectedMinProfit = summary.protectedMinProfitInr;
+    const mtmState = profitLockMtmEngine.getOrInitIntradayState(subscriberId, tradingDate);
+    const protectedMinProfit =
+      mtmState.isProfitLocked && mtmState.activeProfitFloor > 0
+        ? mtmState.activeProfitFloor
+        : Math.max(summary.protectedMinProfitInr, this.getEffectiveDailyProfitTarget(subscriberId));
     const totalOpenQty = subOpenRows.reduce((acc, r) => acc + Math.max(1, Number(r.quantity || 1)), 0);
 
-    let triggeredReason: string | null = null;
-
+    // Sync broker safety SL monotonically aligned to the active profit floor ONLY
+    // (No upper profit ceiling and NO tight 10-point cap that could prematurely exit winning trades).
     for (const r of subOpenRows) {
       const val = this.computeLiveOptionValuation(r, quoteLtpMap, state);
       const meta = parseJsonSafe<Record<string, any>>(r.metadata_json) || {};
@@ -4454,54 +4597,66 @@ class FOTradingEngine {
       const prevHighWater = Number(meta.trailingHighWaterMark ?? entryPrice);
       const wasProfitProtected = Boolean(meta.profitProtectionTrailing);
 
-      const trail = this.computeProtectedTrailingStopLoss({
-        side,
-        entryPrice,
-        currentPrice: val.currentPrice,
-        currentSl: prevSl,
-        prevHighWater,
-        liveNetPnl: summary.liveNetPnl,
-        protectedMinProfitInr: protectedMinProfit,
-        totalOpenQty,
-        maxTrailingPoints: this.MAX_PROFIT_PROTECTION_TRAILING_POINTS,
-      });
+      const cushionInr = Math.max(0, summary.liveNetPnl - protectedMinProfit);
+      const cushionPts = totalOpenQty > 0 ? cushionInr / totalOpenQty : 0;
+      const floorAlignedSl =
+        side === 'BUY'
+          ? Math.max(0.05, Number((val.currentPrice - Math.max(0.5, cushionPts)).toFixed(2)))
+          : Number((val.currentPrice + Math.max(0.5, cushionPts)).toFixed(2));
+      const nextSl =
+        side === 'BUY'
+          ? Math.max(prevSl, floorAlignedSl)
+          : Math.min(prevSl, floorAlignedSl);
+      const slImproved =
+        side === 'BUY' ? nextSl > prevSl + 0.04 : nextSl < prevSl - 0.04;
+      const nextHighWater =
+        side === 'BUY'
+          ? Math.max(prevHighWater, val.currentPrice)
+          : Math.min(prevHighWater, val.currentPrice);
 
-      const slChanged =
-        trail.slImproved ||
-        !wasProfitProtected ||
-        Math.abs(Number(meta.trailingDistancePoints ?? -1) - trail.trailingDistancePoints) >= 0.05 ||
-        Math.abs(prevHighWater - trail.nextHighWater) >= 0.01;
-
-      meta.trailingHighWaterMark = trail.nextHighWater;
-      meta.stopLossPrice = trail.nextSl;
+      meta.trailingHighWaterMark = nextHighWater;
+      meta.stopLossPrice = nextSl;
       meta.trailingStopActivated = true;
       meta.profitProtectionTrailing = true;
-      meta.trailingDistancePoints = trail.trailingDistancePoints;
+      meta.activeProfitFloorInr = protectedMinProfit;
       meta.currentOptionPremium = val.currentPrice;
       meta.grossPnl = val.grossPnl;
       meta.chargesTotal = val.chargesTotal;
       meta.netPnl = val.netPnl;
 
-      if (slChanged) {
+      if (slImproved || !wasProfitProtected || Math.abs(prevHighWater - nextHighWater) >= 0.01) {
         db.prepare(
           'UPDATE Subscriber_Trade_History SET pnl = ?, pnl_percent = ?, metadata_json = ?, updated_at = ? WHERE id = ?'
         ).run(val.netPnl, val.pnlPercent, JSON.stringify(meta), nowIso, r.id);
       }
 
-      // Sync updated SL with Angel One SmartAPI whenever SL improves or first enters protection mode
-      if (trail.slImproved || !wasProfitProtected) {
-        this.syncPositionTrailingSlWithBroker(r, meta, trail.nextSl, tradingDate);
-      }
-
-      if (!isActivationTick && trail.hitTrailingSl && !triggeredReason) {
-        const symLabel = String(r.option_symbol || r.symbol);
-        triggeredReason = `Trailing Stop-Loss hit on ${symLabel} (${side} LTP ₹${val.currentPrice.toFixed(2)} vs Trailing SL ₹${trail.nextSl.toFixed(2)}, Max 10 pts)`;
+      if (slImproved || !wasProfitProtected) {
+        this.syncPositionTrailingSlWithBroker(r, meta, nextSl, tradingDate);
       }
     }
 
-    // Portfolio minimum profit floor guard: never allow protected daily net profit to drop below protectedMinProfit
-    if (!isActivationTick && !triggeredReason && summary.liveNetPnl <= protectedMinProfit) {
-      triggeredReason = `Protected Minimum Daily Profit floor ₹${protectedMinProfit.toLocaleString('en-IN')} reached (Live Net ₹${summary.liveNetPnl.toFixed(2)})`;
+    // Persist monotonic activeProfitFloor and peakMTM into Daily_Trading_Sessions
+    try {
+      db.prepare(
+        `UPDATE Daily_Trading_Sessions
+         SET protected_min_profit_inr = MAX(COALESCE(protected_min_profit_inr, 0), ?),
+             active_profit_floor_inr = MAX(COALESCE(active_profit_floor_inr, 0), ?),
+             is_profit_locked = 1,
+             peak_mtm_inr = MAX(COALESCE(peak_mtm_inr, 0), ?),
+             trailing_peak_net_pnl = MAX(COALESCE(trailing_peak_net_pnl, 0), ?),
+             updated_at = ?
+         WHERE subscriber_id = ? AND trading_date = ?`
+      ).run(
+        protectedMinProfit,
+        protectedMinProfit,
+        Math.max(mtmState.peakMTM, summary.liveNetPnl),
+        Math.max(mtmState.peakMTM, summary.liveNetPnl),
+        nowIso,
+        subscriberId,
+        tradingDate
+      );
+    } catch {
+      // Columns backfilled by migration 018
     }
 
     if (isActivationTick) {
@@ -4515,11 +4670,13 @@ class FOTradingEngine {
         averagePrice: summary.liveNetPnl,
         orderStatus: 'PROTECTION_ACTIVE',
         eventType: 'DAILY_PROFIT_PROTECTION_ACTIVATED',
-        message: `Daily Profit Target ₹${protectedMinProfit.toLocaleString('en-IN')} achieved (+₹${summary.liveNetPnl.toFixed(2)} net). Activated 10-pt max Trailing Stop-Loss across ${subOpenRows.length} open position(s). New entries disabled.`,
+        message: `Daily Target Reached: Profit Locked at ₹${protectedMinProfit.toLocaleString('en-IN')} (+₹${summary.liveNetPnl.toFixed(2)} net). Dynamic Profit-Lock TSL active across ${subOpenRows.length} open position(s). Unlimited upside enabled; new entries disabled.`,
       });
     }
 
-    if (triggeredReason) {
+    // Portfolio floor breach is strictly governed by profitLockMtmEngine.onMtmUpdate
+    if (!isActivationTick && mtmState.isProfitLocked && summary.liveNetPnl <= protectedMinProfit) {
+      const triggeredReason = `PROFIT_FLOOR_HIT: MTM ₹${summary.liveNetPnl.toFixed(2)} <= Floor ₹${protectedMinProfit.toFixed(2)}`;
       db.prepare(
         `UPDATE Daily_Trading_Sessions
          SET trailing_sl_status = 'TRIGGERED',
@@ -4538,7 +4695,7 @@ class FOTradingEngine {
         averagePrice: summary.liveNetPnl,
         orderStatus: 'TRIGGERED',
         eventType: 'TRAILING_SL_TRIGGERED',
-        message: `${triggeredReason}. Squaring off all remaining open positions and confirming broker execution.`,
+        message: `${triggeredReason}. Squaring off all remaining open positions and locking session.`,
       });
       return { triggered: true, triggerReason: triggeredReason };
     }
@@ -4764,14 +4921,34 @@ class FOTradingEngine {
       };
       let summary = this.recalculateSessionState(subId, ist.dateStr, quoteLtpMap);
 
-      // DAILY PROFIT TARGET WITH TRAILING STOP-LOSS PROTECTION MODE:
-      // 1. Do NOT immediately square off open positions upon reaching daily target (default ₹2,000).
-      // 2. Activate 10-point max trailing Stop-Loss + minimum protected profit floor across all open positions.
-      // 3. Block new entries while letting open profitable positions continue running.
-      // 4. Square off ALL remaining open positions only when trailing SL or protected profit floor triggers.
+      // CONTINUOUS TICK-LEVEL MTM PROFIT LOCK-IN & DYNAMIC TRAILING STOP-LOSS (NO UPPER CAP):
+      // Evaluates on every live tick (never waits for candle close).
+      // Locks in activeProfitFloor = effectiveDailyTarget + slippageBuffer, trails strictly upward
+      // via STEP or FIXED_BUFFER, and executes atomic SQUARE_OFF_ALL + session lockout if breached.
+      const effectiveTargetInr = this.getEffectiveDailyProfitTarget(subId);
+      const prevMtmState = profitLockMtmEngine.getOrInitIntradayState(subId, ist.dateStr);
+      void profitLockMtmEngine.onMtmUpdate({
+        userId: subId,
+        currentNetMTM: summary.liveNetPnl,
+        openPositionsCount: summary.openPositionsCount,
+        tradeDate: ist.dateStr,
+        onSquareOffAll: async (exitReason) => {
+          await this.executeDailyProfitTargetSquareOff(
+            subId,
+            ist.dateStr,
+            summary.liveNetPnl,
+            exitReason
+          );
+        },
+      });
+
+      const currentMtmState = profitLockMtmEngine.getOrInitIntradayState(subId, ist.dateStr);
+
       if (
+        currentMtmState.isProfitLocked ||
+        currentMtmState.sessionLockedOut ||
         summary.profitTargetAchieved ||
-        summary.liveNetPnl >= this.getEffectiveDailyProfitTarget(subId)
+        summary.liveNetPnl >= effectiveTargetInr
       ) {
         profitTargetManagedSubs.add(subId);
 
@@ -4797,16 +4974,18 @@ class FOTradingEngine {
               subId,
               ist.dateStr,
               summary.liveNetPnl,
-              'Trailing Stop-Loss square-off completion'
+              currentMtmState.lastEventReason || 'PROFIT_FLOOR_HIT square-off completion'
             );
           }
           continue;
         }
 
-        // Daily Profit Protection Mode ACTIVE: evaluate 10-pt max trailing SL & protected minimum profit floor
         const subOpenRows = openRowsBySubscriber.get(subId) || [];
-        const isActivationTick = !preState.wasAchieved || !preState.wasProtectionActive;
-        const evalResult = this.evaluateProfitProtectionTrailingForSubscriber(
+        const isActivationTick =
+          (!prevMtmState.isProfitLocked && currentMtmState.isProfitLocked) ||
+          !preState.wasAchieved ||
+          !preState.wasProtectionActive;
+        this.evaluateProfitProtectionTrailingForSubscriber(
           subId,
           ist.dateStr,
           subOpenRows,
@@ -4815,15 +4994,6 @@ class FOTradingEngine {
           state,
           isActivationTick
         );
-
-        if (evalResult.triggered) {
-          void this.executeDailyProfitTargetSquareOff(
-            subId,
-            ist.dateStr,
-            summary.liveNetPnl,
-            evalResult.triggerReason || 'Trailing Stop-Loss triggered'
-          );
-        }
         continue;
       }
 
