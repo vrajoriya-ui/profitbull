@@ -12,6 +12,7 @@ import {
   handleFirestoreError,
   OperationType,
   signInFirebaseAdminWithGoogle,
+  waitForFirebaseAuthReady,
 } from './firebaseConfigService';
 import {
   AdminStrategyInputs,
@@ -50,6 +51,7 @@ function toIsoTimestamp(val: unknown): string | null {
  * from persisted `admin_inputs` to guarantee zero drift.
  */
 export async function fetchAdminTradingStrategyFromFirestore(): Promise<AdminTradingStrategyDocument | null> {
+  await waitForFirebaseAuthReady(1500);
   const ref = doc(db, ADMIN_STRATEGY_COLLECTION, ADMIN_STRATEGY_DOC_ID);
   try {
     const snap = await getDoc(ref);

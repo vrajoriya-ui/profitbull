@@ -228,6 +228,7 @@ export async function signInFirebaseAdminWithGoogle(): Promise<User> {
  * Guards against null/undefined snapshots and race conditions without crashing the UI.
  */
 export async function fetchGlobalAdminSettingsFromFirestore(): Promise<PersistedGlobalSettingsSnapshot | null> {
+  await waitForFirebaseAuthReady(1500);
   const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
   try {
     const snap = await getDoc(ref);
