@@ -350,7 +350,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
                 type="number"
                 min={1}
                 max={10000000}
-                step={100}
+                step={1}
                 value={Number.isFinite(inputs.daily_profit_target) ? inputs.daily_profit_target : ''}
                 onChange={(e) =>
                   updateField(
@@ -474,7 +474,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
               type="number"
               min={0.05}
               max={50000}
-              step={1}
+              step="any"
               value={Number.isFinite(inputs.avg_target_points) ? inputs.avg_target_points : ''}
               onChange={(e) =>
                 updateField(
@@ -509,7 +509,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
               type="number"
               min={0.05}
               max={2.0}
-              step={0.05}
+              step={0.01}
               value={Number.isFinite(inputs.risk_reward_ratio) ? inputs.risk_reward_ratio : ''}
               onChange={(e) =>
                 updateField(
@@ -544,7 +544,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
               type="number"
               min={0}
               max={50}
-              step={0.5}
+              step="any"
               value={Number.isFinite(inputs.charges_buffer_pct) ? inputs.charges_buffer_pct : ''}
               onChange={(e) =>
                 updateField(

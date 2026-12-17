@@ -644,7 +644,7 @@ function AppWorkspace({ authSession, setAuthSession }: AppWorkspaceProps) {
           loadPlans();
         }
       } else {
-        await Promise.all([loadPlans(), syncSessionFromServer(), hydrateGlobalSettings(false)]);
+        await Promise.all([loadPlans(), syncSessionFromServer()]);
         if (active) {
           setSettingsHydrated(true);
           setAuthChecking(false);
