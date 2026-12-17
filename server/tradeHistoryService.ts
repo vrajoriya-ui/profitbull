@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { getDb } from './db';
-import { isMcxCommoditySymbol } from '../src/utils/optionUtils';
+import { calculateFOCharges, isMcxCommoditySymbol } from '../src/utils/optionUtils';
 import type {
   AlgoTradeOrder,
   DailyPerformanceRecord,
@@ -803,7 +803,8 @@ class TradeHistoryService {
     period: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ALL',
     dateLabel: string
   ): DailyPerformanceSummaryMetrics {
-    const openTrades = records.filter((r) => r.displayStatus === 'Open').length;
+    const openRecords = records.filter((r) => r.displayStatus === 'Open');
+    const openTrades = openRecords.length;
     const closed = records.filter((r) => r.displayStatus !== 'Open');
     const winningTrades = closed.filter((r) => r.pnl > 0).length;
     const losingTrades = closed.filter((r) => r.pnl < 0).length;
@@ -823,7 +824,11 @@ class TradeHistoryService {
           .reduce((acc, r) => acc + r.pnl, 0)
       ).toFixed(2)
     );
-    const netPnl = Number(records.reduce((acc, r) => acc + r.pnl, 0).toFixed(2));
+    const realizedPnl = Number((totalProfit - totalLoss).toFixed(2));
+    const unrealizedPnl = Number(
+      openRecords.reduce((acc, r) => acc + r.pnl, 0).toFixed(2)
+    );
+    const netPnl = Number((realizedPnl + unrealizedPnl).toFixed(2));
     const winRatePct =
       closed.length > 0 ? Number(((winningTrades / closed.length) * 100).toFixed(1)) : 0;
 
@@ -850,6 +855,8 @@ class TradeHistoryService {
       winRatePct,
       totalProfit,
       totalLoss,
+      realizedPnl,
+      unrealizedPnl,
       netPnl,
       avgRiskRewardRatio,
       totalTradedVolume,
@@ -1210,8 +1217,39 @@ class TradeHistoryService {
 
       const rawDiff =
         tradeType === 'BUY' ? liveMarkPrice - entryPrice : entryPrice - liveMarkPrice;
-      const pnl = isOpen
+      const liveGrossPnl = isOpen
         ? Number((rawDiff * quantity).toFixed(2))
+        : typeof meta.grossPnl === 'number'
+        ? Number(meta.grossPnl)
+        : Number(r.pnl || 0);
+
+      let liveChargesTotal: number | undefined =
+        typeof meta.chargesTotal === 'number' ? Number(meta.chargesTotal.toFixed(2)) : undefined;
+      let liveNetPnl: number | undefined =
+        typeof meta.netPnl === 'number' ? Number(meta.netPnl.toFixed(2)) : undefined;
+
+      if (isOpen && isOption) {
+        const optType = String(r.option_type || 'CE').toUpperCase();
+        const isMcx = meta.exchange === 'MCX' || isMcxCommoditySymbol(r.symbol);
+        const charges = calculateFOCharges({
+          entryPrice,
+          exitPrice: liveMarkPrice,
+          quantity: Math.max(1, quantity),
+          side: tradeType,
+          isClosed: true,
+          exchange: isMcx ? 'MCX' : 'NFO',
+          contractType: optType === 'FUT' ? 'FUTURE' : 'OPTION',
+        });
+        liveChargesTotal = charges.total;
+        liveNetPnl = Number((liveGrossPnl - charges.total).toFixed(2));
+      }
+
+      const pnl = isOpen
+        ? isOption && typeof liveNetPnl === 'number'
+          ? liveNetPnl
+          : liveGrossPnl
+        : isOption && typeof liveNetPnl === 'number'
+        ? liveNetPnl
         : Number(r.pnl || 0);
       const pnlPercent = isOpen
         ? Number(((rawDiff / Math.max(0.01, entryPrice)) * 100).toFixed(2))
@@ -1243,7 +1281,7 @@ class TradeHistoryService {
         entryTime: r.trade_time.split(' → ')[0] || r.trade_time,
         exitTime: isOpen ? undefined : r.trade_time.includes('→') ? r.trade_time.split('→')[1] : r.trade_time,
         exitPrice: r.exit_price !== null && r.exit_price !== undefined ? Number(r.exit_price) : undefined,
-        pnl: isOption && typeof meta.netPnl === 'number' && !isOpen ? Number(meta.netPnl) : pnl,
+        pnl,
         pnlPercent,
         matchedCriteria: Array.isArray(meta.matchedCriteria)
           ? (meta.matchedCriteria as string[])
@@ -1260,9 +1298,9 @@ class TradeHistoryService {
         optionPremium: typeof meta.optionPremium === 'number' ? meta.optionPremium : entryPrice,
         currentOptionPremium: isOption ? liveOptionPrem : undefined,
         riskRewardRatio: typeof meta.riskRewardRatio === 'number' ? meta.riskRewardRatio : undefined,
-        grossPnl: isOpen ? pnl : typeof meta.grossPnl === 'number' ? meta.grossPnl : pnl,
-        chargesTotal: typeof meta.chargesTotal === 'number' ? meta.chargesTotal : undefined,
-        netPnl: isOpen && isOption && typeof meta.netPnl === 'number' ? meta.netPnl : typeof meta.netPnl === 'number' ? meta.netPnl : undefined,
+        grossPnl: liveGrossPnl,
+        chargesTotal: liveChargesTotal,
+        netPnl: liveNetPnl,
         isRecoveryTrade: Boolean(meta.isRecoveryTrade),
         underlyingCategory:
           meta.underlyingCategory === 'NIFTY' ||

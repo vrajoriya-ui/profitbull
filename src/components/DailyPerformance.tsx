@@ -414,7 +414,16 @@ export const DailyPerformance: React.FC<DailyPerformanceProps> = ({
                 {formatCurrency(todaySummary.netPnl, true)}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                Avg R:R <strong className="text-cyan-300">1:{todaySummary.avgRiskRewardRatio.toFixed(2)}</strong>
+                {todaySummary.openTrades > 0 ? (
+                  <>
+                    Realized {formatCurrency(todaySummary.realizedPnl ?? (todaySummary.totalProfit - todaySummary.totalLoss), true)} · Open{' '}
+                    {formatCurrency(todaySummary.unrealizedPnl ?? 0, true)}
+                  </>
+                ) : (
+                  <>
+                    Avg R:R <strong className="text-cyan-300">1:{todaySummary.avgRiskRewardRatio.toFixed(2)}</strong>
+                  </>
+                )}
               </div>
             </div>
 

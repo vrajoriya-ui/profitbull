@@ -260,13 +260,12 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   );
 
   // Core daily metrics
-  const fallbackEnginePnl = scannerState?.algoEngine
-    ? (scannerState.algoEngine.totalRealizedPnl || 0) +
-      (scannerState.algoEngine.totalUnrealizedPnl || 0)
-    : 0;
+  const fallbackRealizedPnl = scannerState?.algoEngine?.totalRealizedPnl ?? 0;
+  const fallbackUnrealizedPnl = scannerState?.algoEngine?.totalUnrealizedPnl ?? 0;
+  const fallbackEnginePnl = Number((fallbackRealizedPnl + fallbackUnrealizedPnl).toFixed(2));
   const todayPnl = foSession?.liveNetPnl ?? fallbackEnginePnl;
-  const liveUnrealizedPnl = foSession?.unrealizedNetPnl ?? 0;
-  const realizedPnl = foSession?.realizedNetPnl ?? 0;
+  const liveUnrealizedPnl = foSession?.unrealizedNetPnl ?? fallbackUnrealizedPnl;
+  const realizedPnl = foSession?.realizedNetPnl ?? fallbackRealizedPnl;
   const totalTrades = foSession?.totalTrades ?? 0;
   const maxDailyTrades = foConfig?.maxNormalTrades ?? 2;
   const successfulTrades = foSession?.targetHits ?? 0;

@@ -4780,9 +4780,10 @@ class FOTradingEngine {
       const subId = String(r.subscriber_id);
       touchedSubscribers.add(subId);
 
-      // Guard 1: Overnight / carry-forward close
+      // Guard 1: Overnight / carry-forward close at live mark price (never artificially at entry_price)
       if (r.trade_date < ist.dateStr) {
-        void this.internalCloseOpenRow(r, Number(r.entry_price), 'SQUARED_OFF', ist.timeStr);
+        const overnightVal = this.computeLiveOptionValuation(r, quoteLtpMap, state);
+        void this.internalCloseOpenRow(r, overnightVal.currentPrice, 'SQUARED_OFF', ist.timeStr);
         continue;
       }
 

@@ -8,6 +8,7 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { nifty50SectorOptionsEngine } from './nifty50SectorOptionsEngine';
 import { systemTradingConfigService } from './systemTradingConfigService';
 import { evaluateProfitLockTsl } from './profitLockTslRule';
+import { profitLockMtmEngine } from './profitLockMtmEngine';
 import type {
   CombinedPortfolioPnlSummary,
   EnginePnlBreakdownItem,
@@ -64,7 +65,12 @@ class CombinedPnlService {
     const db = getDb();
     const sysCfg = systemTradingConfigService.getConfig();
     const configReadiness = systemTradingConfigService.getConfigReadiness();
-    const dailyProfitTargetInr = Number(sysCfg.daily_profit_target_inr || 5000);
+    const subEffectiveParams = isSubscriber
+      ? profitLockMtmEngine.getEffectiveParameters(subId)
+      : null;
+    const dailyProfitTargetInr = subEffectiveParams
+      ? Number(subEffectiveParams.effectiveDailyTarget || sysCfg.daily_profit_target_inr || 5000)
+      : Number(sysCfg.daily_profit_target_inr || 5000);
     const dailyMaxLossInr = Number(sysCfg.daily_max_loss_inr || 1500);
 
     const engines: EnginePnlBreakdownItem[] = [];
@@ -73,7 +79,7 @@ class CombinedPnlService {
     // 1. F&O Daily Options Engine (Subscriber_Trade_History + Daily_Trading_Sessions)
     // ------------------------------------------------------------------------
     try {
-      const foCfg = foTradingEngine.getStrategyConfig();
+      const foCfg = foTradingEngine.getStrategyConfig(isSubscriber ? subId : undefined);
       let realized = 0;
       let unrealized = 0;
       let openCount = 0;
@@ -86,32 +92,39 @@ class CombinedPnlService {
         const rows = isSubscriber
           ? (db
               .prepare(
-                `SELECT status, pnl, mode, metadata_json FROM Subscriber_Trade_History
-                 WHERE subscriber_id = ? AND trade_date = ?`
+                `SELECT trade_status, pnl, execution_mode, instrument_type, metadata_json
+                 FROM Subscriber_Trade_History
+                 WHERE subscriber_id = ? AND trade_date = ? AND is_archived_pre_reset = 0`
               )
               .all(subId, tradingDate) as any[])
           : (db
               .prepare(
-                `SELECT status, pnl, mode, metadata_json FROM Subscriber_Trade_History
-                 WHERE trade_date = ?`
+                `SELECT trade_status, pnl, execution_mode, instrument_type, metadata_json
+                 FROM Subscriber_Trade_History
+                 WHERE trade_date = ? AND is_archived_pre_reset = 0`
               )
               .all(tradingDate) as any[]);
 
         for (const r of rows) {
-          const pnl = Number(r.pnl || 0);
-          modes.push(String(r.mode || 'PAPER'));
-          if (r.status === 'OPEN') {
+          let meta: Record<string, any> | null = null;
+          if (r.metadata_json) {
+            try {
+              meta = JSON.parse(r.metadata_json);
+            } catch {
+              meta = null;
+            }
+          }
+          const isOption = r.instrument_type === 'ATM_OPTION';
+          const pnl =
+            isOption && meta && typeof meta.netPnl === 'number' && Number.isFinite(meta.netPnl)
+              ? Number(meta.netPnl)
+              : Number(r.pnl || 0);
+          modes.push(String(r.execution_mode || 'PAPER_TRADING'));
+          if (r.trade_status === 'OPEN') {
             openCount += 1;
             unrealized += pnl;
-            if (r.metadata_json) {
-              try {
-                const meta = JSON.parse(r.metadata_json);
-                if (meta?.profitProtectionTrailing) {
-                  profitProtectionActive = true;
-                }
-              } catch {
-                // ignore malformed metadata
-              }
+            if (meta?.profitProtectionTrailing) {
+              profitProtectionActive = true;
             }
           } else {
             closedCount += 1;

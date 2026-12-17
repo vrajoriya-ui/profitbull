@@ -2301,11 +2301,13 @@ class SensexOptionsEngine {
         ((netPnl / Math.max(1, pos.entryPrice * pos.quantity)) * 100).toFixed(2)
       );
 
-      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target):
+      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick):
       // Lock targetPrice as the mandatory minimum SL floor and trail dynamically upward.
       let effectiveSl = nextSl;
       let effectiveTrailing = nextTrailingActive;
+      let justArmedTargetFloor = false;
       if (currentPremium >= pos.targetPrice) {
+        justArmedTargetFloor = pos.stopLossPrice < pos.targetPrice;
         const trailStep = Number(Math.min(10, Math.max(1, nextHighest * 0.035)).toFixed(2));
         effectiveSl = Number(Math.max(nextSl, pos.targetPrice, nextHighest - trailStep).toFixed(2));
         effectiveTrailing = true;
@@ -2341,7 +2343,7 @@ class SensexOptionsEngine {
         role: 'ADMIN',
       };
 
-      if (currentPremium <= effectiveSl) {
+      if (!justArmedTargetFloor && currentPremium <= effectiveSl) {
         const isTargetProtectedWin = effectiveTrailing && effectiveSl >= pos.targetPrice;
         try {
           await this.closePosition(

@@ -832,7 +832,7 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
             <span className={`text-sm sm:text-base font-bold tabular-nums mt-0.5 block ${
               algoState.totalUnrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}>
-              {algoState.totalUnrealizedPnl >= 0 ? '+' : ''}₹{algoState.totalUnrealizedPnl.toFixed(2)}
+              {algoState.totalUnrealizedPnl > 0 ? '+' : algoState.totalUnrealizedPnl < 0 ? '-' : ''}₹{Math.abs(algoState.totalUnrealizedPnl).toFixed(2)}
             </span>
             <span className="text-[11px] text-slate-500 block mt-0.5 font-sans">Open positions</span>
           </div>
@@ -842,10 +842,10 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
             <span className={`text-sm sm:text-base font-bold tabular-nums mt-0.5 block ${
               algoState.totalRealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}>
-              {algoState.totalRealizedPnl >= 0 ? '+' : ''}₹{algoState.totalRealizedPnl.toFixed(2)}
+              {algoState.totalRealizedPnl > 0 ? '+' : algoState.totalRealizedPnl < 0 ? '-' : ''}₹{Math.abs(algoState.totalRealizedPnl).toFixed(2)}
             </span>
             <span className="text-[11px] text-slate-500 block mt-0.5 font-sans">
-              Net {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(0)}
+              Net {totalPnl > 0 ? '+' : totalPnl < 0 ? '-' : ''}₹{Math.abs(totalPnl).toFixed(0)}
             </span>
           </div>
 

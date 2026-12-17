@@ -289,6 +289,18 @@ def compute_adx(candles: Sequence[Candle], period: int = 14) -> float:
     sm_minus = sum(minus_dms[:period])
 
     dx_values: List[float] = []
+    if sm_tr > 0:
+        init_plus_di = 100.0 * (sm_plus / sm_tr)
+        init_minus_di = 100.0 * (sm_minus / sm_tr)
+        init_di_sum = init_plus_di + init_minus_di
+        dx_values.append(
+            100.0 * abs(init_plus_di - init_minus_di) / init_di_sum
+            if init_di_sum > 0
+            else 0.0
+        )
+    else:
+        dx_values.append(0.0)
+
     for idx in range(period, len(trs)):
         sm_tr = sm_tr - (sm_tr / period) + trs[idx]
         sm_plus = sm_plus - (sm_plus / period) + plus_dms[idx]
@@ -971,7 +983,10 @@ class ProfitbullScalpingPipeline:
             or (pos.side == Side.SHORT and current_price >= pos.current_sl_price)
         )
         if sl_hit:
-            realized_pnl = pos.unrealized_pnl_inr(pos.current_sl_price)
+            round_trip_charges = max(0.0, pos.breakeven_offset_points * pos.quantity)
+            realized_pnl = round(
+                pos.unrealized_pnl_inr(pos.current_sl_price) - round_trip_charges, 2
+            )
             closed_decision = self._risk.record_trade_closed(
                 uid=self._uid,
                 trade_date=pos.session_date,
@@ -1272,7 +1287,10 @@ class ProfitbullScalpingPipeline:
             sl_order_id=pos.sl_order_id,
             reference_price=current_price,
         )
-        realized_pnl = pos.unrealized_pnl_inr(sq.exit_price)
+        round_trip_charges = max(0.0, pos.breakeven_offset_points * pos.quantity)
+        realized_pnl = round(
+            pos.unrealized_pnl_inr(sq.exit_price) - round_trip_charges, 2
+        )
         closed_decision = self._risk.record_trade_closed(
             uid=self._uid,
             trade_date=pos.session_date,

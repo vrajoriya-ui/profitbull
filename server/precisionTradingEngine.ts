@@ -644,8 +644,10 @@ export function computeAdx14(
   }
 
   const dxValues: number[] = [];
-  let lastPlusDi = 0;
-  let lastMinusDi = 0;
+  let lastPlusDi = smoothTr > 0 ? (smoothPlus / smoothTr) * 100 : 0;
+  let lastMinusDi = smoothTr > 0 ? (smoothMinus / smoothTr) * 100 : 0;
+  const initialDiSum = lastPlusDi + lastMinusDi;
+  dxValues.push(initialDiSum > 0 ? (Math.abs(lastPlusDi - lastMinusDi) / initialDiSum) * 100 : 0);
 
   for (let i = period; i < trList.length; i++) {
     smoothTr = smoothTr - smoothTr / period + trList[i];
@@ -2264,11 +2266,27 @@ class PrecisionTradingEngine {
     const now = params.now || new Date();
     const ist = getIstDateMeta(now);
     const sessionWindow = getPrecisionSessionWindow(cfg, now, 'NSE');
-    const { item, spotPrice, spotChangePercent, candles5m, optionChain, dataSource } = params;
-    const candles15m =
+    const { item, spotPrice, spotChangePercent, optionChain, dataSource } = params;
+    const nowMs = now.getTime();
+    // Strip actively forming (unclosed) trailing 5m / 15m bar during live market hours
+    // to prevent intra-bar repainting and artificially low partial-bar volume ratios.
+    const raw5m = params.candles5m;
+    const candles5m =
+      raw5m.length > 52 &&
+      nowMs >= raw5m[raw5m.length - 1].timestamp &&
+      nowMs - raw5m[raw5m.length - 1].timestamp < 5 * 60 * 1000
+        ? raw5m.slice(0, -1)
+        : raw5m;
+    const raw15m =
       params.candles15m.length >= 22
         ? params.candles15m
         : aggregateCandlesByMinutes(candles5m, 15);
+    const candles15m =
+      raw15m.length > 22 &&
+      nowMs >= raw15m[raw15m.length - 1].timestamp &&
+      nowMs - raw15m[raw15m.length - 1].timestamp < 15 * 60 * 1000
+        ? raw15m.slice(0, -1)
+        : raw15m;
 
     const emptyIndicators: PrecisionIndicatorSnapshot = {
       spotPrice: Number(spotPrice.toFixed(2)),
@@ -2333,7 +2351,7 @@ class PrecisionTradingEngine {
     // 1. 15-min Higher Timeframe Trend (EMA 21/50 + Supertrend(10,2) + ADX(14) + ATR Squeeze)
     const closes15m = candles15m.map((c) => c.close);
     const ema21Series15m = computeEmaSeries(closes15m, 21);
-    const ema50Series15m = computeEmaSeries(closes15m, Math.min(50, closes15m.length));
+    const ema50Series15m = computeEmaSeries(closes15m, 50);
     const close15m = Number(closes15m[closes15m.length - 1].toFixed(2));
     const ema21_15m = Number(ema21Series15m[ema21Series15m.length - 1].toFixed(2));
     const ema50_15m = Number(ema50Series15m[ema50Series15m.length - 1].toFixed(2));
@@ -3872,13 +3890,15 @@ class PrecisionTradingEngine {
     let exitStatus: PrecisionTradePosition['status'] = 'SL_EXIT';
     let exitReason = '';
 
-    // 0. Profit-Protection Trailing Mode on Target Price Achievement (DO NOT auto-exit on target):
+    // 0. Profit-Protection Trailing Mode on Target Price Achievement (DO NOT auto-exit on target activation tick):
     // Lock targetPrice as the mandatory minimum SL floor and trail upward dynamically to capture extended momentum.
+    let justArmedTargetFloor = false;
     if (
       typeof trade.targetPrice === 'number' &&
       trade.targetPrice > 0 &&
       ltp >= trade.targetPrice
     ) {
+      justArmedTargetFloor = trade.activeStopLoss < trade.targetPrice;
       const trailStep = roundToTick(Math.min(10, Math.max(TICK_SIZE * 10, trade.highestPremium * 0.03)));
       const targetProtectedFloor = roundToTick(
         Math.max(trade.activeStopLoss, trade.targetPrice, trade.highestPremium - trailStep)
@@ -3957,8 +3977,8 @@ class PrecisionTradingEngine {
       }
     }
 
-    // 3. Hard / Breakeven / Protected Stop-Loss check
-    if (!shouldExit && ltp <= trade.activeStopLoss) {
+    // 3. Hard / Breakeven / Protected Stop-Loss check (skip on exact target-activation tick)
+    if (!shouldExit && !justArmedTargetFloor && ltp <= trade.activeStopLoss) {
       shouldExit = true;
       if (trade.exitStage === 'STAGE_1_BREAKEVEN_PLUS_2') {
         exitStatus = 'STAGE_1_BE_EXIT';

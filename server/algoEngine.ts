@@ -577,13 +577,18 @@ export class AlgoTradingEngine {
           }
         }
 
-        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately):
+        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick):
         // Lock premiumTarget / targetPrice as the mandatory minimum SL floor and trail dynamically upward.
         const isTargetHit =
           (pos.premiumTarget && liveOptionPrem >= pos.premiumTarget) ||
           (pos.optionType === 'CE' ? ltp >= pos.targetPrice : ltp <= pos.targetPrice);
+        let justArmedOptionTargetFloor = false;
 
         if (isTargetHit) {
+          justArmedOptionTargetFloor =
+            !pos.trailingStopActivated ||
+            (typeof pos.premiumTarget === 'number' &&
+              (pos.premiumStopLoss ?? 0) < pos.premiumTarget);
           const peakPrem = Math.max(pos.trailingHighWaterMark ?? liveOptionPrem, liveOptionPrem);
           pos.trailingHighWaterMark = peakPrem;
           const tightTrail = Number(Math.min(10, Math.max(1, peakPrem * 0.04)).toFixed(2));
@@ -606,8 +611,9 @@ export class AlgoTradingEngine {
 
         // Stop-Loss Check (Premium SL or Spot SL — includes target-protected trailing floor)
         const isStopLossHit =
-          (pos.premiumStopLoss && liveOptionPrem <= pos.premiumStopLoss) ||
-          (pos.optionType === 'CE' ? ltp <= pos.stopLossPrice : ltp >= pos.stopLossPrice);
+          !justArmedOptionTargetFloor &&
+          ((pos.premiumStopLoss && liveOptionPrem <= pos.premiumStopLoss) ||
+            (pos.optionType === 'CE' ? ltp <= pos.stopLossPrice : ltp >= pos.stopLossPrice));
 
         if (isStopLossHit) {
           const exitStatus = pos.trailingStopActivated && pos.pnl > 0 ? 'TARGET_HIT' : 'SL_HIT';
@@ -649,8 +655,10 @@ export class AlgoTradingEngine {
           }
         }
 
-        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately)
+        // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick)
+        let justArmedSpotTargetFloor = false;
         if (ltp >= pos.targetPrice) {
+          justArmedSpotTargetFloor = !pos.trailingStopActivated || pos.stopLossPrice < pos.targetPrice;
           const peakSpot = Math.max(pos.trailingHighWaterMark ?? ltp, ltp);
           pos.trailingHighWaterMark = peakSpot;
           const tightFloor = Number(
@@ -662,7 +670,7 @@ export class AlgoTradingEngine {
           pos.trailingStopActivated = true;
         }
 
-        if (ltp <= pos.stopLossPrice) {
+        if (!justArmedSpotTargetFloor && ltp <= pos.stopLossPrice) {
           const exitStatus = pos.trailingStopActivated && pos.pnl > 0 ? 'TARGET_HIT' : 'SL_HIT';
           if (pos.executionMode === 'BROKER_LIVE') {
             void this.executeBrokerLiveExit(pos, ltp, exitStatus, currentTimeStr);
@@ -780,11 +788,11 @@ export class AlgoTradingEngine {
     for (const stock of qualifiedStocks) {
       if (this.activePositions.length + this.inFlightEntrySymbols.size >= this.maxOpenPositions) break;
       const currentTotalTrades = this.tradeHistory.length + this.activePositions.length;
-      if (
-        drawdownEval.active &&
-        drawdownEval.maxTradesAllowed !== null &&
-        currentTotalTrades >= drawdownEval.maxTradesAllowed
-      ) {
+      const effectiveDailyTradeCap =
+        drawdownEval.active && drawdownEval.maxTradesAllowed !== null
+          ? Math.min(this.dailyTradeLimit, drawdownEval.maxTradesAllowed)
+          : this.dailyTradeLimit;
+      if (currentTotalTrades >= effectiveDailyTradeCap) {
         break;
       }
       if (openSymbols.has(stock.symbol) || this.inFlightEntrySymbols.has(stock.symbol)) continue;
@@ -804,11 +812,12 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} CE`;
 
         const costPerLot = lotSize * estimatedPremium;
+        if (!Number.isFinite(costPerLot) || costPerLot <= 0) continue;
         const drawdownLotsCall = drawdownEval.active ? drawdownEval.enforcedLots : null;
         const numberOfLots =
           drawdownLotsCall !== null
             ? drawdownLotsCall
-            : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
+            : Math.max(1, Math.min(this.tradeQuantityLots, Math.max(1, Math.floor(this.capitalPerTrade / costPerLot))));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
 
@@ -876,11 +885,12 @@ export class AlgoTradingEngine {
         const optionSymbol = stock.atmContractSymbol || `${symbol} ${atmStrike} PE`;
 
         const costPerLot = lotSize * estimatedPremium;
+        if (!Number.isFinite(costPerLot) || costPerLot <= 0) continue;
         const drawdownLotsPut = drawdownEval.active ? drawdownEval.enforcedLots : null;
         const numberOfLots =
           drawdownLotsPut !== null
             ? drawdownLotsPut
-            : Math.max(1, Math.min(5, Math.floor(this.capitalPerTrade / costPerLot)));
+            : Math.max(1, Math.min(this.tradeQuantityLots, Math.max(1, Math.floor(this.capitalPerTrade / costPerLot))));
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
 

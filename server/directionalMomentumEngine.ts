@@ -1715,19 +1715,19 @@ class DirectionalMomentumEngine {
           ? Number((((currentPremium - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2))
           : 0;
 
-      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit immediately):
-      // Lock targetPrice as the mandatory minimum trailing SL floor and trail dynamically upward.
+      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick):
+      // Lock targetPrice as the mandatory minimum trailing SL floor and trail dynamically upward,
+      // while strictly exiting whenever price retraces to or below the raised trailing SL on subsequent ticks.
       let effectiveActiveSl = evalSl.activeTrailingSl;
-      let shouldExitNow = evalSl.shouldExit;
+      let justArmedTargetFloor = false;
       if (currentPremium >= pos.targetPrice) {
+        justArmedTargetFloor = pos.activeTrailingSl < pos.targetPrice;
         const trailStep = Number(Math.min(10, Math.max(1, evalSl.highestPremium * 0.035)).toFixed(2));
         effectiveActiveSl = Number(
           Math.max(evalSl.activeTrailingSl, pos.targetPrice, evalSl.highestPremium - trailStep).toFixed(2)
         );
-        shouldExitNow = false;
-      } else if (currentPremium <= effectiveActiveSl) {
-        shouldExitNow = true;
       }
+      const shouldExitNow = !justArmedTargetFloor && currentPremium <= effectiveActiveSl;
 
       db.prepare(
         `UPDATE Directional_Momentum_Trades SET

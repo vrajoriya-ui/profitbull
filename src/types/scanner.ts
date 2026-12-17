@@ -1199,6 +1199,8 @@ export interface DailyPerformanceSummaryMetrics {
   winRatePct: number;
   totalProfit: number;
   totalLoss: number;
+  realizedPnl?: number;
+  unrealizedPnl?: number;
   netPnl: number;
   avgRiskRewardRatio: number;
   totalTradedVolume: number;

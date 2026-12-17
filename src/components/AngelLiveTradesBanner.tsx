@@ -406,8 +406,8 @@ export const AngelLiveTradesBanner: React.FC<AngelLiveTradesBannerProps> = ({
                 >
                   {totalUnrealizedPnl >= 0 ? <TrendingUp size={20} /> : <TrendingDown size={20} />}
                   <span>
-                    {totalUnrealizedPnl >= 0 ? '+' : ''}₹
-                    {totalUnrealizedPnl.toLocaleString('en-IN', {
+                    {totalUnrealizedPnl > 0 ? '+' : totalUnrealizedPnl < 0 ? '-' : ''}₹
+                    {Math.abs(totalUnrealizedPnl).toLocaleString('en-IN', {
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
                     })}
@@ -417,7 +417,7 @@ export const AngelLiveTradesBanner: React.FC<AngelLiveTradesBannerProps> = ({
 
               <div className="text-xs flex items-center justify-between gap-2">
                 <span className="text-slate-400 font-mono tabular-nums">
-                  Realized: ₹{totalRealizedPnl.toFixed(0)}
+                  Realized: {totalRealizedPnl > 0 ? '+' : totalRealizedPnl < 0 ? '-' : ''}₹{Math.abs(totalRealizedPnl).toFixed(0)}
                 </span>
                 {onNavigateToPerformance && (
                   <button
