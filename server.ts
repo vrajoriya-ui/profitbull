@@ -31,6 +31,7 @@ import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsServ
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
 import { combinedPnlService } from './server/combinedPnlService.ts';
 import { profitLockMtmEngine } from './server/profitLockMtmEngine.ts';
+import { adminTradingStrategyStore } from './server/adminTradingStrategyStore.ts';
 import { manualTradeLimitsService } from './server/manualTradeLimitsService.ts';
 import { integratedQualificationEngine } from './server/integratedQualificationEngine.ts';
 import { brokerMarketDataService } from './server/brokerMarketDataService.ts';
@@ -4880,6 +4881,60 @@ async function startServer() {
       res.status(400).json({
         success: false,
         error: err?.message || 'Failed to update global trading rules.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // CENTRALIZED ADMIN STRATEGY CONTROL PANEL (`admin_config/trading_strategy`)
+  // ============================================================================
+  app.get('/api/admin/trading-strategy', (req, res) => {
+    const admin = (req as any).authSession;
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    res.json({
+      success: true,
+      strategy: adminTradingStrategyStore.getStrategy(),
+    });
+  });
+
+  app.post('/api/admin/trading-strategy', (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const body = req.body || {};
+      const rawInputs =
+        body.admin_inputs && typeof body.admin_inputs === 'object' ? body.admin_inputs : body;
+      const applied = adminTradingStrategyStore.applyStrategy(
+        rawInputs,
+        admin.email || 'Admin',
+        typeof body.updated_at === 'string' ? body.updated_at : null
+      );
+
+      subscriptionService.logAudit({
+        actorEmail: admin.email || 'Admin',
+        actorRole: 'ADMIN',
+        action: 'ADMIN_TRADING_STRATEGY_UPDATED',
+        entityType: 'Admin_Trading_Strategy',
+        entityId: 'trading_strategy',
+        details: {
+          admin_inputs: applied.admin_inputs,
+          auto_computed: applied.auto_computed,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        strategy: applied,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Invalid trading strategy parameters.',
       });
     }
   });

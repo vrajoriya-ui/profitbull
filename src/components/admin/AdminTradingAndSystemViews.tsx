@@ -54,6 +54,7 @@ import {
   formatInrCompact,
 } from './AdminConsoleShared';
 import { MasterTradingControlPanel } from './MasterTradingControlPanel';
+import { AdminStrategyControlPanel } from './AdminStrategyControlPanel';
 
 interface AdminTradingAndSystemViewsProps {
   section:
@@ -2374,6 +2375,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   // =========================================================================
   return (
     <div className="space-y-5 pb-fade-in">
+      <AdminStrategyControlPanel onNotify={onNotify} />
       <MasterTradingControlPanel
         globalModeStatus={globalModeStatus}
         activeGlobalMode={activeGlobalMode}

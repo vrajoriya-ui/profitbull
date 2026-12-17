@@ -58,7 +58,7 @@ service cloud.firestore {
         seg.MCX_COMMODITY is bool;
     }
 
-    function allowedConfigKeys() {
+    function requiredConfigKeys() {
       return [
         'configKey',
         'require_candle_close_confirmation',
@@ -132,6 +132,81 @@ service cloud.firestore {
       ];
     }
 
+    function allowedConfigKeys() {
+      return [
+        'configKey',
+        'require_candle_close_confirmation',
+        'require_vwap_alignment',
+        'sideways_market_filter_enabled',
+        'min_risk_reward_ratio',
+        'adx_period',
+        'adx_min_threshold',
+        'breakout_body_atr_multiplier',
+        'min_signal_score',
+        'volume_surge_multiplier',
+        'rsi_bullish_min',
+        'rsi_bullish_max',
+        'rsi_bearish_min',
+        'rsi_bearish_max',
+        'block_opening_start_ist',
+        'block_opening_end_ist',
+        'nse_last_entry_time_ist',
+        'mcx_last_entry_time_ist',
+        'auto_square_off_time_ist',
+        'mcx_square_off_time_ist',
+        'enabled_segments',
+        'strike_selection_mode',
+        'target_delta_min',
+        'target_delta_max',
+        'expiry_rollover_to_next_week',
+        'expiry_rollover_time_ist',
+        'max_bid_ask_spread_pct',
+        'order_execution_type',
+        'limit_chase_tick_offset',
+        'limit_chase_max_pct',
+        'limit_chase_timeout_sec',
+        'auto_trading_enabled',
+        'scanner_enabled',
+        'initial_sl_atr_multiplier',
+        'breakeven_trigger_rr',
+        'breakeven_brokerage_buffer_inr',
+        'partial_book_pct',
+        'partial_book_rr',
+        'runner_trail_mode',
+        'chandelier_atr_multiplier',
+        'time_exit_enabled',
+        'time_exit_candles',
+        'time_exit_min_rr',
+        'trailing_sl_enabled',
+        'account_capital_inr',
+        'risk_per_trade_pct',
+        'max_risk_per_trade_inr',
+        'max_trades_per_day',
+        'max_open_positions',
+        'max_consecutive_losses',
+        'cooldown_after_2_losses_min',
+        'daily_max_loss_inr',
+        'daily_profit_target_inr',
+        'daily_profit_lock_trigger_pct',
+        'daily_profit_lock_protect_pct',
+        'no_recovery_averaging',
+        'drawdown_mode_enabled',
+        'drawdown_trade_count',
+        'drawdown_lot_size',
+        'custom_lot_size_override',
+        'quantity_multiplier',
+        'auto_refresh_interval_sec',
+        'notifications_audio_enabled',
+        'notifications_vibration_enabled',
+        'notifications_browser_enabled',
+        'global_trading_mode',
+        'version',
+        'updatedByUid',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
     function mutableConfigKeys() {
       return [
         'require_candle_close_confirmation',
@@ -185,6 +260,7 @@ service cloud.firestore {
         'max_consecutive_losses',
         'cooldown_after_2_losses_min',
         'daily_max_loss_inr',
+        'daily_profit_target_inr',
         'daily_profit_lock_trigger_pct',
         'daily_profit_lock_protect_pct',
         'no_recovery_averaging',
@@ -268,6 +344,7 @@ service cloud.firestore {
         data.max_consecutive_losses is number && data.max_consecutive_losses >= 1 && data.max_consecutive_losses <= 5 &&
         data.cooldown_after_2_losses_min is number && data.cooldown_after_2_losses_min >= 5 && data.cooldown_after_2_losses_min <= 240 &&
         data.daily_max_loss_inr is number && data.daily_max_loss_inr >= 300 && data.daily_max_loss_inr <= 500000 &&
+        (!('daily_profit_target_inr' in data) || (data.daily_profit_target_inr is number && data.daily_profit_target_inr >= 100 && data.daily_profit_target_inr <= 1000000)) &&
         data.daily_profit_lock_trigger_pct is number && data.daily_profit_lock_trigger_pct >= 0.5 && data.daily_profit_lock_trigger_pct <= 20.0 &&
         data.daily_profit_lock_protect_pct is number && data.daily_profit_lock_protect_pct >= 20 && data.daily_profit_lock_protect_pct <= 90 &&
         data.no_recovery_averaging is bool &&
@@ -292,7 +369,7 @@ service cloud.firestore {
     }
 
     function isValidGlobalAdminSettings(data) {
-      return data.keys().hasAll(allowedConfigKeys()) &&
+      return data.keys().hasAll(requiredConfigKeys()) &&
         data.keys().hasOnly(allowedConfigKeys()) &&
         isValidEntryFilters(data) &&
         isValidMomentumAndWindows(data) &&
@@ -879,7 +956,7 @@ service cloud.firestore {
             isVerifiedEmail() &&
             request.auth.uid == userId &&
             incoming().adminEnforcedTarget == existing().adminEnforcedTarget &&
-            incoming().get('adminOverrideTargetAmount', null) == existing().get('adminOverrideTargetAmount', null) &&
+            !incoming().diff(existing()).affectedKeys().hasAny(['adminEnforcedTarget', 'adminOverrideTargetAmount']) &&
             (
               (
                 existing().adminEnforcedTarget == false &&
@@ -918,6 +995,142 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(mutableIntradayProfitStateKeys()) &&
+        isAdmin();
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // Centralized Admin Strategy Control Panel (`admin_config/trading_strategy`)
+    // Non-PII strategy inputs & auto-computed parameters; strictly Admin write.
+    // =========================================================================
+
+    function allowedAdminTradingStrategyKeys() {
+      return [
+        'configKey',
+        'admin_inputs',
+        'auto_computed',
+        'updated_by',
+        'updated_by_uid',
+        'created_at',
+        'updated_at'
+      ];
+    }
+
+    function mutableAdminTradingStrategyKeys() {
+      return [
+        'admin_inputs',
+        'auto_computed',
+        'updated_by',
+        'updated_by_uid',
+        'updated_at'
+      ];
+    }
+
+    function allowedAdminStrategyInputKeys() {
+      return [
+        'daily_profit_target',
+        'instrument',
+        'lot_size',
+        'avg_target_points',
+        'risk_reward_ratio',
+        'charges_buffer_pct',
+        'max_allowed_lots',
+        'min_signal_score_pct',
+        'pause_after_target',
+        'pause_after_max_loss',
+        'monotonic_tsl_enforced'
+      ];
+    }
+
+    function allowedAutoComputedStrategyKeys() {
+      return [
+        'gross_target',
+        'calculated_lots',
+        'total_quantity',
+        'max_daily_loss',
+        'sl_points_per_trade',
+        'breakeven_trigger_pnl',
+        'profit_lock_trigger_pnl',
+        'max_lots_cap_hit'
+      ];
+    }
+
+    function isValidStrategyInstrument(inst) {
+      return inst is string &&
+        inst.size() >= 3 &&
+        inst.size() <= 32 &&
+        (
+          inst == 'NIFTY' ||
+          inst == 'BANKNIFTY' ||
+          inst == 'SENSEX' ||
+          inst == 'FINNIFTY' ||
+          inst == 'MCX_CRUDEOIL' ||
+          inst == 'MCX_GOLDM' ||
+          inst == 'MCX_NATURALGAS'
+        );
+    }
+
+    function isValidAdminStrategyInputs(inp) {
+      return inp is map &&
+        inp.keys().hasAll(allowedAdminStrategyInputKeys()) &&
+        inp.keys().hasOnly(allowedAdminStrategyInputKeys()) &&
+        inp.daily_profit_target is number && inp.daily_profit_target > 0 && inp.daily_profit_target <= 10000000 &&
+        isValidStrategyInstrument(inp.instrument) &&
+        inp.lot_size is int && inp.lot_size >= 1 && inp.lot_size <= 50000 &&
+        inp.avg_target_points is number && inp.avg_target_points > 0 && inp.avg_target_points <= 50000 &&
+        inp.risk_reward_ratio is number && inp.risk_reward_ratio >= 0.05 && inp.risk_reward_ratio <= 2.0 &&
+        inp.charges_buffer_pct is number && inp.charges_buffer_pct >= 0 && inp.charges_buffer_pct <= 50 &&
+        inp.max_allowed_lots is int && inp.max_allowed_lots >= 1 && inp.max_allowed_lots <= 500 &&
+        inp.min_signal_score_pct is number && inp.min_signal_score_pct >= 50 && inp.min_signal_score_pct <= 100 &&
+        inp.pause_after_target is bool &&
+        inp.pause_after_max_loss is bool &&
+        inp.monotonic_tsl_enforced is bool && inp.monotonic_tsl_enforced == true;
+    }
+
+    function isValidAutoComputedStrategy(comp) {
+      return comp is map &&
+        comp.keys().hasAll(allowedAutoComputedStrategyKeys()) &&
+        comp.keys().hasOnly(allowedAutoComputedStrategyKeys()) &&
+        comp.gross_target is number && comp.gross_target > 0 && comp.gross_target <= 15000000 &&
+        comp.calculated_lots is int && comp.calculated_lots >= 1 && comp.calculated_lots <= 500 &&
+        comp.total_quantity is int && comp.total_quantity >= 1 && comp.total_quantity <= 25000000 &&
+        comp.max_daily_loss is number && comp.max_daily_loss > 0 && comp.max_daily_loss <= 20000000 &&
+        comp.sl_points_per_trade is number && comp.sl_points_per_trade > 0 && comp.sl_points_per_trade <= 1000000 &&
+        comp.breakeven_trigger_pnl is number && comp.breakeven_trigger_pnl > 0 && comp.breakeven_trigger_pnl <= 10000000 &&
+        comp.profit_lock_trigger_pnl is number && comp.profit_lock_trigger_pnl > 0 && comp.profit_lock_trigger_pnl <= 10000000 &&
+        comp.max_lots_cap_hit is bool;
+    }
+
+    function isValidAdminTradingStrategy(data) {
+      return data.keys().hasAll(allowedAdminTradingStrategyKeys()) &&
+        data.keys().hasOnly(allowedAdminTradingStrategyKeys()) &&
+        data.configKey is string && data.configKey == 'trading_strategy' && data.configKey.size() <= 64 &&
+        isValidAdminStrategyInputs(data.admin_inputs) &&
+        isValidAutoComputedStrategy(data.auto_computed) &&
+        data.updated_by is string && data.updated_by.size() >= 1 && data.updated_by.size() <= 160 &&
+        isValidId(data.updated_by_uid) && data.updated_by_uid == request.auth.uid &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    match /admin_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'trading_strategy';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(configId) &&
+        configId == 'trading_strategy' &&
+        isValidAdminTradingStrategy(incoming()) &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(configId) &&
+        configId == 'trading_strategy' &&
+        isValidAdminTradingStrategy(incoming()) &&
+        incoming().configKey == existing().configKey &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableAdminTradingStrategyKeys()) &&
         isAdmin();
       allow delete: if false;
     }
