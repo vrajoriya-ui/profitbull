@@ -58,6 +58,64 @@ service cloud.firestore {
         seg.MCX_COMMODITY is bool;
     }
 
+    function isValidStrategyModules(m) {
+      return m is map &&
+        m.keys().hasAll([
+          'precision_rules_engine',
+          'qualified_stocks_options',
+          'directional_momentum',
+          'high_vol_options_trail_sl',
+          'sensex_options_scalping'
+        ]) &&
+        m.keys().hasOnly([
+          'precision_rules_engine',
+          'qualified_stocks_options',
+          'directional_momentum',
+          'high_vol_options_trail_sl',
+          'sensex_options_scalping'
+        ]) &&
+        m.precision_rules_engine is bool &&
+        m.qualified_stocks_options is bool &&
+        m.directional_momentum is bool &&
+        m.high_vol_options_trail_sl is bool &&
+        m.sensex_options_scalping is bool;
+    }
+
+    function isValidSensexScalping(s) {
+      return s is map &&
+        s.keys().hasAll([
+          'sl_mode',
+          'fixed_sl_points',
+          'limit_buffer_points',
+          'max_spread_points',
+          'post_sl_cooldown_min',
+          'scalping_timeframe',
+          'adx_min_threshold',
+          'volume_multiplier_min',
+          'partial_exit_enabled'
+        ]) &&
+        s.keys().hasOnly([
+          'sl_mode',
+          'fixed_sl_points',
+          'limit_buffer_points',
+          'max_spread_points',
+          'post_sl_cooldown_min',
+          'scalping_timeframe',
+          'adx_min_threshold',
+          'volume_multiplier_min',
+          'partial_exit_enabled'
+        ]) &&
+        s.sl_mode is string && (s.sl_mode == 'FIXED_POINTS' || s.sl_mode == 'ATR_1X') &&
+        s.fixed_sl_points is number && s.fixed_sl_points >= 10 && s.fixed_sl_points <= 40 &&
+        s.limit_buffer_points is number && s.limit_buffer_points >= 0.05 && s.limit_buffer_points <= 10.0 &&
+        s.max_spread_points is number && s.max_spread_points >= 0.5 && s.max_spread_points <= 10.0 &&
+        s.post_sl_cooldown_min is number && s.post_sl_cooldown_min >= 5 && s.post_sl_cooldown_min <= 15 &&
+        s.scalping_timeframe is string && (s.scalping_timeframe == '1m' || s.scalping_timeframe == '3m') &&
+        s.adx_min_threshold is number && s.adx_min_threshold >= 10 && s.adx_min_threshold <= 35 &&
+        s.volume_multiplier_min is number && s.volume_multiplier_min >= 1.0 && s.volume_multiplier_min <= 3.0 &&
+        s.partial_exit_enabled is bool;
+    }
+
     function requiredConfigKeys() {
       return [
         'configKey',
@@ -155,6 +213,8 @@ service cloud.firestore {
         'auto_square_off_time_ist',
         'mcx_square_off_time_ist',
         'enabled_segments',
+        'strategy_modules',
+        'sensex_scalping',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -229,6 +289,8 @@ service cloud.firestore {
         'auto_square_off_time_ist',
         'mcx_square_off_time_ist',
         'enabled_segments',
+        'strategy_modules',
+        'sensex_scalping',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -371,6 +433,8 @@ service cloud.firestore {
     function isValidGlobalAdminSettings(data) {
       return data.keys().hasAll(requiredConfigKeys()) &&
         data.keys().hasOnly(allowedConfigKeys()) &&
+        (!('strategy_modules' in data) || isValidStrategyModules(data.strategy_modules)) &&
+        (!('sensex_scalping' in data) || isValidSensexScalping(data.sensex_scalping)) &&
         isValidEntryFilters(data) &&
         isValidMomentumAndWindows(data) &&
         isValidStrikeAndExecution(data) &&

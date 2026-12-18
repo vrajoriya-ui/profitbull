@@ -4,6 +4,8 @@ import {
   Activity,
   Bell,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cloud,
   Crosshair,
@@ -22,12 +24,16 @@ import {
   TrendingDown,
   Unlink,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   CentralizedConfigReadiness,
   GlobalTradingMode,
   GlobalTradingModeStatus,
   PrecisionAlertEntry,
+  SensexScalpingSettingsConfig,
+  StrategyModuleKey,
+  StrategyModulesConfig,
   SystemTradingConfig,
   UnifiedActivePositionOverrideItem,
 } from '../../types/scanner';
@@ -93,6 +99,58 @@ const TABS: Array<{
   { id: 'system', label: 'System & Polling', icon: Settings2 },
 ];
 
+const DEFAULT_STRATEGY_MODULES: StrategyModulesConfig = {
+  precision_rules_engine: true,
+  qualified_stocks_options: true,
+  directional_momentum: true,
+  high_vol_options_trail_sl: true,
+  sensex_options_scalping: true,
+};
+
+const DEFAULT_SENSEX_SCALPING: SensexScalpingSettingsConfig = {
+  sl_mode: 'FIXED_POINTS',
+  fixed_sl_points: 20,
+  limit_buffer_points: 1.5,
+  max_spread_points: 2.5,
+  post_sl_cooldown_min: 7,
+  scalping_timeframe: '1m',
+  adx_min_threshold: 18,
+  volume_multiplier_min: 1.2,
+  partial_exit_enabled: true,
+};
+
+const STRATEGY_MODULE_ITEMS: Array<{
+  key: StrategyModuleKey;
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    key: 'precision_rules_engine',
+    label: 'Precision Rules Engine',
+    subtitle: '15m/5m ADX, VWAP, Supertrend & 3-stage exits',
+  },
+  {
+    key: 'qualified_stocks_options',
+    label: 'Qualified Stocks / Options',
+    subtitle: 'Fast-moving ATM F&O options & NSE stock scanner',
+  },
+  {
+    key: 'directional_momentum',
+    label: 'Directional Momentum',
+    subtitle: '1m/5m EMA 9/21 + VWAP + HH/HL breakout entries',
+  },
+  {
+    key: 'high_vol_options_trail_sl',
+    label: 'High Vol Options & Trail SL',
+    subtitle: 'Strike-wise OI/volume surge with premium trailing SL',
+  },
+  {
+    key: 'sensex_options_scalping',
+    label: 'SENSEX Options (BSE) Scalping',
+    subtitle: 'Isolated BSE BFO protective LIMIT scalping engine',
+  },
+];
+
 interface PositionEditDraft {
   targetPrice: string;
   stopLossPrice: string;
@@ -101,7 +159,7 @@ interface PositionEditDraft {
 
 export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps> = ({
   isModal = false,
-  initialTab = 'broker',
+  initialTab = 'rules',
   onClose,
   globalModeStatus: externalModeStatus,
   activeGlobalMode: externalActiveMode,
@@ -175,6 +233,12 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   // Tab 4: Local fallback busy states when opened in modal
   const [internalRunningChecks, setInternalRunningChecks] = useState(false);
   const [internalLogoutAllBusy, setInternalLogoutAllBusy] = useState(false);
+
+  // Master Controls: Emergency Stop status + LIVE confirmation modal + SENSEX collapsible section
+  const [emergencyStopActive, setEmergencyStopActive] = useState(false);
+  const [clearingEmergencyStop, setClearingEmergencyStop] = useState(false);
+  const [pendingLiveConfirm, setPendingLiveConfirm] = useState(false);
+  const [sensexParamsExpanded, setSensexParamsExpanded] = useState(false);
 
   // Firestore Cloud Persistence Auth State
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() =>
@@ -259,6 +323,16 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           effectiveConfig = {
             ...effectiveConfig,
             ...cloudSnap.config,
+            strategy_modules: {
+              ...DEFAULT_STRATEGY_MODULES,
+              ...(effectiveConfig.strategy_modules || {}),
+              ...(cloudSnap.config.strategy_modules || {}),
+            },
+            sensex_scalping: {
+              ...DEFAULT_SENSEX_SCALPING,
+              ...(effectiveConfig.sensex_scalping || {}),
+              ...(cloudSnap.config.sensex_scalping || {}),
+            },
             enabled_segments: {
               ...effectiveConfig.enabled_segments,
               ...(cloudSnap.config.enabled_segments || {}),
@@ -283,8 +357,20 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           setCloudSyncedAt(cloudSnap.updatedAt);
         }
 
-        setSavedConfig(effectiveConfig);
-        setDraft(effectiveConfig);
+        const normalizedConfig: SystemTradingConfig = {
+          ...effectiveConfig,
+          strategy_modules: {
+            ...DEFAULT_STRATEGY_MODULES,
+            ...(effectiveConfig.strategy_modules || {}),
+          },
+          sensex_scalping: {
+            ...DEFAULT_SENSEX_SCALPING,
+            ...(effectiveConfig.sensex_scalping || {}),
+          },
+        };
+
+        setSavedConfig(normalizedConfig);
+        setDraft(normalizedConfig);
         if (json.configReadiness) {
           setConfigReadiness(json.configReadiness);
         }
@@ -355,9 +441,22 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     }
   }, []);
 
+  const loadEmergencyStopStatus = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/admin/autonomous-trading/status');
+      const json = await safeJsonResponse(res);
+      if (res.ok && json?.status) {
+        setEmergencyStopActive(Boolean(json.status.emergencyStopActive));
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     loadConfig(false);
-  }, [loadConfig]);
+    loadEmergencyStopStatus();
+  }, [loadConfig, loadEmergencyStopStatus]);
 
   useEffect(() => {
     if (activeTab === 'rules') {
@@ -407,11 +506,42 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLocalSuccess(null);
   };
 
-  const handleStandaloneModeSwitch = async (nextMode: GlobalTradingMode) => {
-    if (onRequestGlobalModeChange) {
-      onRequestGlobalModeChange(nextMode);
-      return;
-    }
+  const updateStrategyModule = (moduleKey: StrategyModuleKey, value: boolean) => {
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            strategy_modules: {
+              ...DEFAULT_STRATEGY_MODULES,
+              ...(prev.strategy_modules || {}),
+              [moduleKey]: value,
+            },
+          }
+        : prev
+    );
+    setLocalSuccess(null);
+  };
+
+  const updateSensexScalping = <K extends keyof SensexScalpingSettingsConfig>(
+    key: K,
+    value: SensexScalpingSettingsConfig[K]
+  ) => {
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            sensex_scalping: {
+              ...DEFAULT_SENSEX_SCALPING,
+              ...(prev.sensex_scalping || {}),
+              [key]: value,
+            },
+          }
+        : prev
+    );
+    setLocalSuccess(null);
+  };
+
+  const executeStandaloneModeSwitch = async (nextMode: GlobalTradingMode) => {
     if (nextMode === activeMode || internalModeBusy) return;
     setInternalModeBusy(true);
     setInternalModeError(null);
@@ -446,6 +576,60 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       onNotify?.('error', errText);
     } finally {
       setInternalModeBusy(false);
+    }
+  };
+
+  const handleStandaloneModeSwitch = async (nextMode: GlobalTradingMode) => {
+    if (onRequestGlobalModeChange) {
+      onRequestGlobalModeChange(nextMode);
+      return;
+    }
+    if (nextMode === activeMode || internalModeBusy) return;
+    if (nextMode === 'LIVE') {
+      setPendingLiveConfirm(true);
+      return;
+    }
+    await executeStandaloneModeSwitch(nextMode);
+  };
+
+  const handleClearEmergencyStop = async () => {
+    const runClear = async () => {
+      setClearingEmergencyStop(true);
+      setLocalError(null);
+      try {
+        const res = await authFetch('/api/admin/autonomous-trading/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'CLEAR_EMERGENCY_STOP' }),
+        });
+        const json = await safeJsonResponse(res);
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'Failed to clear Emergency Stop.');
+        }
+        setEmergencyStopActive(Boolean(json?.status?.emergencyStopActive ?? false));
+        const msg = 'Emergency Stop cleared across all trading engines.';
+        setLocalSuccess(msg);
+        onNotify?.('success', msg);
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to clear Emergency Stop.';
+        setLocalError(msg);
+        onNotify?.('error', msg);
+      } finally {
+        setClearingEmergencyStop(false);
+      }
+    };
+
+    if (onConfirm) {
+      onConfirm({
+        title: 'Clear Emergency Stop?',
+        message:
+          'This unlocks automated and manual trade execution across all enabled strategy modules. Re-enable Auto-Execute if needed.',
+        confirmLabel: 'Clear Emergency Stop',
+        tone: 'warning',
+        onConfirm: runClear,
+      });
+    } else {
+      await runClear();
     }
   };
 
@@ -886,6 +1070,95 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         </div>
       </div>
 
+      {/* Master Execution Controls Strip (Always Visible in Settings Console) */}
+      {draft && (
+        <div className="px-5 py-3 bg-[#091020] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-4">
+            {/* Master Auto-Execute Mode */}
+            <div className="flex items-center gap-2.5">
+              <Zap
+                size={14}
+                className={draft.auto_trading_enabled ? 'text-emerald-400' : 'text-slate-500'}
+              />
+              <div className="text-xs">
+                <span className="font-semibold text-white">Auto-Execute Mode</span>
+                <span
+                  className={`ml-1.5 font-mono text-[11px] font-semibold ${
+                    draft.auto_trading_enabled ? 'text-emerald-400' : 'text-slate-400'
+                  }`}
+                >
+                  {draft.auto_trading_enabled ? 'ON' : 'OFF'}
+                </span>
+              </div>
+              <ToggleSwitch
+                checked={draft.auto_trading_enabled}
+                onChange={(v) => updateField('auto_trading_enabled', v)}
+                label="Master Auto-Execute Mode"
+              />
+            </div>
+
+            <div className="h-5 w-px bg-slate-800 hidden sm:block" />
+
+            {/* Master Trading Mode (Paper / Live with Confirmation Modal) */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-300 whitespace-nowrap">
+                Trading Mode:
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-[#0B1221] p-0.5">
+                <button
+                  type="button"
+                  disabled={switchingGlobalMode || internalModeBusy}
+                  onClick={() => handleStandaloneModeSwitch('PAPER')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                    activeMode === 'PAPER'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Paper
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingGlobalMode || internalModeBusy}
+                  onClick={() => handleStandaloneModeSwitch('LIVE')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                    activeMode === 'LIVE'
+                      ? 'bg-rose-500 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Live
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Clear Emergency Stop Button */}
+          <div className="flex items-center gap-2">
+            {emergencyStopActive && (
+              <span className="text-[11px] font-mono font-semibold text-rose-400">
+                EMERGENCY STOP ACTIVE
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={clearingEmergencyStop}
+              onClick={handleClearEmergencyStop}
+              className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
+                emergencyStopActive
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white border border-rose-400/50'
+                  : 'border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300'
+              }`}
+            >
+              <ShieldAlert size={13} />
+              <span>
+                {clearingEmergencyStop ? 'Clearing...' : 'Clear Emergency Stop'}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Consolidated 4-Group Navigation Bar */}
       <div className="px-5 pt-3 bg-[#080E1B] border-b border-slate-800 flex items-center gap-1 overflow-x-auto">
         {TABS.map((tab) => {
@@ -1249,6 +1522,247 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             ============================================================ */}
             {activeTab === 'rules' && (
               <div className="space-y-5">
+                {/* Centralized Strategy Modules (ON/OFF) Master Switches */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Strategy Modules (ON/OFF)
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Single source of truth synced to Firestore. Turning any module OFF immediately blocks both automated and manual order execution for that engine.
+                      </p>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {
+                        STRATEGY_MODULE_ITEMS.filter(
+                          (item) =>
+                            (draft.strategy_modules?.[item.key] ??
+                              DEFAULT_STRATEGY_MODULES[item.key]) === true
+                        ).length
+                      }
+                      /{STRATEGY_MODULE_ITEMS.length} Active
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+                    {STRATEGY_MODULE_ITEMS.map((mod) => {
+                      const enabled =
+                        (draft.strategy_modules?.[mod.key] ??
+                          DEFAULT_STRATEGY_MODULES[mod.key]) === true;
+                      return (
+                        <div
+                          key={mod.key}
+                          className={`rounded-lg border p-3 flex flex-col justify-between gap-2.5 transition-colors ${
+                            enabled
+                              ? 'bg-[#0B1221] border-emerald-500/35'
+                              : 'bg-[#080E1B] border-slate-800 opacity-80'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white leading-snug">
+                                {mod.label}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                                {mod.subtitle}
+                              </div>
+                            </div>
+                            <ToggleSwitch
+                              checked={enabled}
+                              onChange={(v) => updateStrategyModule(mod.key, v)}
+                              label={`Toggle ${mod.label}`}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] font-mono pt-1 border-t border-slate-800/70">
+                            <span className="text-slate-500">Execution Gate</span>
+                            <span className={enabled ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                              {enabled ? 'ENABLED' : 'BLOCKED (OFF)'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Collapsible SENSEX Scalping Parameters (BSE BFO) */}
+                <div className="rounded-xl bg-[#070D19] border border-slate-800 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setSensexParamsExpanded((v) => !v)}
+                    className="w-full px-4 py-3 bg-[#0B1221] hover:bg-[#0F182B] flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center gap-2">
+                      {sensexParamsExpanded ? (
+                        <ChevronDown size={15} className="text-orange-400" />
+                      ) : (
+                        <ChevronRight size={15} className="text-orange-400" />
+                      )}
+                      <div>
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          SENSEX Scalping Parameters (BSE BFO)
+                        </h3>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Protective LIMIT buffer, SL mode, spread cap, post-SL cooldown, scalping timeframe, and momentum surge gates.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono text-[11px] text-slate-300 tabular-nums">
+                      <span>
+                        {(draft.sensex_scalping?.sl_mode ?? 'FIXED_POINTS') === 'ATR_1X'
+                          ? '1.0x ATR SL'
+                          : `${draft.sensex_scalping?.fixed_sl_points ?? 20}pt SL`}
+                      </span>
+                      <span className="text-slate-600">·</span>
+                      <span>LIMIT ±{Number(draft.sensex_scalping?.limit_buffer_points ?? 1.5).toFixed(2)}pt</span>
+                      <span className="text-slate-600">·</span>
+                      <span>{draft.sensex_scalping?.scalping_timeframe ?? '1m'} TF</span>
+                    </div>
+                  </button>
+
+                  {sensexParamsExpanded && (
+                    <div className="p-4 border-t border-slate-800 space-y-3">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs">
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">SL Mode</span>
+                          <select
+                            value={draft.sensex_scalping?.sl_mode ?? 'FIXED_POINTS'}
+                            onChange={(e) =>
+                              updateSensexScalping(
+                                'sl_mode',
+                                e.target.value === 'ATR_1X' ? 'ATR_1X' : 'FIXED_POINTS'
+                              )
+                            }
+                            className="w-full h-9 px-2 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                          >
+                            <option value="FIXED_POINTS">Fixed Pts</option>
+                            <option value="ATR_1X">1.0x ATR(14)</option>
+                          </select>
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">Fixed SL (pts)</span>
+                          <input
+                            type="number"
+                            min={10}
+                            max={40}
+                            step={0.5}
+                            value={draft.sensex_scalping?.fixed_sl_points ?? 20}
+                            onChange={(e) =>
+                              updateSensexScalping('fixed_sl_points', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">LIMIT Buffer (pts)</span>
+                          <input
+                            type="number"
+                            min={0.05}
+                            max={10}
+                            step={0.05}
+                            value={draft.sensex_scalping?.limit_buffer_points ?? 1.5}
+                            onChange={(e) =>
+                              updateSensexScalping('limit_buffer_points', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">Max Spread (pts)</span>
+                          <input
+                            type="number"
+                            min={0.5}
+                            max={10}
+                            step={0.25}
+                            value={draft.sensex_scalping?.max_spread_points ?? 2.5}
+                            onChange={(e) =>
+                              updateSensexScalping('max_spread_points', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">SL Cooldown (min)</span>
+                          <input
+                            type="number"
+                            min={5}
+                            max={15}
+                            step={1}
+                            value={draft.sensex_scalping?.post_sl_cooldown_min ?? 7}
+                            onChange={(e) =>
+                              updateSensexScalping('post_sl_cooldown_min', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">Scalping TF</span>
+                          <select
+                            value={draft.sensex_scalping?.scalping_timeframe ?? '1m'}
+                            onChange={(e) =>
+                              updateSensexScalping(
+                                'scalping_timeframe',
+                                e.target.value === '3m' ? '3m' : '1m'
+                              )
+                            }
+                            className="w-full h-9 px-2 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-orange-500"
+                          >
+                            <option value="1m">1m Entry / 5m Trend</option>
+                            <option value="3m">3m Entry / 5m Trend</option>
+                          </select>
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">ADX Min</span>
+                          <input
+                            type="number"
+                            min={10}
+                            max={35}
+                            step={1}
+                            value={draft.sensex_scalping?.adx_min_threshold ?? 18}
+                            onChange={(e) =>
+                              updateSensexScalping('adx_min_threshold', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-slate-400">Vol Surge (x)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={3}
+                            step={0.1}
+                            value={draft.sensex_scalping?.volume_multiplier_min ?? 1.2}
+                            onChange={(e) =>
+                              updateSensexScalping('volume_multiplier_min', Number(e.target.value))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-xs">
+                        <span className="text-slate-300">
+                          Partial Profit Booking (50% Exit @ 1:1.5R, trail remainder on 9-EMA)
+                        </span>
+                        <ToggleSwitch
+                          checked={draft.sensex_scalping?.partial_exit_enabled ?? true}
+                          onChange={(v) => updateSensexScalping('partial_exit_enabled', v)}
+                          label="SENSEX 50% Partial Exit at 1:1.5R"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Core 7 Mandatory Rule Gates */}
                 <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2546,18 +3060,67 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     </form>
   );
 
+  const liveConfirmModal = pendingLiveConfirm ? (
+    <div
+      className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Confirm Live Trading Mode"
+    >
+      <div className="w-full max-w-md rounded-xl bg-[#0B1221] border border-rose-500/45 p-5 space-y-4 shadow-2xl">
+        <div className="flex items-start gap-3">
+          <ShieldAlert size={20} className="text-rose-400 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-sm font-bold text-white">Enable LIVE Real-Money Trading?</h3>
+            <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+              Switching to LIVE mode routes orders from all enabled Strategy Modules directly to Angel One SmartAPI using real funds. Verified Static IP and SmartAPI session are required.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={() => setPendingLiveConfirm(false)}
+            className="h-9 px-3.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-xs font-medium text-slate-200 cursor-pointer"
+          >
+            Stay in Paper Mode
+          </button>
+          <button
+            type="button"
+            disabled={internalModeBusy}
+            onClick={async () => {
+              setPendingLiveConfirm(false);
+              await executeStandaloneModeSwitch('LIVE');
+            }}
+            className="h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            Confirm LIVE Mode
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (isModal) {
     return (
-      <div
-        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Master Trading Control Panel"
-      >
-        {panelBody}
-      </div>
+      <>
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Master Trading Control Panel"
+        >
+          {panelBody}
+        </div>
+        {liveConfirmModal}
+      </>
     );
   }
 
-  return panelBody;
+  return (
+    <>
+      {panelBody}
+      {liveConfirmModal}
+    </>
+  );
 };

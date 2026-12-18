@@ -26,6 +26,7 @@ import type {
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { TradingModeBadge } from './TradingModeBadge';
 import { PB_ICON_STROKE } from './ui/PremiumIcon';
+import { ControlledBySettingsBanner } from './admin/ControlledBySettingsBanner';
 
 interface HighVolumeOptionsPanelProps {
   compact?: boolean;
@@ -341,6 +342,13 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
 
   return (
     <div className="space-y-4">
+      {!compact && (
+        <ControlledBySettingsBanner
+          moduleName="High Vol Options & Trail SL"
+          moduleEnabled={dashboard?.config.enabled}
+          summaryText={`Auto-Execute: ${dashboard?.config.autoExecuteEnabled ? 'ON' : 'OFF'} · Max Concurrent ${dashboard?.config.maxOpenPositions ?? 2} · Max Spread ${dashboard?.config.maxSpreadPercent ?? 0.5}%`}
+        />
+      )}
       {/* Header, Segment Selector & Live/EOD Status */}
       <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -948,138 +956,37 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
         </section>
       )}
 
-      {/* TAB 4: SETTINGS & ADMIN RULES */}
+      {/* TAB 4: READ-ONLY SYNCED RULES & DATA FEED SUMMARY */}
       {isAdmin && activeTab === 'settings' && (
         <div className="space-y-4">
-          {/* Broker Market Data API Priority Card */}
-          <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-4">
+          {/* Read-Only Broker Market Data Routing Status */}
+          <div className="rounded-xl bg-[#0D1322] border border-slate-800/80 p-5 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/80 pb-3">
               <div className="flex items-start gap-2.5">
                 <Database size={16} className="text-orange-400 mt-0.5 shrink-0" />
                 <div>
                   <h3 className="text-sm font-semibold text-white">
-                    Broker Market Data API Priority (NSE NFO &amp; MCX)
+                    Market Data Feed Routing (Read-Only Summary)
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Route live option chain requests through your configured Broker API first to avoid exchange firewall blocks. Falls back to official NSE / MCX cookie sessions only when broker credentials are inactive.
+                    Broker API connections and strategy parameters are centrally controlled via Settings Console.
                   </p>
                 </div>
               </div>
               <span
-                className={`text-[11px] font-semibold px-2.5 py-1 rounded border ${
+                className={`text-[11px] font-mono font-semibold ${
                   brokerMarketData?.angelSessionActive || brokerMarketData?.hasAccessToken
-                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                    ? 'text-emerald-400'
+                    : 'text-slate-400'
                 }`}
               >
                 {brokerMarketData?.angelSessionActive
-                  ? 'Angel One Session Connected'
+                  ? 'Angel One Connected'
                   : brokerMarketData?.hasAccessToken
-                  ? 'Broker Token Saved'
+                  ? 'Broker Token Stored'
                   : 'Public Fallback Mode'}
               </span>
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              <label className="space-y-1.5">
-                <span className="text-slate-300 font-medium block">Primary Market Data Provider</span>
-                <select
-                  value={brokerProvider}
-                  onChange={(e) => setBrokerProvider(e.target.value as BrokerMarketDataProvider)}
-                  className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 text-white"
-                >
-                  <option value="ANGEL_ONE">Angel One SmartAPI (NFO + MCX Primary)</option>
-                  <option value="DHAN">Dhan HQ Market Data API</option>
-                  <option value="KITE_CONNECT">Kite Connect (Zerodha) API</option>
-                  <option value="UPSTOX">Upstox Market Data API</option>
-                  <option value="PUBLIC_ONLY">Public Exchange Feeds Only (NSE / MCX)</option>
-                </select>
-              </label>
-
-              <div className="flex items-end pb-1">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={brokerEnabled}
-                    onChange={(e) => setBrokerEnabled(e.target.checked)}
-                    className="rounded border-slate-700 bg-[#080E1C]"
-                  />
-                  <span>Prioritize Broker Market Data API before public NSE / MCX endpoints</span>
-                </label>
-              </div>
-            </div>
-
-            {brokerProvider === 'ANGEL_ONE' && (
-              <div className="rounded-lg bg-[#080E1C] border border-slate-800 px-3.5 py-2.5 text-xs text-slate-300">
-                Uses your active Angel One SmartAPI broker connection automatically for both{' '}
-                <span className="font-semibold text-white">NFO</span> (NSE Index &amp; Stock F&amp;O) and{' '}
-                <span className="font-semibold text-white">MCX</span> (Commodities) live quotes. No duplicate credentials needed.
-              </div>
-            )}
-
-            {(brokerProvider === 'DHAN' ||
-              brokerProvider === 'KITE_CONNECT' ||
-              brokerProvider === 'UPSTOX') && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                {brokerProvider === 'DHAN' && (
-                  <label className="space-y-1.5">
-                    <span className="text-slate-300 font-medium block">
-                      Dhan Client ID{' '}
-                      {brokerMarketData?.clientIdMasked && (
-                        <span className="text-emerald-400 font-mono text-[10px]">
-                          (Saved: {brokerMarketData.clientIdMasked})
-                        </span>
-                      )}
-                    </span>
-                    <input
-                      type="text"
-                      value={brokerClientId}
-                      onChange={(e) => setBrokerClientId(e.target.value)}
-                      placeholder="Enter Client ID to update"
-                      className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-                    />
-                  </label>
-                )}
-
-                {brokerProvider === 'KITE_CONNECT' && (
-                  <label className="space-y-1.5">
-                    <span className="text-slate-300 font-medium block">
-                      Kite API Key{' '}
-                      {brokerMarketData?.apiKeyMasked && (
-                        <span className="text-emerald-400 font-mono text-[10px]">
-                          (Saved: {brokerMarketData.apiKeyMasked})
-                        </span>
-                      )}
-                    </span>
-                    <input
-                      type="password"
-                      value={brokerApiKey}
-                      onChange={(e) => setBrokerApiKey(e.target.value)}
-                      placeholder="Enter API Key to update"
-                      className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-                    />
-                  </label>
-                )}
-
-                <label className="space-y-1.5 sm:col-span-2">
-                  <span className="text-slate-300 font-medium block">
-                    Access Token{' '}
-                    {brokerMarketData?.hasAccessToken && (
-                      <span className="text-emerald-400 font-mono text-[10px]">
-                        (Encrypted token stored)
-                      </span>
-                    )}
-                  </span>
-                  <input
-                    type="password"
-                    value={brokerAccessToken}
-                    onChange={(e) => setBrokerAccessToken(e.target.value)}
-                    placeholder="Enter fresh session access token (stored encrypted)"
-                    className="w-full rounded-lg bg-[#080E1C] border border-slate-700 px-3 py-2 font-mono text-white"
-                  />
-                </label>
-              </div>
-            )}
 
             {brokerMarketData?.priorityOrder && brokerMarketData.priorityOrder.length > 0 && (
               <div className="rounded-lg bg-[#080E1C] border border-slate-800/90 px-3.5 py-2.5 text-[11px] text-slate-400">
@@ -1087,27 +994,6 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                 <span>{brokerMarketData.priorityOrder.join(' → ')}</span>
               </div>
             )}
-
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800/80">
-              {brokerMarketData?.hasAccessToken && (
-                <button
-                  type="button"
-                  disabled={savingBrokerData}
-                  onClick={() => void handleSaveBrokerDataConfig(true)}
-                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-200 hover:text-white border border-slate-700 text-xs font-medium cursor-pointer transition-colors disabled:opacity-50"
-                >
-                  Clear Stored Credentials
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={savingBrokerData}
-                onClick={() => void handleSaveBrokerDataConfig(false)}
-                className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer transition-colors"
-              >
-                {savingBrokerData ? 'Saving...' : 'Save Market Data Priority'}
-              </button>
-            </div>
           </div>
 
           {/* Centralized Settings Console Summary (Single Source of Truth) */}
@@ -1132,7 +1018,7 @@ export const HighVolumeOptionsPanel: React.FC<HighVolumeOptionsPanelProps> = ({
                 title="Open centralized Settings Console"
                 className="px-3.5 py-2 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
               >
-                Edit in Settings Console
+                Open Settings Console
               </button>
             </div>
 

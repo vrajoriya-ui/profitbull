@@ -6,6 +6,10 @@ import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
+  assertStrategyModuleEnabled,
+  isStrategyModuleEnabled,
+} from './strategyModuleGate';
+import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
   roundToOptionTick,
@@ -1417,9 +1421,10 @@ class DirectionalMomentumEngine {
     }
   ): Promise<DirectionalMomentumTrade> {
     this.ensureSchema();
+    assertStrategyModuleEnabled('directional_momentum');
     const cfg = this.getConfig();
     if (!cfg.enabled) {
-      throw new Error('Strict Directional Momentum Strategy is disabled by Admin.');
+      throw new Error('Directional Momentum is disabled in Settings Console.');
     }
 
     const symbol = String(params.symbol || '').trim().toUpperCase();
@@ -1968,6 +1973,7 @@ class DirectionalMomentumEngine {
 
   public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
     this.ensureSchema();
+    if (!isStrategyModuleEnabled('directional_momentum')) return { placed: 0, symbols: [] };
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.autoExecuteEnabled) return { placed: 0, symbols: [] };
 

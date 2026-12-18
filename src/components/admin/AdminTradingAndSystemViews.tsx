@@ -55,6 +55,7 @@ import {
 } from './AdminConsoleShared';
 import { MasterTradingControlPanel } from './MasterTradingControlPanel';
 import { AdminStrategyControlPanel } from './AdminStrategyControlPanel';
+import { ControlledBySettingsBanner } from './ControlledBySettingsBanner';
 
 interface AdminTradingAndSystemViewsProps {
   section:
@@ -1178,6 +1179,10 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
 
     return (
       <div className="space-y-5 pb-fade-in">
+        <ControlledBySettingsBanner
+          moduleName="Qualified Stocks / Options"
+          summaryText="ATM F&O scanner, lot sizing, and auto-execution rules synced from Settings Console"
+        />
         {/* Fast-Moving ATM F&O Options Momentum Scanner Table */}
         <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
           <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">

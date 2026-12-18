@@ -5,6 +5,10 @@ import { nseOptionChainService, getInstrumentLotSize } from './nseOptionChainSer
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import {
+  assertStrategyModuleEnabled,
+  isStrategyModuleEnabled,
+} from './strategyModuleGate';
+import {
   DEFAULT_MAX_CONCURRENT_TRADES,
   STAGED_MAX_LOTS_PER_TRADE,
   TRANCHE_1_INITIAL_LOTS,
@@ -2903,6 +2907,7 @@ class PrecisionTradingEngine {
     bypassSessionCheckForPaperSim?: boolean;
   }): Promise<PrecisionTradePosition> {
     this.ensureSchema();
+    assertStrategyModuleEnabled('precision_rules_engine');
     const cfg = this.getConfig();
     const ist = getIstDateMeta();
     const symbolUpper = String(params.symbol || '').trim().toUpperCase();
@@ -4524,6 +4529,9 @@ class PrecisionTradingEngine {
 
   public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
     this.ensureSchema();
+    if (!isStrategyModuleEnabled('precision_rules_engine')) {
+      return { placed: 0, symbols: [] };
+    }
     const cfg = this.getConfig();
     if (!cfg.auto_trading_enabled) return { placed: 0, symbols: [] };
 

@@ -18,6 +18,7 @@ import type {
 } from '../types/scanner';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { TradingModeBadge } from './TradingModeBadge';
+import { ControlledBySettingsBanner } from './admin/ControlledBySettingsBanner';
 
 interface DirectionalMomentumPanelProps {
   isAdmin?: boolean;
@@ -194,6 +195,11 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
 
   return (
     <div className="space-y-5 pb-fade-in">
+      <ControlledBySettingsBanner
+        moduleName="Directional Momentum"
+        moduleEnabled={config.enabled}
+        summaryText={`Auto-Execute: ${config.autoExecuteEnabled ? 'ON' : 'OFF'} · Strike: ${config.preferItmOneStrike ? '1-Strike ITM' : 'ATM'} · Max Concurrent ${config.maxOpenPositions}`}
+      />
       {/* Header Row */}
       <div className="rounded-xl border border-slate-800/90 bg-[#0B1221] p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="space-y-1">
@@ -297,48 +303,36 @@ export const DirectionalMomentumPanel: React.FC<DirectionalMomentumPanelProps> =
         </div>
       </div>
 
-      {/* Admin Controls Strip */}
-      {isAdmin && (
-        <div className="rounded-xl border border-slate-800/90 bg-[#0B1221] p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <button
-              type="button"
-              disabled={savingConfig}
-              onClick={() =>
-                void handleUpdateConfig(
-                  { autoExecuteEnabled: !config.autoExecuteEnabled },
-                  `Auto-execution ${!config.autoExecuteEnabled ? 'enabled' : 'disabled'}.`
-                )
-              }
-              className={`min-h-[36px] px-3.5 py-1.5 rounded-lg border font-semibold whitespace-nowrap cursor-pointer transition-colors ${
-                config.autoExecuteEnabled
-                  ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300'
-                  : 'bg-[#0F182B] border-slate-700 text-slate-300 hover:text-white'
-              }`}
-            >
-              Auto-Execute: {config.autoExecuteEnabled ? 'ON' : 'OFF'}
-            </button>
-
-            <button
-              type="button"
-              disabled={savingConfig}
-              onClick={() =>
-                void handleUpdateConfig(
-                  { preferItmOneStrike: !config.preferItmOneStrike },
-                  `Strike preference set to ${!config.preferItmOneStrike ? '1-Strike ITM' : 'ATM'}.`
-                )
-              }
-              className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-semibold whitespace-nowrap cursor-pointer transition-colors"
-            >
-              Strike Priority: {config.preferItmOneStrike ? '1-Strike ITM' : 'ATM'}
-            </button>
-          </div>
-
-          <div className="text-[11px] text-slate-400 shrink-0">
-            Trading Mode is controlled in Settings
-          </div>
+      {/* Read-Only Synced Strategy Parameters Summary */}
+      <div className="rounded-xl border border-slate-800/90 bg-[#0B1221] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-slate-300">
+          <span>
+            Module:{' '}
+            <strong className={config.enabled ? 'text-emerald-400' : 'text-rose-400'}>
+              {config.enabled ? 'ON' : 'OFF'}
+            </strong>
+          </span>
+          <span>
+            Auto-Execute:{' '}
+            <strong className={config.autoExecuteEnabled ? 'text-emerald-400' : 'text-slate-400'}>
+              {config.autoExecuteEnabled ? 'ON' : 'OFF'}
+            </strong>
+          </span>
+          <span>
+            Strike Priority:{' '}
+            <strong className="text-white">{config.preferItmOneStrike ? '1-Strike ITM' : 'ATM'}</strong>
+          </span>
+          <span>
+            Max Spread: <strong className="text-white">{config.maxSpreadPercent}%</strong>
+          </span>
+          <span>
+            Vol Surge: <strong className="text-white">≥{config.minVolumeSurgeRatio}x</strong>
+          </span>
         </div>
-      )}
+        <span className="font-sans text-[11px] text-slate-500">
+          Read-only view · edit rules in Settings Console
+        </span>
+      </div>
 
       {/* Qualified Setups Section */}
       <section className="rounded-xl border border-slate-800/90 bg-[#0B1221] overflow-hidden">

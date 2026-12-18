@@ -6,6 +6,10 @@ import { liveMarketFetcher } from './liveMarketFetcher';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import { profitLockMtmEngine } from './profitLockMtmEngine';
 import {
+  assertStrategyModuleEnabled,
+  isStrategyModuleEnabled,
+} from './strategyModuleGate';
+import {
   calculateATMStrike,
   calculateFOCharges,
   calculateTradeRiskLevels,
@@ -2963,7 +2967,10 @@ class FOTradingEngine {
     };
     const currentSession = this.recalculateSessionState(params.subscriberId, tradingDate, this.lastQuoteLtpMap);
 
-    // 0. Emergency Stop Guard
+    // 0. Centralized Strategy Module & Emergency Stop Guards
+    if (!isForcedPaper) {
+      assertStrategyModuleEnabled('qualified_stocks_options');
+    }
     if (!isForcedPaper && config.emergencyStopActive) {
       const err: any = new Error(
         `Emergency STOP ALL TRADING is active (triggered by ${config.emergencyStoppedBy || 'Admin'}). Clear Emergency Stop before placing new trades.`
@@ -7343,6 +7350,7 @@ class FOTradingEngine {
     session: DailyTradingSessionSummary;
     signal: FOSignal;
   }> {
+    assertStrategyModuleEnabled('qualified_stocks_options');
     const ist = getCurrentISTParts();
     const config = this.getStrategyConfig(params.subscriberId);
     const quoteLtpMap = this.buildStockQuoteLtpMap(params.scannerState, params.universeLtpMap);
@@ -7461,6 +7469,21 @@ class FOTradingEngine {
       subscriberId: params.subscriberId,
       subscriberEmail: params.subscriberEmail,
     });
+    if (!isStrategyModuleEnabled('qualified_stocks_options')) {
+      const ist = getCurrentISTParts();
+      const quoteLtpMap = this.buildStockQuoteLtpMap(params.scannerState, params.universeLtpMap);
+      const currentSession = this.recalculateSessionState(params.subscriberId, ist.dateStr, quoteLtpMap);
+      return {
+        executedTrades: [],
+        skippedReasons: ['Qualified Stocks / Options module is turned OFF in Settings Console.'],
+        top2Signals: [],
+        session: currentSession,
+        apiHealth: this.getApiHealthStatus(
+          brokerCtx.role === 'ADMIN' ? undefined : params.subscriberId,
+          brokerCtx
+        ),
+      };
+    }
     const preCheckConfig = this.getStrategyConfig(
       brokerCtx.role === 'ADMIN' ? undefined : params.subscriberId
     );

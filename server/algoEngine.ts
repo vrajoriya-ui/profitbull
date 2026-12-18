@@ -7,6 +7,7 @@ import {
 } from '../src/types/scanner';
 import { angelBrokerService } from './angelBrokerService.ts';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService.ts';
+import { isStrategyModuleEnabled } from './strategyModuleGate.ts';
 import {
   calculateATMStrike,
   getOptionLotSize,
@@ -187,6 +188,7 @@ export class AlgoTradingEngine {
     matchedCriteria: string[];
     currentTimeStr: string;
   }): Promise<void> {
+    if (!isStrategyModuleEnabled('qualified_stocks_options')) return;
     if (this.inFlightEntrySymbols.has(params.symbol)) return;
     this.inFlightEntrySymbols.add(params.symbol);
 

@@ -17,15 +17,38 @@ import {
 import type {
   CentralizedConfigReadiness,
   GlobalTradingMode,
+  SensexScalpingSettingsConfig,
+  StrategyModulesConfig,
   SystemTradingConfig,
 } from '../src/types/scanner';
+import {
+  DEFAULT_STRATEGY_MODULES,
+  sanitizeStrategyModules,
+  setStrategyModulesState,
+} from './strategyModuleGate';
 
 // ============================================================================
 // DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
 // Persisted in SQLite `system_trading_config` table — survives admin logout & restarts
 // ============================================================================
 
+export const DEFAULT_SENSEX_SCALPING_CONFIG: SensexScalpingSettingsConfig = {
+  sl_mode: 'FIXED_POINTS',
+  fixed_sl_points: 20,
+  limit_buffer_points: 1.5,
+  max_spread_points: 2.5,
+  post_sl_cooldown_min: 7,
+  scalping_timeframe: '1m',
+  adx_min_threshold: 18,
+  volume_multiplier_min: 1.2,
+  partial_exit_enabled: true,
+};
+
 export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
+  // 0. Centralized Strategy Modules & Sensex Scalping Controls
+  strategy_modules: { ...DEFAULT_STRATEGY_MODULES },
+  sensex_scalping: { ...DEFAULT_SENSEX_SCALPING_CONFIG },
+
   // 1. Entry & Filters
   require_candle_close_confirmation: true,
   require_vwap_alignment: true,
@@ -249,6 +272,69 @@ class SystemTradingConfigService {
     meta: { version: number; updatedBy: string; updatedAt: string }
   ): SystemTradingConfig {
     const segPatch = (patch.enabled_segments || {}) as Partial<SystemTradingConfig['enabled_segments']>;
+    const baseModules: StrategyModulesConfig = sanitizeStrategyModules(
+      base.strategy_modules,
+      DEFAULT_STRATEGY_MODULES
+    );
+    const mergedModules: StrategyModulesConfig = sanitizeStrategyModules(
+      patch.strategy_modules,
+      baseModules
+    );
+    const baseSensex: SensexScalpingSettingsConfig = {
+      ...DEFAULT_SENSEX_SCALPING_CONFIG,
+      ...(base.sensex_scalping || {}),
+    };
+    const sensexPatch = (patch.sensex_scalping || {}) as Partial<SensexScalpingSettingsConfig>;
+    const mergedSensex: SensexScalpingSettingsConfig = {
+      sl_mode:
+        sensexPatch.sl_mode === 'ATR_1X'
+          ? 'ATR_1X'
+          : sensexPatch.sl_mode === 'FIXED_POINTS'
+          ? 'FIXED_POINTS'
+          : baseSensex.sl_mode,
+      fixed_sl_points: clampNum(sensexPatch.fixed_sl_points, 10, 40, baseSensex.fixed_sl_points),
+      limit_buffer_points: clampNum(
+        sensexPatch.limit_buffer_points,
+        0.05,
+        10.0,
+        baseSensex.limit_buffer_points
+      ),
+      max_spread_points: clampNum(
+        sensexPatch.max_spread_points,
+        0.5,
+        10.0,
+        baseSensex.max_spread_points
+      ),
+      post_sl_cooldown_min: clampNum(
+        sensexPatch.post_sl_cooldown_min,
+        5,
+        15,
+        baseSensex.post_sl_cooldown_min,
+        true
+      ),
+      scalping_timeframe:
+        sensexPatch.scalping_timeframe === '3m'
+          ? '3m'
+          : sensexPatch.scalping_timeframe === '1m'
+          ? '1m'
+          : baseSensex.scalping_timeframe,
+      adx_min_threshold: clampNum(
+        sensexPatch.adx_min_threshold,
+        10,
+        35,
+        baseSensex.adx_min_threshold
+      ),
+      volume_multiplier_min: clampNum(
+        sensexPatch.volume_multiplier_min,
+        1.0,
+        3.0,
+        baseSensex.volume_multiplier_min
+      ),
+      partial_exit_enabled: sanitizeBool(
+        sensexPatch.partial_exit_enabled,
+        baseSensex.partial_exit_enabled
+      ),
+    };
     const deltaMin = clampNum(patch.target_delta_min, 0.25, 0.75, base.target_delta_min);
     const rawDeltaMax = clampNum(patch.target_delta_max, 0.3, 0.9, base.target_delta_max);
     const deltaMax = Math.max(deltaMin + 0.05, rawDeltaMax);
@@ -268,6 +354,10 @@ class SystemTradingConfigService {
     const maxConcurrentTrades = clampNum(rawConcurrentInput, 1, 10, baseConcurrent, true);
 
     return {
+      // 0. Centralized Strategy Modules & Sensex Scalping Controls
+      strategy_modules: mergedModules,
+      sensex_scalping: mergedSensex,
+
       // 1. Entry & Filters
       require_candle_close_confirmation: sanitizeBool(
         patch.require_candle_close_confirmation,
@@ -665,9 +755,26 @@ class SystemTradingConfigService {
     );
     // Fail-closed: if persistent cloud config has not successfully loaded yet, block auto-trading entries
     const effectiveAutoEnabled = this.persistentConfigReady ? cfg.auto_trading_enabled : false;
+    const modules = sanitizeStrategyModules(cfg.strategy_modules, DEFAULT_STRATEGY_MODULES);
+    setStrategyModulesState(modules);
+
+    const sensexScalp: SensexScalpingSettingsConfig = {
+      ...DEFAULT_SENSEX_SCALPING_CONFIG,
+      ...(cfg.sensex_scalping || {}),
+    };
+    const effectiveRiskPerTradeInr = Math.max(
+      200,
+      Math.min(
+        Math.round((cfg.account_capital_inr * cfg.risk_per_trade_pct) / 100),
+        cfg.max_risk_per_trade_inr
+      )
+    );
+
     const effectiveCfg: SystemTradingConfig = {
       ...cfg,
-      auto_trading_enabled: effectiveAutoEnabled,
+      strategy_modules: modules,
+      sensex_scalping: sensexScalp,
+      auto_trading_enabled: effectiveAutoEnabled && modules.precision_rules_engine,
       daily_profit_target_inr: effectiveDailyTargetInr,
       max_concurrent_trades: effectiveMaxConcurrent,
       max_open_positions: effectiveMaxConcurrent,
@@ -690,7 +797,8 @@ class SystemTradingConfigService {
       adminEnforced: Boolean(cfg.admin_target_enforced),
     };
 
-    // 2. Sync F&O Trading Engine
+    // 2. Sync F&O Trading Engine (Qualified Stocks / Options)
+    const qualifiedAutoEnabled = effectiveAutoEnabled && modules.qualified_stocks_options;
     try {
       const effectiveFixedLots =
         cfg.custom_lot_size_override !== null && cfg.custom_lot_size_override >= 1
@@ -699,12 +807,12 @@ class SystemTradingConfigService {
 
       foTradingEngine.updateStrategyConfig(
         {
-          isAutoEnabled: effectiveAutoEnabled,
+          isAutoEnabled: qualifiedAutoEnabled,
           scannerEnabled: cfg.scanner_enabled,
           trailingSlEnabled: cfg.trailing_sl_enabled,
           riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
           fixedLots: effectiveFixedLots,
-          riskAmountPerTradeInr: cfg.max_risk_per_trade_inr,
+          riskAmountPerTradeInr: effectiveRiskPerTradeInr,
           dailyLossLimitInr: cfg.daily_max_loss_inr,
           dailyProfitTargetInr: effectiveDailyTargetInr,
           profitTrailMode: profitLockSyncPayload.trailingMode,
@@ -732,7 +840,7 @@ class SystemTradingConfigService {
 
     // 3. Sync Algo Engine
     try {
-      algoEngine.setAlgoEnabled(effectiveAutoEnabled);
+      algoEngine.setAlgoEnabled(qualifiedAutoEnabled);
       algoEngine.updateRiskSettings({
         maxOpenPositions: effectiveMaxConcurrent,
         trailingStopLossEnabled: cfg.trailing_sl_enabled,
@@ -743,16 +851,29 @@ class SystemTradingConfigService {
       // Non-fatal
     }
 
-    // 4. Sync SENSEX Options Engine
+    // 4. Sync SENSEX Options Engine (BSE BFO) — strictly bound to Settings Console
+    const sensexModuleEnabled = modules.sensex_options_scalping && cfg.enabled_segments.SENSEX;
+    const sensexAutoEnabled = effectiveAutoEnabled && sensexModuleEnabled;
     try {
       sensexOptionsEngine.updateConfig(
         {
-          enabled: effectiveAutoEnabled && cfg.enabled_segments.SENSEX,
-          riskPerTradeInr: cfg.max_risk_per_trade_inr,
+          enabled: sensexModuleEnabled,
+          autoTradingEnabled: sensexAutoEnabled,
+          riskPerTradeInr: effectiveRiskPerTradeInr,
           trailingStopLossEnabled: cfg.trailing_sl_enabled,
           maxDailyLossInr: cfg.daily_max_loss_inr,
+          maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
+          slMode: sensexScalp.sl_mode,
+          fixedSlPoints: sensexScalp.fixed_sl_points,
+          limitBufferPoints: sensexScalp.limit_buffer_points,
+          maxSpreadPoints: sensexScalp.max_spread_points,
+          postSlCooldownMinutes: sensexScalp.post_sl_cooldown_min,
+          scalpingTimeframe: sensexScalp.scalping_timeframe,
+          adxMinThreshold: sensexScalp.adx_min_threshold,
+          volumeMultiplierMin: sensexScalp.volume_multiplier_min,
+          partialExitEnabled: sensexScalp.partial_exit_enabled,
         },
         actorEmail
       );
@@ -766,10 +887,12 @@ class SystemTradingConfigService {
     }
 
     // 5. Sync High Volume Options Engine
+    const hvModuleEnabled = modules.high_vol_options_trail_sl;
     try {
       highVolumeOptionsEngine.updateConfig(
         {
-          autoExecuteEnabled: effectiveAutoEnabled,
+          enabled: hvModuleEnabled,
+          autoExecuteEnabled: effectiveAutoEnabled && hvModuleEnabled,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
@@ -786,10 +909,12 @@ class SystemTradingConfigService {
     }
 
     // 6. Sync Directional Momentum Engine
+    const dmModuleEnabled = modules.directional_momentum;
     try {
       directionalMomentumEngine.updateConfig(
         {
-          autoExecuteEnabled: effectiveAutoEnabled,
+          enabled: dmModuleEnabled,
+          autoExecuteEnabled: effectiveAutoEnabled && dmModuleEnabled,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
@@ -812,7 +937,7 @@ class SystemTradingConfigService {
     try {
       nifty50SectorOptionsEngine.updateConfig(
         {
-          enabled: effectiveAutoEnabled && cfg.enabled_segments.FO_STOCKS,
+          enabled: qualifiedAutoEnabled && cfg.enabled_segments.FO_STOCKS,
           maxConcurrentTrades: effectiveMaxConcurrent,
         },
         actorEmail

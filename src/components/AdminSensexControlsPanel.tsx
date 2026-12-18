@@ -20,6 +20,7 @@ import type {
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { SensexOptionsDashboard } from './SensexOptionsDashboard';
 import { TradingModeBadge } from './TradingModeBadge';
+import { ControlledBySettingsBanner } from './admin/ControlledBySettingsBanner';
 
 interface AdminSensexControlsPanelProps {
   onNotify?: (type: 'success' | 'error', text: string) => void;
@@ -180,14 +181,20 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
 
   return (
     <div className="space-y-6">
+      <ControlledBySettingsBanner
+        moduleName="SENSEX Options (BSE) Scalping"
+        moduleEnabled={config.enabled}
+        summaryText={`Auto-Execute: ${config.autoTradingEnabled ? 'ON' : 'OFF'} · ${config.slMode === 'ATR_1X' ? '1.0x ATR SL' : `${config.fixedSlPoints ?? 20}pt SL`} · LIMIT ±${Number(config.limitBufferPoints ?? 1.5).toFixed(2)}pt · ${config.scalpingTimeframe || '1m'} TF`}
+      />
+
       {/* Header & Global Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-base font-bold text-white">
-            BSE SENSEX Options · Admin Trading Controls
+            BSE SENSEX Options · Live Monitoring &amp; Emergency Controls
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Isolated BFO segment controls — protective LIMIT routing and Sensex scalping rules never affect NIFTY, BANK NIFTY, or MCX trading.
+            Read-only monitoring dashboard for BSE BFO scalping. Edit all SENSEX scalping parameters in Settings Console.
           </p>
         </div>
 
@@ -347,153 +354,59 @@ export const AdminSensexControlsPanel: React.FC<AdminSensexControlsPanelProps> =
           </div>
         </div>
 
-        {/* Editable Sensex Scalping & BFO Execution Rules */}
-        <form onSubmit={handleSave} className="pt-3 border-t border-slate-800/70 space-y-3">
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs">
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">SL Mode</span>
-              <select
-                value={config.slMode || 'FIXED_POINTS'}
-                onChange={(e) =>
-                  setConfig({ ...config, slMode: e.target.value as SensexSlMode })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs focus:outline-none focus:border-orange-500"
-              >
-                <option value="FIXED_POINTS">Fixed Pts</option>
-                <option value="ATR_1X">1.0x ATR(14)</option>
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">Fixed SL (15–25 pts)</span>
-              <input
-                type="number"
-                min={10}
-                max={40}
-                step={0.5}
-                value={config.fixedSlPoints ?? 20}
-                onChange={(e) =>
-                  setConfig({ ...config, fixedSlPoints: Number(e.target.value) })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">LIMIT Buffer (pts)</span>
-              <input
-                type="number"
-                min={0.05}
-                max={10}
-                step={0.05}
-                value={config.limitBufferPoints ?? 1.5}
-                onChange={(e) =>
-                  setConfig({ ...config, limitBufferPoints: Number(e.target.value) })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">Max Spread (pts)</span>
-              <input
-                type="number"
-                min={0.5}
-                max={10}
-                step={0.25}
-                value={config.maxSpreadPoints ?? 2.5}
-                onChange={(e) =>
-                  setConfig({ ...config, maxSpreadPoints: Number(e.target.value) })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">SL Cooldown (min)</span>
-              <input
-                type="number"
-                min={5}
-                max={15}
-                step={1}
-                value={config.postSlCooldownMinutes ?? 7}
-                onChange={(e) =>
-                  setConfig({ ...config, postSlCooldownMinutes: Number(e.target.value) })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">Scalping TF</span>
-              <select
-                value={config.scalpingTimeframe || '1m'}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    scalpingTimeframe: e.target.value === '3m' ? '3m' : '1m',
-                  })
-                }
-                className="w-full h-8 px-2 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs focus:outline-none focus:border-orange-500"
-              >
-                <option value="1m">1m Entry / 5m Trend</option>
-                <option value="3m">3m Entry / 5m Trend</option>
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">ADX Min / Vol×</span>
-              <div className="flex gap-1">
-                <input
-                  type="number"
-                  min={10}
-                  max={35}
-                  step={1}
-                  title="Min ADX(14)"
-                  value={config.adxMinThreshold ?? 18}
-                  onChange={(e) =>
-                    setConfig({ ...config, adxMinThreshold: Number(e.target.value) })
-                  }
-                  className="w-1/2 h-8 px-1.5 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={3}
-                  step={0.1}
-                  title="Min 20-candle Volume Ratio"
-                  value={config.volumeMultiplierMin ?? 1.2}
-                  onChange={(e) =>
-                    setConfig({ ...config, volumeMultiplierMin: Number(e.target.value) })
-                  }
-                  className="w-1/2 h-8 px-1.5 rounded-lg bg-[#080E1C] border border-slate-700 text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
-                />
+        {/* Read-Only Synced Sensex BFO Scalping Parameters */}
+        <div className="pt-3 border-t border-slate-800/70">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs font-mono tabular-nums">
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">SL Mode</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {config.slMode === 'ATR_1X' ? '1.0x ATR(14)' : 'Fixed Pts'}
               </div>
-            </label>
-
-            <div className="flex flex-col justify-between">
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer pt-0.5">
-                <input
-                  type="checkbox"
-                  checked={config.partialExitEnabled ?? true}
-                  onChange={(e) =>
-                    setConfig({ ...config, partialExitEnabled: e.target.checked })
-                  }
-                  className="accent-orange-500"
-                />
-                <span>50% Exit @1:1.5R</span>
-              </label>
-              <button
-                type="submit"
-                disabled={saving}
-                className="h-8 px-3 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Save size={12} strokeWidth={2} />
-                <span>{saving ? 'Saving...' : 'Save Rules'}</span>
-              </button>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">Fixed SL</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {Number(config.fixedSlPoints ?? 20).toFixed(1)} pts
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">LIMIT Buffer</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                ±{Number(config.limitBufferPoints ?? 1.5).toFixed(2)} pts
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">Max Spread</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {Number(config.maxSpreadPoints ?? 2.5).toFixed(2)} pts
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">SL Cooldown</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {config.postSlCooldownMinutes ?? 7} min
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">Scalping TF</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {config.scalpingTimeframe || '1m'} / 5m
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">ADX / Vol×</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                ≥{config.adxMinThreshold ?? 18} / {Number(config.volumeMultiplierMin ?? 1.2).toFixed(1)}x
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#080E1C] border border-slate-800/80 p-2.5">
+              <div className="font-sans text-[11px] text-slate-400">Partial Exit</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {config.partialExitEnabled ?? true ? '50% @1:1.5R' : 'Disabled'}
+              </div>
             </div>
           </div>
-        </form>
+        </div>
       </section>
 
       {/* Live BSE SENSEX Scanner, Paper Trading & Backtesting Workbench */}

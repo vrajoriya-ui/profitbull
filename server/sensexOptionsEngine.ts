@@ -11,6 +11,10 @@ import {
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
+  assertStrategyModuleEnabled,
+  isStrategyModuleEnabled,
+} from './strategyModuleGate';
+import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
 } from '../src/utils/trailingSlRules';
@@ -2424,8 +2428,19 @@ class SensexOptionsEngine {
     }
   ): Promise<SensexTradeRecord> {
     this.ensureTables();
-    if (!this.config.enabled) {
-      throw new Error('SENSEX OPTIONS trading is currently disabled in Admin Console.');
+    if (!isStrategyModuleEnabled('sensex_options_scalping') || !this.config.enabled) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_MODULE_OFF',
+        executionMode: this.config.executionMode,
+        tradingsymbol: params.tradingsymbol || 'SENSEX',
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_DISABLED',
+        detail: 'SENSEX Options (BSE) Scalping module is disabled in Settings Console.',
+      });
+      assertStrategyModuleEnabled('sensex_options_scalping');
+      throw new Error('SENSEX Options (BSE) Scalping is currently disabled in Settings Console.');
     }
 
     const ist = getISTParts();
@@ -3481,6 +3496,9 @@ class SensexOptionsEngine {
   }
 
   private async runAutoTradingCycle(): Promise<void> {
+    if (!isStrategyModuleEnabled('sensex_options_scalping') || !this.config.enabled || !this.config.autoTradingEnabled) {
+      return;
+    }
     const ist = getISTParts();
     const sqMin = parseTimeToMinutes(this.config.mandatorySquareOffTime, 15 * 60 + 15);
     const sessionCheck = evaluateSensexSessionWindow(ist.minutesOfDay, ist.dayOfWeek, sqMin);

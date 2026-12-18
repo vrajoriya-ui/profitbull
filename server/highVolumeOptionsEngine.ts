@@ -3,6 +3,10 @@ import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
 import {
+  assertStrategyModuleEnabled,
+  isStrategyModuleEnabled,
+} from './strategyModuleGate';
+import {
   nseOptionChainService,
   HIGH_VOLUME_SCAN_UNIVERSE,
   getOptionLotSize,
@@ -857,9 +861,10 @@ class HighVolumeOptionsEngine {
     }
   ): Promise<HighVolumeOptionPosition> {
     this.ensureSchema();
+    assertStrategyModuleEnabled('high_vol_options_trail_sl');
     const cfg = this.getConfig();
     if (!cfg.enabled) {
-      throw new Error('High Volume Options module is disabled by Admin.');
+      throw new Error('High Volume Options & Trail SL is disabled in Settings Console.');
     }
 
     const symbol = String(params.symbol || '').trim().toUpperCase();
@@ -1524,6 +1529,9 @@ class HighVolumeOptionsEngine {
    */
   public async runAutonomousExecutionIfEligible(): Promise<{ placed: number; symbols: string[] }> {
     this.ensureSchema();
+    if (!isStrategyModuleEnabled('high_vol_options_trail_sl')) {
+      return { placed: 0, symbols: [] };
+    }
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.autoExecuteEnabled || !this.isLiveDataAvailable()) {
       return { placed: 0, symbols: [] };

@@ -28,6 +28,7 @@ import type {
   PrecisionTradePosition,
   PrecisionTradingConfig,
 } from '../types/scanner';
+import { ControlledBySettingsBanner } from './admin/ControlledBySettingsBanner';
 
 interface PrecisionTradingPanelProps {
   isAdmin?: boolean;
@@ -296,6 +297,13 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
       : 'bg-amber-500/15 text-amber-300 border-amber-500/35';
 
   return (
+    <div className="space-y-4">
+      {!compact && (
+        <ControlledBySettingsBanner
+          moduleName="Precision Rules Engine"
+          summaryText={`Auto-Execute: ${config.auto_trading_enabled ? 'ON' : 'OFF'} · Min Score ${config.min_signal_score} · Max Concurrent ${config.max_concurrent_trades ?? 2}`}
+        />
+      )}
     <section className="rounded-xl bg-[#0B1221] border border-slate-800/90 overflow-hidden space-y-0">
       {/* Header Bar */}
       <div className="px-5 py-3.5 bg-[#0F182B]/80 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
@@ -1042,5 +1050,6 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
         </div>
       )}
     </section>
+    </div>
   );
 };

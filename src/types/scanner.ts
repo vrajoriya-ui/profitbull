@@ -2815,7 +2815,33 @@ export interface PrecisionDashboardData {
 // UNIFIED PERSISTENT MASTER TRADING CONTROL PANEL (system_trading_config)
 // ============================================================================
 
+export interface StrategyModulesConfig {
+  precision_rules_engine: boolean;
+  qualified_stocks_options: boolean;
+  directional_momentum: boolean;
+  high_vol_options_trail_sl: boolean;
+  sensex_options_scalping: boolean;
+}
+
+export type StrategyModuleKey = keyof StrategyModulesConfig;
+
+export interface SensexScalpingSettingsConfig {
+  sl_mode: 'FIXED_POINTS' | 'ATR_1X';
+  fixed_sl_points: number;
+  limit_buffer_points: number;
+  max_spread_points: number;
+  post_sl_cooldown_min: number;
+  scalping_timeframe: '1m' | '3m';
+  adx_min_threshold: number;
+  volume_multiplier_min: number;
+  partial_exit_enabled: boolean;
+}
+
 export interface SystemTradingConfig {
+  // 0. Centralized Strategy Module Master Switches (Single Source of Truth)
+  strategy_modules?: StrategyModulesConfig;
+  sensex_scalping?: SensexScalpingSettingsConfig;
+
   // 1. Entry & Filters
   require_candle_close_confirmation: boolean;
   require_vwap_alignment: boolean;

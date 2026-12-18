@@ -244,6 +244,14 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       data.enabled_segments && typeof data.enabled_segments === 'object'
         ? (data.enabled_segments as Record<string, unknown>)
         : {};
+    const modRaw =
+      data.strategy_modules && typeof data.strategy_modules === 'object'
+        ? (data.strategy_modules as Record<string, unknown>)
+        : {};
+    const sensexRaw =
+      data.sensex_scalping && typeof data.sensex_scalping === 'object'
+        ? (data.sensex_scalping as Record<string, unknown>)
+        : {};
     const rawLotOverride = data.custom_lot_size_override;
     const parsedLotOverride =
       rawLotOverride === null || rawLotOverride === undefined || Number(rawLotOverride) === 0
@@ -251,6 +259,24 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
         : clampNum(rawLotOverride, 1, 100, 1, true);
 
     const config: Partial<SystemTradingConfig> = {
+      strategy_modules: {
+        precision_rules_engine: Boolean(modRaw.precision_rules_engine ?? true),
+        qualified_stocks_options: Boolean(modRaw.qualified_stocks_options ?? true),
+        directional_momentum: Boolean(modRaw.directional_momentum ?? true),
+        high_vol_options_trail_sl: Boolean(modRaw.high_vol_options_trail_sl ?? true),
+        sensex_options_scalping: Boolean(modRaw.sensex_options_scalping ?? true),
+      },
+      sensex_scalping: {
+        sl_mode: sensexRaw.sl_mode === 'ATR_1X' ? 'ATR_1X' : 'FIXED_POINTS',
+        fixed_sl_points: clampNum(sensexRaw.fixed_sl_points, 10, 40, 20),
+        limit_buffer_points: clampNum(sensexRaw.limit_buffer_points, 0.05, 10, 1.5),
+        max_spread_points: clampNum(sensexRaw.max_spread_points, 0.5, 10, 2.5),
+        post_sl_cooldown_min: clampNum(sensexRaw.post_sl_cooldown_min, 5, 15, 7, true),
+        scalping_timeframe: sensexRaw.scalping_timeframe === '3m' ? '3m' : '1m',
+        adx_min_threshold: clampNum(sensexRaw.adx_min_threshold, 10, 35, 18),
+        volume_multiplier_min: clampNum(sensexRaw.volume_multiplier_min, 1.0, 3.0, 1.2),
+        partial_exit_enabled: Boolean(sensexRaw.partial_exit_enabled ?? true),
+      },
       require_candle_close_confirmation: Boolean(data.require_candle_close_confirmation ?? true),
       require_vwap_alignment: Boolean(data.require_vwap_alignment ?? true),
       sideways_market_filter_enabled: Boolean(data.sideways_market_filter_enabled ?? true),
@@ -413,6 +439,24 @@ export async function saveGlobalAdminSettingsToFirestore(
       FINNIFTY: Boolean(config.enabled_segments?.FINNIFTY ?? true),
       FO_STOCKS: Boolean(config.enabled_segments?.FO_STOCKS ?? true),
       MCX_COMMODITY: Boolean(config.enabled_segments?.MCX_COMMODITY ?? true),
+    },
+    strategy_modules: {
+      precision_rules_engine: Boolean(config.strategy_modules?.precision_rules_engine ?? true),
+      qualified_stocks_options: Boolean(config.strategy_modules?.qualified_stocks_options ?? true),
+      directional_momentum: Boolean(config.strategy_modules?.directional_momentum ?? true),
+      high_vol_options_trail_sl: Boolean(config.strategy_modules?.high_vol_options_trail_sl ?? true),
+      sensex_options_scalping: Boolean(config.strategy_modules?.sensex_options_scalping ?? true),
+    },
+    sensex_scalping: {
+      sl_mode: config.sensex_scalping?.sl_mode === 'ATR_1X' ? ('ATR_1X' as const) : ('FIXED_POINTS' as const),
+      fixed_sl_points: clampNum(config.sensex_scalping?.fixed_sl_points, 10, 40, 20),
+      limit_buffer_points: clampNum(config.sensex_scalping?.limit_buffer_points, 0.05, 10, 1.5),
+      max_spread_points: clampNum(config.sensex_scalping?.max_spread_points, 0.5, 10, 2.5),
+      post_sl_cooldown_min: clampNum(config.sensex_scalping?.post_sl_cooldown_min, 5, 15, 7, true),
+      scalping_timeframe: config.sensex_scalping?.scalping_timeframe === '3m' ? ('3m' as const) : ('1m' as const),
+      adx_min_threshold: clampNum(config.sensex_scalping?.adx_min_threshold, 10, 35, 18),
+      volume_multiplier_min: clampNum(config.sensex_scalping?.volume_multiplier_min, 1.0, 3.0, 1.2),
+      partial_exit_enabled: Boolean(config.sensex_scalping?.partial_exit_enabled ?? true),
     },
     strike_selection_mode: 'ATM_OR_1_ITM' as const,
     target_delta_min: deltaMin,

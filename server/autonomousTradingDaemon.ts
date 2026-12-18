@@ -8,6 +8,7 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine';
 import { directionalMomentumEngine } from './directionalMomentumEngine';
 import { precisionTradingEngine } from './precisionTradingEngine';
 import { angelBrokerService } from './angelBrokerService';
+import { isStrategyModuleEnabled } from './strategyModuleGate';
 import type {
   AutonomousDaemonExecutionMode,
   AutonomousDaemonStateLabel,
@@ -648,27 +649,33 @@ class AutonomousTradingDaemon {
       let hvOrdersPlaced = 0;
       if (ist.isEquityMarketHours || options?.forcePaperTest) {
         await highVolumeOptionsEngine.refreshAll({ forceRefresh: false }).catch(() => {});
-        const hvExec = await highVolumeOptionsEngine.runAutonomousExecutionIfEligible().catch(() => ({
-          placed: 0,
-          symbols: [] as string[],
-        }));
-        hvOrdersPlaced = hvExec.placed;
+        if (isStrategyModuleEnabled('high_vol_options_trail_sl')) {
+          const hvExec = await highVolumeOptionsEngine.runAutonomousExecutionIfEligible().catch(() => ({
+            placed: 0,
+            symbols: [] as string[],
+          }));
+          hvOrdersPlaced = hvExec.placed;
+        }
 
         // 3b. Refresh Strict Directional Momentum Strategy (1m/5m VWAP + EMA 9/21 + HH/HL + RSI)
         await directionalMomentumEngine.refreshAll(false).catch(() => {});
-        const dmExec = await directionalMomentumEngine.runAutonomousExecutionIfEligible().catch(() => ({
-          placed: 0,
-          symbols: [] as string[],
-        }));
-        hvOrdersPlaced += dmExec.placed;
+        if (isStrategyModuleEnabled('directional_momentum')) {
+          const dmExec = await directionalMomentumEngine.runAutonomousExecutionIfEligible().catch(() => ({
+            placed: 0,
+            symbols: [] as string[],
+          }));
+          hvOrdersPlaced += dmExec.placed;
+        }
 
         // 3c. Refresh & Monitor Precision Multi-Timeframe Strategy (15m/5m ADX/RSI/Supertrend + 3-Stage Exit + Circuit Breakers)
         await precisionTradingEngine.refreshAndMonitor(false).catch(() => {});
-        const precExec = await precisionTradingEngine.runAutonomousExecutionIfEligible().catch(() => ({
-          placed: 0,
-          symbols: [] as string[],
-        }));
-        hvOrdersPlaced += precExec.placed;
+        if (isStrategyModuleEnabled('precision_rules_engine')) {
+          const precExec = await precisionTradingEngine.runAutonomousExecutionIfEligible().catch(() => ({
+            placed: 0,
+            symbols: [] as string[],
+          }));
+          hvOrdersPlaced += precExec.placed;
+        }
       }
 
       // 4. Periodic broker order reconciliation
