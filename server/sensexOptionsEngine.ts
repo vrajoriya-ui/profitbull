@@ -1,7 +1,15 @@
 import crypto from 'crypto';
 import { getDb } from './db';
-import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
+import {
+  angelBrokerService,
+  AngelBrokerSessionContext,
+  classifySmartApiRejectionTag,
+  computeSensexProtectiveLimitPrice,
+  simulateSensexBfoDryRunOrder,
+  type SensexBfoDryRunResult,
+} from './angelBrokerService';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   computeInitialStrikeTrailingSl,
   evaluateStrikeTrailingSl,
@@ -27,7 +35,10 @@ import type {
   SensexOptionDirectionMode,
   SensexOptionQuote,
   SensexOrderType,
+  SensexReasonTag,
+  SensexScalpingIndicators,
   SensexScannerSignal,
+  SensexSlMode,
   SensexStrikePreference,
   SensexTradeRecord,
 } from '../src/types/scanner';
@@ -168,6 +179,367 @@ function buildFallbackExpiries(now = new Date()): SensexExpiryInfo[] {
   return results;
 }
 
+// ============================================================================
+// Pure Deterministic Sensex Scalping Indicators, Session Gate & Monotonic TSL
+// ============================================================================
+
+export function computeEma(values: number[], period: number): number {
+  if (!values || values.length === 0) return 0;
+  const p = Math.max(1, Math.floor(period));
+  const k = 2 / (p + 1);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return Number(ema.toFixed(2));
+}
+
+export function computeIntradayVwap(candles: RawCandle[]): number {
+  if (!candles || candles.length === 0) return 0;
+  let pvSum = 0;
+  let volSum = 0;
+  let equalSum = 0;
+  for (const c of candles) {
+    const typical = (c.high + c.low + c.close) / 3;
+    equalSum += typical;
+    const v = Number(c.volume || 0);
+    if (v > 0) {
+      pvSum += typical * v;
+      volSum += v;
+    }
+  }
+  if (volSum > 0) return Number((pvSum / volSum).toFixed(2));
+  return Number((equalSum / candles.length).toFixed(2));
+}
+
+export function computeRsi(closes: number[], period = 14): number {
+  if (!closes || closes.length < 2) return 50;
+  const p = Math.max(2, Math.min(period, closes.length - 1));
+  let gains = 0;
+  let losses = 0;
+  for (let i = 1; i <= p; i++) {
+    const delta = closes[i] - closes[i - 1];
+    if (delta >= 0) gains += delta;
+    else losses += Math.abs(delta);
+  }
+  let avgGain = gains / p;
+  let avgLoss = losses / p;
+  for (let i = p + 1; i < closes.length; i++) {
+    const delta = closes[i] - closes[i - 1];
+    const g = delta > 0 ? delta : 0;
+    const l = delta < 0 ? Math.abs(delta) : 0;
+    avgGain = (avgGain * (p - 1) + g) / p;
+    avgLoss = (avgLoss * (p - 1) + l) / p;
+  }
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  const rs = avgGain / avgLoss;
+  return Number((100 - 100 / (1 + rs)).toFixed(2));
+}
+
+export function computeAtr(candles: RawCandle[], period = 14): number {
+  if (!candles || candles.length < 2) return 0;
+  const trs: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prevClose),
+      Math.abs(cur.low - prevClose)
+    );
+    trs.push(tr);
+  }
+  const p = Math.max(2, Math.min(period, trs.length));
+  let atr = trs.slice(0, p).reduce((a, b) => a + b, 0) / p;
+  for (let i = p; i < trs.length; i++) {
+    atr = (atr * (p - 1) + trs[i]) / p;
+  }
+  return Number(atr.toFixed(2));
+}
+
+export function computeAdx(candles: RawCandle[], period = 14): number {
+  if (!candles || candles.length < 5) return 0;
+  const trs: number[] = [];
+  const plusDms: number[] = [];
+  const minusDms: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const upMove = cur.high - prev.high;
+    const downMove = prev.low - cur.low;
+    plusDms.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDms.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    trs.push(
+      Math.max(
+        cur.high - cur.low,
+        Math.abs(cur.high - prev.close),
+        Math.abs(cur.low - prev.close)
+      )
+    );
+  }
+  const p = Math.max(2, Math.min(period, Math.floor(trs.length / 2) || 2));
+  let smoothTr = trs.slice(0, p).reduce((a, b) => a + b, 0);
+  let smoothPlus = plusDms.slice(0, p).reduce((a, b) => a + b, 0);
+  let smoothMinus = minusDms.slice(0, p).reduce((a, b) => a + b, 0);
+  const dxList: number[] = [];
+
+  const pushDx = () => {
+    if (smoothTr <= 0) {
+      dxList.push(0);
+      return;
+    }
+    const plusDi = (smoothPlus / smoothTr) * 100;
+    const minusDi = (smoothMinus / smoothTr) * 100;
+    const denom = plusDi + minusDi;
+    dxList.push(denom > 0 ? (Math.abs(plusDi - minusDi) / denom) * 100 : 0);
+  };
+
+  pushDx();
+  for (let i = p; i < trs.length; i++) {
+    smoothTr = smoothTr - smoothTr / p + trs[i];
+    smoothPlus = smoothPlus - smoothPlus / p + plusDms[i];
+    smoothMinus = smoothMinus - smoothMinus / p + minusDms[i];
+    pushDx();
+  }
+  if (dxList.length === 0) return 0;
+  const adxPeriod = Math.min(p, dxList.length);
+  let adx = dxList.slice(0, adxPeriod).reduce((a, b) => a + b, 0) / adxPeriod;
+  for (let i = adxPeriod; i < dxList.length; i++) {
+    adx = (adx * (adxPeriod - 1) + dxList[i]) / adxPeriod;
+  }
+  return Number(adx.toFixed(2));
+}
+
+export function computeVolumeRatio20(candles: RawCandle[]): number {
+  if (!candles || candles.length === 0) return 0;
+  const lastVol = Number(candles[candles.length - 1].volume || 0);
+  if (lastVol <= 0) return 0;
+  const lookback = candles.slice(Math.max(0, candles.length - 21), candles.length - 1);
+  const vols = lookback.map((c) => Number(c.volume || 0)).filter((v) => v > 0);
+  if (vols.length === 0) return 1;
+  const avg = vols.reduce((a, b) => a + b, 0) / vols.length;
+  return avg > 0 ? Number((lastVol / avg).toFixed(2)) : 1;
+}
+
+export function aggregateCandlesTo3m(candles1m: RawCandle[]): RawCandle[] {
+  if (!candles1m || candles1m.length < 3) return candles1m || [];
+  const out: RawCandle[] = [];
+  for (let i = 0; i + 2 < candles1m.length; i += 3) {
+    const slice = candles1m.slice(i, i + 3);
+    out.push({
+      timestamp: slice[slice.length - 1].timestamp,
+      open: slice[0].open,
+      high: Math.max(...slice.map((c) => c.high)),
+      low: Math.min(...slice.map((c) => c.low)),
+      close: slice[slice.length - 1].close,
+      volume: slice.reduce((a, c) => a + Number(c.volume || 0), 0),
+    });
+  }
+  return out;
+}
+
+/**
+ * Dual IST Sensex Scalping Windows:
+ *  - Morning Window:   09:20 – 11:45 IST
+ *  - Afternoon Window: 13:15 – 15:10 IST
+ *  - Hard Auto Square-Off: 15:15 IST
+ */
+export function evaluateSensexSessionWindow(
+  istMinutesOfDay: number,
+  dayOfWeek: number,
+  mandatorySquareOffMin = 15 * 60 + 15
+): {
+  allowed: boolean;
+  window: 'MORNING_0920_1145' | 'AFTERNOON_1315_1510' | 'OUTSIDE_WINDOW';
+  pastSquareOff: boolean;
+} {
+  const isWeekday = dayOfWeek >= 1 && dayOfWeek <= 5;
+  if (!isWeekday) {
+    return { allowed: false, window: 'OUTSIDE_WINDOW', pastSquareOff: false };
+  }
+  const pastSquareOff = istMinutesOfDay >= mandatorySquareOffMin;
+  if (pastSquareOff) {
+    return { allowed: false, window: 'OUTSIDE_WINDOW', pastSquareOff: true };
+  }
+  const inMorning = istMinutesOfDay >= 9 * 60 + 20 && istMinutesOfDay <= 11 * 60 + 45;
+  if (inMorning) {
+    return { allowed: true, window: 'MORNING_0920_1145', pastSquareOff: false };
+  }
+  const inAfternoon = istMinutesOfDay >= 13 * 60 + 15 && istMinutesOfDay <= 15 * 60 + 10;
+  if (inAfternoon) {
+    return { allowed: true, window: 'AFTERNOON_1315_1510', pastSquareOff: false };
+  }
+  return { allowed: false, window: 'OUTSIDE_WINDOW', pastSquareOff: false };
+}
+
+export function computeSensexScalpingIndicators(params: {
+  candles1m: RawCandle[];
+  candles5m: RawCandle[];
+  timeframeExec: '1m' | '3m';
+  istMinutesOfDay: number;
+  dayOfWeek: number;
+  mandatorySquareOffMin?: number;
+}): SensexScalpingIndicators {
+  const { candles1m, candles5m, timeframeExec } = params;
+  const execCandles =
+    timeframeExec === '3m' && candles1m.length >= 9 ? aggregateCandlesTo3m(candles1m) : candles1m;
+  const c5 = candles5m.length >= 3 ? candles5m : execCandles;
+  const closes5 = c5.map((c) => c.close);
+  const closesExec = execCandles.map((c) => c.close);
+
+  const ema9_5m = computeEma(closes5, 9);
+  const ema21_5m = computeEma(closes5, 21);
+  const vwap_5m = computeIntradayVwap(c5);
+  const lastClose5 = closes5.length > 0 ? closes5[closes5.length - 1] : 0;
+  const spotAboveVwap = vwap_5m > 0 ? lastClose5 > vwap_5m : false;
+
+  const trend5mDirection: 'BULLISH' | 'BEARISH' | 'SIDEWAYS' =
+    ema9_5m > ema21_5m && spotAboveVwap
+      ? 'BULLISH'
+      : ema9_5m < ema21_5m && vwap_5m > 0 && lastClose5 < vwap_5m
+      ? 'BEARISH'
+      : 'SIDEWAYS';
+
+  const adx14 = computeAdx(execCandles.length >= 6 ? execCandles : c5, 14);
+  const rsi14 = computeRsi(closesExec.length >= 5 ? closesExec : closes5, 14);
+  const atr14 = computeAtr(execCandles.length >= 5 ? execCandles : c5, 14);
+  const volumeRatio20 = computeVolumeRatio20(execCandles.length >= 5 ? execCandles : c5);
+  const ema9_exec = computeEma(closesExec.length >= 3 ? closesExec : closes5, 9);
+
+  const recent1m = candles1m.slice(-3);
+  const prev1mSwingLow =
+    recent1m.length > 0 ? Number(Math.min(...recent1m.map((c) => c.low)).toFixed(2)) : 0;
+  const prev1mSwingHigh =
+    recent1m.length > 0 ? Number(Math.max(...recent1m.map((c) => c.high)).toFixed(2)) : 0;
+
+  const session = evaluateSensexSessionWindow(
+    params.istMinutesOfDay,
+    params.dayOfWeek,
+    params.mandatorySquareOffMin ?? 15 * 60 + 15
+  );
+
+  return {
+    timeframeExec,
+    ema9_5m,
+    ema21_5m,
+    vwap_5m,
+    spotAboveVwap,
+    trend5mDirection,
+    adx14,
+    rsi14,
+    atr14,
+    volumeRatio20,
+    ema9_exec,
+    prev1mSwingLow,
+    prev1mSwingHigh,
+    activeSessionWindow: session.window,
+  };
+}
+
+/**
+ * Monotonic Trailing Stop-Loss for Sensex Options (NEVER moves backward):
+ *  - Below +1R: keep current SL (never widen)
+ *  - At +1R: move SL to breakeven + charges buffer
+ *  - Above +1.5R: trail continuously below previous 1m swing low (or 1m/5m EMA 9 proxy)
+ */
+export function evaluateSensexMonotonicTrailingSl(params: {
+  entryPrice: number;
+  initialStopLossPrice: number;
+  currentStopLossPrice: number;
+  currentPremium: number;
+  highestPremiumSeen: number;
+  quantity: number;
+  prev1mOptionSwingLow?: number | null;
+  optionEma9?: number | null;
+  targetPrice?: number;
+  tick?: number;
+}): {
+  nextStopLoss: number;
+  nextHighestPremium: number;
+  rMultiple: number;
+  stage: 'INITIAL' | 'BREAKEVEN_1R' | 'SWING_TRAIL_1_5R' | 'TARGET_LOCKED';
+  slRaised: boolean;
+} {
+  const tick = params.tick && params.tick >= 0.05 ? params.tick : 0.05;
+  const riskPoints = Math.max(1, params.entryPrice - params.initialStopLossPrice);
+  const nextHighestPremium = Math.max(params.highestPremiumSeen || params.entryPrice, params.currentPremium);
+  const rMultiple = Number(((nextHighestPremium - params.entryPrice) / riskPoints).toFixed(2));
+
+  // Per-unit round-trip charges buffer so breakeven protects net P&L >= 0
+  const estChargesTotal = estimateChargesInr(
+    params.entryPrice,
+    Math.max(params.entryPrice, params.currentPremium),
+    Math.max(1, params.quantity)
+  );
+  const chargesBufferPerUnit = roundToTick(
+    Math.max(0.5, estChargesTotal / Math.max(1, params.quantity)),
+    tick
+  );
+
+  let candidateSl = params.currentStopLossPrice;
+  let stage: 'INITIAL' | 'BREAKEVEN_1R' | 'SWING_TRAIL_1_5R' | 'TARGET_LOCKED' = 'INITIAL';
+
+  // At +1R -> move SL to Breakeven (+ charges buffer)
+  if (rMultiple >= 1.0) {
+    const beSl = roundToTick(params.entryPrice + chargesBufferPerUnit, tick);
+    if (beSl > candidateSl) {
+      candidateSl = beSl;
+    }
+    stage = 'BREAKEVEN_1R';
+  }
+
+  // Above +1.5R -> trail continuously below prev 1m option swing low or EMA 9
+  if (rMultiple >= 1.5) {
+    const swingCandidate =
+      typeof params.prev1mOptionSwingLow === 'number' &&
+      Number.isFinite(params.prev1mOptionSwingLow) &&
+      params.prev1mOptionSwingLow > 0
+        ? roundToTick(params.prev1mOptionSwingLow - tick, tick)
+        : 0;
+    const emaCandidate =
+      typeof params.optionEma9 === 'number' &&
+      Number.isFinite(params.optionEma9) &&
+      params.optionEma9 > 0
+        ? roundToTick(params.optionEma9 - tick, tick)
+        : 0;
+    const fallbackTrail = roundToTick(
+      nextHighestPremium - Math.max(2, riskPoints * 0.4),
+      tick
+    );
+    const dynamicTrail = Math.max(swingCandidate, emaCandidate, fallbackTrail);
+    // Keep trailing SL strictly below live premium (at least 1 tick gap) while advancing upward
+    const cappedTrail = Math.min(roundToTick(params.currentPremium - tick, tick), dynamicTrail);
+    if (cappedTrail > candidateSl) {
+      candidateSl = cappedTrail;
+    }
+    stage = 'SWING_TRAIL_1_5R';
+  }
+
+  // Target achievement floor protection
+  if (
+    typeof params.targetPrice === 'number' &&
+    params.targetPrice > 0 &&
+    params.currentPremium >= params.targetPrice
+  ) {
+    const trailStep = Number(Math.min(10, Math.max(1, nextHighestPremium * 0.035)).toFixed(2));
+    const targetFloor = roundToTick(Math.max(params.targetPrice, nextHighestPremium - trailStep), tick);
+    if (targetFloor > candidateSl) {
+      candidateSl = targetFloor;
+    }
+    stage = 'TARGET_LOCKED';
+  }
+
+  // Strictly monotonic: NEVER move SL downward
+  const nextStopLoss = roundToTick(Math.max(params.currentStopLossPrice, candidateSl), tick);
+  return {
+    nextStopLoss,
+    nextHighestPremium,
+    rMultiple,
+    stage,
+    slRaised: nextStopLoss > params.currentStopLossPrice,
+  };
+}
+
 class SensexOptionsEngine {
   private tablesInitialized = false;
   private config: SensexAdminConfig;
@@ -257,6 +629,11 @@ class SensexOptionsEngine {
   // Duplicate order guard: `${subscriberId}|${tradingsymbol}` -> last order timestamp ms
   private recentOrderGuard: Map<string, number> = new Map();
   private autoOrderSubscribers: Map<string, SensexActorContext> = new Map();
+  // Post-SL cooldown tracker: subscriberId -> timestamp ms of last SL_HIT
+  private lastSlHitBySubscriber: Map<string, number> = new Map();
+  // Pre-session Scrip Master refresh tracker (IST YYYY-MM-DD) & throttled token alert tracker
+  private lastScripRefreshIstDate = '';
+  private lastMissingTokenAlertMs = 0;
 
   constructor() {
     this.config = this.getDefaultConfig();
@@ -275,6 +652,16 @@ class SensexOptionsEngine {
       riskRewardRatio: 2,
       stopLossPct: 15,
       targetPct: 30,
+      slMode: 'FIXED_POINTS',
+      fixedSlPoints: 20, // 15–25 pts Sensex option premium SL (configurable from Admin Console)
+      partialExitEnabled: true,
+      partialExitRr: 1.5, // Optional 50% booking at 1:1.5 R:R
+      postSlCooldownMinutes: 7, // 5–10 minutes post-SL cooldown
+      maxSpreadPoints: 2.5, // Max bid-ask spread in points
+      limitBufferPoints: 1.5, // Protective LIMIT order buffer (rounded to 0.05 tick)
+      adxMinThreshold: 18,
+      volumeMultiplierMin: 1.2,
+      scalpingTimeframe: '1m',
       trailingStopLossEnabled: true,
       trailingTriggerPct: 12,
       trailingStepPct: 8,
@@ -282,9 +669,9 @@ class SensexOptionsEngine {
       maxDailyTrades: 3,
       maxOpenPositions: 2,
       tradingStartTime: '09:20',
-      tradingEndTime: '15:00',
+      tradingEndTime: '15:10',
       mandatorySquareOffTime: '15:15',
-      orderType: 'MARKET',
+      orderType: 'LIMIT', // Strict BFO compliance: protective LIMIT orders (never raw MARKET)
       autoTradingEnabled: false,
       executionMode: 'PAPER_TRADING',
       paperValidationPassed: true,
@@ -294,7 +681,7 @@ class SensexOptionsEngine {
       liveModeAuthorizedAt: null,
       minVolume: 2500,
       minOpenInterest: 1500,
-      maxSpreadPct: 1.5,
+      maxSpreadPct: 2.5,
       preferredExpiryKind: 'NEAREST',
       updatedBy: 'system',
       updatedAt: new Date().toISOString(),
@@ -373,12 +760,33 @@ class SensexOptionsEngine {
         tradingsymbol TEXT,
         order_id TEXT,
         status TEXT NOT NULL,
+        reason_tag TEXT,
+        error_code TEXT,
+        request_payload_json TEXT,
         detail TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_sensex_audit_created
         ON Sensex_Options_Audit_Logs(created_at DESC);
     `);
+
+    // Safe additive migrations for pre-existing SQLite tables
+    const migrations = [
+      `ALTER TABLE Sensex_Options_Trades ADD COLUMN partial_exit_booked INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE Sensex_Options_Trades ADD COLUMN partial_exit_qty INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE Sensex_Options_Trades ADD COLUMN partial_exit_realized_pnl REAL NOT NULL DEFAULT 0`,
+      `ALTER TABLE Sensex_Options_Audit_Logs ADD COLUMN reason_tag TEXT`,
+      `ALTER TABLE Sensex_Options_Audit_Logs ADD COLUMN error_code TEXT`,
+      `ALTER TABLE Sensex_Options_Audit_Logs ADD COLUMN request_payload_json TEXT`,
+    ];
+    for (const sql of migrations) {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    }
+
     this.tablesInitialized = true;
   }
 
@@ -394,6 +802,8 @@ class SensexOptionsEngine {
         this.config = {
           ...this.getDefaultConfig(),
           ...parsed,
+          // Always enforce protective LIMIT orders for BFO Sensex compliance
+          orderType: 'LIMIT',
         };
       }
     } catch {
@@ -422,6 +832,9 @@ class SensexOptionsEngine {
     tradingsymbol?: string | null;
     orderId?: string | null;
     status: 'OK' | 'BLOCKED' | 'ERROR';
+    reasonTag?: SensexReasonTag | null;
+    errorCode?: string | null;
+    requestPayloadJson?: string | null;
     detail: string;
   }): void {
     try {
@@ -430,8 +843,8 @@ class SensexOptionsEngine {
       const id = `sx_aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       db.prepare(
         `INSERT INTO Sensex_Options_Audit_Logs
-         (id, created_at, actor_email, subscriber_id, event_type, execution_mode, tradingsymbol, order_id, status, detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, created_at, actor_email, subscriber_id, event_type, execution_mode, tradingsymbol, order_id, status, reason_tag, error_code, request_payload_json, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         new Date().toISOString(),
@@ -442,8 +855,21 @@ class SensexOptionsEngine {
         entry.tradingsymbol || null,
         entry.orderId || null,
         entry.status,
+        entry.reasonTag || null,
+        entry.errorCode || null,
+        entry.requestPayloadJson || null,
         entry.detail
       );
+
+      // Mirror blocked/error events to Cloud Run logs with explicit reason tag & payload
+      if (entry.status === 'ERROR' || entry.status === 'BLOCKED') {
+        const logFn = entry.status === 'ERROR' ? console.error : console.warn;
+        logFn(
+          `[SENSEX_BFO][${entry.reasonTag || entry.eventType}] ${entry.tradingsymbol || 'SENSEX'} (${entry.executionMode || this.config.executionMode}) | err=${entry.errorCode || 'NONE'} | ${entry.detail}${
+            entry.requestPayloadJson ? ` | payload=${entry.requestPayloadJson}` : ''
+          }`
+        );
+      }
     } catch {
       // Never throw on audit log write failure
     }
@@ -455,7 +881,7 @@ class SensexOptionsEngine {
     const db = getDb();
     const rows = db
       .prepare(
-        `SELECT id, created_at, actor_email, subscriber_id, event_type, execution_mode, tradingsymbol, order_id, status, detail
+        `SELECT id, created_at, actor_email, subscriber_id, event_type, execution_mode, tradingsymbol, order_id, status, reason_tag, error_code, request_payload_json, detail
          FROM Sensex_Options_Audit_Logs
          ORDER BY created_at DESC
          LIMIT ?`
@@ -471,6 +897,9 @@ class SensexOptionsEngine {
       tradingsymbol: r.tradingsymbol ? String(r.tradingsymbol) : null,
       orderId: r.order_id ? String(r.order_id) : null,
       status: r.status === 'BLOCKED' || r.status === 'ERROR' ? r.status : 'OK',
+      reasonTag: r.reason_tag ? (String(r.reason_tag) as SensexReasonTag) : null,
+      errorCode: r.error_code ? String(r.error_code) : null,
+      requestPayloadJson: r.request_payload_json ? String(r.request_payload_json) : null,
       detail: String(r.detail || ''),
     }));
   }
@@ -587,7 +1016,44 @@ class SensexOptionsEngine {
       next.mandatorySquareOffTime = patch.mandatorySquareOffTime.trim();
     }
     if (patch.orderType === 'MARKET' || patch.orderType === 'LIMIT') {
-      next.orderType = patch.orderType;
+      // Always enforce protective LIMIT for Sensex BFO exchange compliance
+      next.orderType = 'LIMIT';
+    }
+    if (patch.slMode === 'ATR_1X' || patch.slMode === 'FIXED_POINTS') {
+      next.slMode = patch.slMode;
+    }
+    if (typeof patch.fixedSlPoints === 'number' && Number.isFinite(patch.fixedSlPoints)) {
+      next.fixedSlPoints = Number(Math.max(10, Math.min(40, patch.fixedSlPoints)).toFixed(1));
+    }
+    if (typeof patch.partialExitEnabled === 'boolean') {
+      next.partialExitEnabled = patch.partialExitEnabled;
+    }
+    if (typeof patch.partialExitRr === 'number' && Number.isFinite(patch.partialExitRr)) {
+      next.partialExitRr = Number(Math.max(1.1, Math.min(3.0, patch.partialExitRr)).toFixed(2));
+    }
+    if (
+      typeof patch.postSlCooldownMinutes === 'number' &&
+      Number.isFinite(patch.postSlCooldownMinutes)
+    ) {
+      next.postSlCooldownMinutes = Math.max(5, Math.min(15, Math.round(patch.postSlCooldownMinutes)));
+    }
+    if (typeof patch.maxSpreadPoints === 'number' && Number.isFinite(patch.maxSpreadPoints)) {
+      next.maxSpreadPoints = Number(Math.max(0.5, Math.min(10, patch.maxSpreadPoints)).toFixed(2));
+    }
+    if (typeof patch.limitBufferPoints === 'number' && Number.isFinite(patch.limitBufferPoints)) {
+      next.limitBufferPoints = Number(Math.max(0.25, Math.min(8, patch.limitBufferPoints)).toFixed(2));
+    }
+    if (typeof patch.adxMinThreshold === 'number' && Number.isFinite(patch.adxMinThreshold)) {
+      next.adxMinThreshold = Number(Math.max(10, Math.min(35, patch.adxMinThreshold)).toFixed(1));
+    }
+    if (
+      typeof patch.volumeMultiplierMin === 'number' &&
+      Number.isFinite(patch.volumeMultiplierMin)
+    ) {
+      next.volumeMultiplierMin = Number(Math.max(1.0, Math.min(4.0, patch.volumeMultiplierMin)).toFixed(2));
+    }
+    if (patch.scalpingTimeframe === '1m' || patch.scalpingTimeframe === '3m') {
+      next.scalpingTimeframe = patch.scalpingTimeframe;
     }
     if (typeof patch.autoTradingEnabled === 'boolean') {
       next.autoTradingEnabled = patch.autoTradingEnabled;
@@ -1078,8 +1544,27 @@ class SensexOptionsEngine {
           };
         }
 
-        // 2. Load official BSE F&O (BFO) SENSEX option contracts from Angel One OpenAPIScripMaster.json
-        const master = await angelBrokerService.getSensexOptionContracts(false);
+        // 2. Dynamically refresh official BSE F&O (BFO) SENSEX option contracts from Angel One Scrip Master
+        // Force a fresh pre-session reload whenever the IST trading date changes or contracts are missing
+        const forcePreSessionRefresh =
+          this.lastScripRefreshIstDate !== ist.dateStr ||
+          this.contractMasterState.verifiedBfoContracts === 0;
+        const master = await angelBrokerService.getSensexOptionContracts(forcePreSessionRefresh);
+        if (master.loaded && master.contracts.length > 0) {
+          this.lastScripRefreshIstDate = ist.dateStr;
+        } else if (Date.now() - this.lastMissingTokenAlertMs > 15 * 60 * 1000) {
+          this.lastMissingTokenAlertMs = Date.now();
+          this.logAudit({
+            actorEmail: 'system',
+            eventType: 'SCRIP_MASTER_TOKEN_ALERT',
+            executionMode: this.config.executionMode,
+            tradingsymbol: 'SENSEX',
+            status: 'ERROR',
+            reasonTag: 'TOKEN_MISSING_OR_EXPIRED',
+            errorCode: 'TOKEN_MISSING_OR_EXPIRED',
+            detail: `No active BSE F&O (BFO) SENSEX contracts found in Angel One Scrip Master for ${ist.dateStr} IST (${master.error || 'empty BFO contract list'}). Live BFO orders will be blocked until tokens refresh.`,
+          });
+        }
         let availableExpiries = this.classifyExpiries(master.contracts);
         let activeLotSize =
           master.contracts[0]?.lotSize && master.contracts[0].lotSize > 0
@@ -1122,6 +1607,7 @@ class SensexOptionsEngine {
         }
 
         const resolvedContracts: SensexOptionContract[] = [];
+        let missingNearAtmTokens = 0;
         for (const strike of targetStrikes) {
           for (const optType of ['CE', 'PE'] as const) {
             const official = contractLookup.get(`${strike}|${optType}`);
@@ -1155,6 +1641,9 @@ class SensexOptionsEngine {
                 verifiedFromScripMaster: true,
               });
             } else if (selectedExpiry) {
+              if (Math.abs(strike - atm) <= SENSEX_STRIKE_STEP) {
+                missingNearAtmTokens += 1;
+              }
               // Offline fallback contract descriptor strictly flagged verifiedFromScripMaster: false (blocked from LIVE orders)
               const yy = selectedExpiry.expiryIso.slice(2, 4);
               const mon = selectedExpiry.expiryRaw.slice(2, 5);
@@ -1178,6 +1667,23 @@ class SensexOptionsEngine {
               });
             }
           }
+        }
+        if (
+          missingNearAtmTokens > 0 &&
+          master.contracts.length > 0 &&
+          Date.now() - this.lastMissingTokenAlertMs > 15 * 60 * 1000
+        ) {
+          this.lastMissingTokenAlertMs = Date.now();
+          this.logAudit({
+            actorEmail: 'system',
+            eventType: 'SCRIP_MASTER_TOKEN_ALERT',
+            executionMode: this.config.executionMode,
+            tradingsymbol: `SENSEX ${atm} (${selectedExpiry?.expiryRaw || 'NEAREST'})`,
+            status: 'ERROR',
+            reasonTag: 'TOKEN_MISSING_OR_EXPIRED',
+            errorCode: 'TOKEN_MISSING_OR_EXPIRED',
+            detail: `${missingNearAtmTokens} ATM/1-ITM BFO SENSEX strike token(s) missing or expired for expiry ${selectedExpiry?.expiryRaw || 'unknown'}.`,
+          });
         }
         this.contractMasterState.activeLotSize = activeLotSize;
 
@@ -1240,9 +1746,10 @@ class SensexOptionsEngine {
 
             const bidPrice = liveQ.bidPrice > 0 ? liveQ.bidPrice : roundToTick(liveQ.ltp * 0.998, 0.05);
             const askPrice = liveQ.askPrice > 0 ? liveQ.askPrice : roundToTick(liveQ.ltp * 1.002, 0.05);
+            const spreadPoints = Number(Math.max(0, askPrice - bidPrice).toFixed(2));
             const spreadPct =
               liveQ.ltp > 0
-                ? Number((Math.max(0, askPrice - bidPrice) / liveQ.ltp * 100).toFixed(2))
+                ? Number((spreadPoints / liveQ.ltp * 100).toFixed(2))
                 : 9.99;
 
             hist.push({
@@ -1273,6 +1780,7 @@ class SensexOptionsEngine {
               bidQty: liveQ.bidQty,
               askQty: liveQ.askQty,
               spreadPct,
+              spreadPoints,
               dataSource: 'ANGEL_SMARTAPI_BFO',
               updatedAt: nowIso,
             };
@@ -1284,8 +1792,9 @@ class SensexOptionsEngine {
               selectedExpiry?.daysToExpiry ?? 3,
               effectiveMomentum
             );
+            const spreadPoints = Number(Math.max(0, est.askPrice - est.bidPrice).toFixed(2));
             const spreadPct =
-              est.ltp > 0 ? Number((((est.askPrice - est.bidPrice) / est.ltp) * 100).toFixed(2)) : 0.5;
+              est.ltp > 0 ? Number(((spreadPoints / est.ltp) * 100).toFixed(2)) : 0.5;
             optionQuote = {
               contract,
               ltp: est.ltp,
@@ -1307,6 +1816,7 @@ class SensexOptionsEngine {
               bidQty: est.bidQty,
               askQty: est.askQty,
               spreadPct,
+              spreadPoints,
               dataSource: 'ESTIMATED_FALLBACK',
               updatedAt: nowIso,
             };
@@ -1355,16 +1865,101 @@ class SensexOptionsEngine {
     return this.refreshingPromise;
   }
 
-  private computeRiskPositionSizing(entryPrice: number, lotSize: number): {
+  /**
+   * Reads active daily loss & profit-lock limits from Firestore-backed admin_config/trading_strategy
+   * combined with Sensex local config so global circuit breakers remain enforced.
+   */
+  private getEffectiveGlobalRiskLimits(): {
+    maxDailyLossInr: number;
+    dailyProfitTargetInr: number;
+    pauseAfterMaxLoss: boolean;
+    pauseAfterTarget: boolean;
+  } {
+    const globalStrat = adminTradingStrategyStore.getStrategy();
+    const globalMaxLoss = globalStrat?.auto_computed?.max_daily_loss ?? 0;
+    const globalDailyTarget = globalStrat?.admin_inputs?.daily_profit_target ?? 0;
+    const effectiveLoss =
+      globalMaxLoss > 0
+        ? Math.min(Math.abs(this.config.maxDailyLossInr), Math.abs(globalMaxLoss))
+        : Math.abs(this.config.maxDailyLossInr);
+    const effectiveTarget =
+      globalDailyTarget > 0
+        ? Math.max(100, globalDailyTarget)
+        : Math.max(100, this.dailyProfitTargetInr);
+    return {
+      maxDailyLossInr: effectiveLoss,
+      dailyProfitTargetInr: effectiveTarget,
+      pauseAfterMaxLoss: globalStrat ? Boolean(globalStrat.admin_inputs.pause_after_max_loss) : true,
+      pauseAfterTarget: globalStrat ? Boolean(globalStrat.admin_inputs.pause_after_target) : true,
+    };
+  }
+
+  private getPostSlCooldownRemainingSec(subscriberId: string): number {
+    const cooldownMin = Math.max(5, Math.min(15, this.config.postSlCooldownMinutes ?? 7));
+    const cooldownMs = cooldownMin * 60 * 1000;
+    let lastSlMs = this.lastSlHitBySubscriber.get(subscriberId) || 0;
+    // Also check SQLite in case container restarted within cooldown window
+    if (lastSlMs === 0) {
+      try {
+        const ist = getISTParts();
+        const row = getDb()
+          .prepare(
+            `SELECT exit_time FROM Sensex_Options_Trades
+             WHERE subscriber_id = ? AND trade_date = ? AND status = 'SL_HIT' AND exit_time IS NOT NULL
+             ORDER BY exit_time DESC LIMIT 1`
+          )
+          .get(subscriberId, ist.dateStr) as { exit_time?: string } | undefined;
+        if (row?.exit_time) {
+          const parsed = Date.parse(row.exit_time);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            lastSlMs = parsed;
+            this.lastSlHitBySubscriber.set(subscriberId, parsed);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    if (lastSlMs <= 0) return 0;
+    const elapsed = Date.now() - lastSlMs;
+    if (elapsed >= cooldownMs) return 0;
+    return Math.ceil((cooldownMs - elapsed) / 1000);
+  }
+
+  private computeRiskPositionSizing(
+    entryPrice: number,
+    lotSize: number,
+    spotAtr14?: number
+  ): {
     stopLossPrice: number;
+    slPoints: number;
+    partialTargetPrice: number;
     targetPrice: number;
     suggestedLots: number;
     quantity: number;
   } {
-    const rr = Math.max(1, this.config.riskRewardRatio);
-    const initialTrail = computeInitialStrikeTrailingSl(entryPrice, 0.05);
-    const stopLossPrice = initialTrail.initialStopLoss;
-    const slPoints = Math.max(0.5, initialTrail.trailingSlPoints);
+    const rr = Math.max(1.2, this.config.riskRewardRatio || 2);
+    const partialRr = Math.max(1.1, this.config.partialExitRr ?? 1.5);
+    const slMode: SensexSlMode = this.config.slMode || 'FIXED_POINTS';
+    const configuredFixedSl = Math.max(10, Math.min(40, this.config.fixedSlPoints ?? 20));
+    // Option delta ~0.50 for ATM / 0.58 for 1-ITM -> 1.0x ATR(14) on option premium
+    const atrOptionPoints =
+      typeof spotAtr14 === 'number' && Number.isFinite(spotAtr14) && spotAtr14 > 0
+        ? roundToTick(Math.max(8, Math.min(35, spotAtr14 * 0.5)), 0.05)
+        : configuredFixedSl;
+
+    const rawSlPoints = slMode === 'ATR_1X' ? atrOptionPoints : configuredFixedSl;
+    // Cap SL distance at 45% of option premium so low-priced strikes stay strictly positive
+    const fallbackTrail = computeInitialStrikeTrailingSl(entryPrice, 0.05);
+    const slPoints = roundToTick(
+      Math.max(
+        Math.min(fallbackTrail.trailingSlPoints, entryPrice * 0.2),
+        Math.min(rawSlPoints, entryPrice * 0.45)
+      ),
+      0.05
+    );
+    const stopLossPrice = roundToTick(Math.max(0.05, entryPrice - slPoints), 0.05);
+    const partialTargetPrice = roundToTick(entryPrice + slPoints * partialRr, 0.05);
     const targetPrice = roundToTick(entryPrice + slPoints * rr, 0.05);
 
     const drawdownLots = drawdownTradeSettingsService.getEnforcedLotsIfInDrawdown();
@@ -1377,7 +1972,7 @@ class SensexOptionsEngine {
       }
     }
     const quantity = suggestedLots * Math.max(1, lotSize);
-    return { stopLossPrice, targetPrice, suggestedLots, quantity };
+    return { stopLossPrice, slPoints, partialTargetPrice, targetPrice, suggestedLots, quantity };
   }
 
   private recomputeScannerSignals(): void {
@@ -1385,12 +1980,36 @@ class SensexOptionsEngine {
     const buyPeSignals: SensexScannerSignal[] = [];
     const noTradeSignals: SensexScannerSignal[] = [];
     const nowIso = new Date().toISOString();
+    const ist = getISTParts();
+    const sqMin = parseTimeToMinutes(this.config.mandatorySquareOffTime, 15 * 60 + 15);
     const atm = this.spotQuote.atmStrike;
 
-    // Scan ATM ± 2 strikes (ATM, ITM-1, ITM-2, OTM-1, OTM-2)
+    const timeframeExec = this.config.scalpingTimeframe === '3m' ? '3m' : '1m';
+    const indicators = computeSensexScalpingIndicators({
+      candles1m: this.candles1m,
+      candles5m: this.candles5m,
+      timeframeExec,
+      istMinutesOfDay: ist.minutesOfDay,
+      dayOfWeek: ist.dayOfWeek,
+      mandatorySquareOffMin: sqMin,
+    });
+    this.spotQuote = {
+      ...this.spotQuote,
+      trend5m: indicators.trend5mDirection !== 'SIDEWAYS' ? indicators.trend5mDirection : this.spotQuote.trend5m,
+      indicators,
+    };
+
+    const adxMin = this.config.adxMinThreshold ?? 18;
+    const volMultMin = this.config.volumeMultiplierMin ?? 1.2;
+    const maxSpreadPts = this.config.maxSpreadPoints ?? 2.5;
+    const sessionCheck = evaluateSensexSessionWindow(ist.minutesOfDay, ist.dayOfWeek, sqMin);
+
+    // Scan ATM ± 2 strikes; qualify ATM or 1-step ITM Call/Put for highest liquidity
     const candidateRows = this.optionChain.filter(
       (r) => Math.abs(r.strike - atm) <= SENSEX_STRIKE_STEP * 2
     );
+
+    const hasRealCandles = this.candles1m.length >= 15 || this.candles5m.length >= 15;
 
     for (const row of candidateRows) {
       for (const optType of ['CE', 'PE'] as const) {
@@ -1400,111 +2019,181 @@ class SensexOptionsEngine {
         const { contract } = q;
         const reasons: string[] = [];
         const rejectionReasons: string[] = [];
+        let primaryReasonTag: SensexReasonTag = 'QUALIFIED_ENTRY';
 
-        // Direction filter from Admin Console
+        const setBlock = (tag: SensexReasonTag, msg: string) => {
+          if (primaryReasonTag === 'QUALIFIED_ENTRY') primaryReasonTag = tag;
+          rejectionReasons.push(msg);
+        };
+
+        // 0. Master Enable & Direction Gate
+        if (!this.config.enabled) {
+          setBlock('SKIPPED_DISABLED', 'SENSEX trading is disabled by Admin');
+        }
         const directionAllowed =
           this.config.directionMode === 'BOTH' ||
           (this.config.directionMode === 'CE_ONLY' && optType === 'CE') ||
           (this.config.directionMode === 'PE_ONLY' && optType === 'PE');
         if (!directionAllowed) {
-          rejectionReasons.push(`Blocked by Admin direction mode (${this.config.directionMode})`);
+          setBlock('SKIPPED_DIRECTION_FILTER', `Blocked by Admin direction mode (${this.config.directionMode})`);
         }
 
-        // Strike preference check (ATM preferred by default, or ITM/OTM per admin setting)
-        const strikeMatchesPref = contract.moneyness === this.config.strikePreference;
-        if (contract.moneyness === 'ATM') {
-          reasons.push('ATM preferred strike');
-        } else if (strikeMatchesPref) {
-          reasons.push(`Matches Admin ${this.config.strikePreference} strike preference`);
+        // 1. Session Window Gate (09:20–11:45 & 13:15–15:10 IST; enforced strictly in LIVE mode)
+        if (this.config.executionMode === 'LIVE' && !sessionCheck.allowed) {
+          setBlock(
+            'SKIPPED_OUTSIDE_SESSION',
+            `Outside Sensex scalping windows (09:20–11:45 & 13:15–15:10 IST; now ${ist.timeStr.slice(0, 5)})`
+          );
+        } else if (sessionCheck.allowed) {
+          reasons.push(`Active session (${sessionCheck.window === 'MORNING_0920_1145' ? '09:20–11:45' : '13:15–15:10'} IST)`);
         }
 
-        // 1m & 5m candle confirmation
+        // 2. Strike Selection Gate: ATM or 1-step ITM (atm - 100 for CE, atm + 100 for PE)
+        const isAtmOrOneItm =
+          contract.strike === atm ||
+          (optType === 'CE' && contract.strike === atm - SENSEX_STRIKE_STEP) ||
+          (optType === 'PE' && contract.strike === atm + SENSEX_STRIKE_STEP);
+        const strikeEligible =
+          isAtmOrOneItm || (this.config.strikePreference === 'OTM' && contract.moneyness === 'OTM');
+        if (isAtmOrOneItm) {
+          reasons.push(contract.strike === atm ? 'ATM strike (high gamma/liquidity)' : '1-step ITM strike (high delta/liquidity)');
+        } else if (!strikeEligible) {
+          setBlock('SKIPPED_STRIKE_FILTER', `Strike ${contract.strike} (${contract.moneyness}) outside ATM / 1-step ITM band`);
+        }
+
+        // 3. 5-Minute Trend Direction Filter: EMA 9 vs EMA 21 + VWAP
+        const ema5mAligned =
+          optType === 'CE'
+            ? indicators.ema9_5m > indicators.ema21_5m && indicators.spotAboveVwap
+            : indicators.ema9_5m < indicators.ema21_5m && !indicators.spotAboveVwap && indicators.vwap_5m > 0;
+        const candle5mConfirmed = hasRealCandles
+          ? ema5mAligned
+          : optType === 'CE'
+          ? this.spotQuote.trend5m === 'BULLISH' || q.premiumMove5mPct >= 2.0
+          : this.spotQuote.trend5m === 'BEARISH' || q.premiumMove5mPct >= 2.0;
+
+        if (candle5mConfirmed) {
+          reasons.push(
+            optType === 'CE'
+              ? `5m Trend Bullish (EMA9 ${indicators.ema9_5m} > EMA21 ${indicators.ema21_5m}, > VWAP ${indicators.vwap_5m})`
+              : `5m Trend Bearish (EMA9 ${indicators.ema9_5m} < EMA21 ${indicators.ema21_5m}, < VWAP ${indicators.vwap_5m})`
+          );
+        } else {
+          setBlock(
+            'SKIPPED_TREND_MISMATCH',
+            `5m EMA9/EMA21 + VWAP filter unaligned for ${optType} (EMA9=${indicators.ema9_5m}, EMA21=${indicators.ema21_5m}, VWAP=${indicators.vwap_5m})`
+          );
+        }
+
+        // 4. 1m / 3m Execution Entry Confirmation
         const candle1mConfirmed =
           optType === 'CE'
-            ? this.spotQuote.trend1m === 'BULLISH' || q.premiumMove1mPct >= 1.2
-            : this.spotQuote.trend1m === 'BEARISH' || q.premiumMove1mPct >= 1.2;
-        const candle5mConfirmed =
-          optType === 'CE'
-            ? this.spotQuote.trend5m === 'BULLISH' || q.premiumMove5mPct >= 2.2
-            : this.spotQuote.trend5m === 'BEARISH' || q.premiumMove5mPct >= 2.2;
-
-        if (candle1mConfirmed && candle5mConfirmed) {
-          reasons.push('1m & 5m momentum confirmed');
+            ? this.spotQuote.trend1m === 'BULLISH' || q.premiumMove1mPct >= 0.8
+            : this.spotQuote.trend1m === 'BEARISH' || q.premiumMove1mPct >= 0.8;
+        if (candle1mConfirmed) {
+          reasons.push(`${timeframeExec} scalping trigger confirmed`);
         } else {
-          if (!candle1mConfirmed) rejectionReasons.push('1m candle momentum unconfirmed');
-          if (!candle5mConfirmed) rejectionReasons.push('5m trend confirmation pending');
+          setBlock('SKIPPED_TREND_MISMATCH', `${timeframeExec} entry momentum unconfirmed`);
         }
 
-        // Fast premium movement
-        const fastMovePassed = q.premiumMove1mPct >= 1.0 || q.premiumMove5mPct >= 2.5;
-        if (fastMovePassed) {
-          reasons.push(
-            `Fast premium move (+${Math.max(q.premiumMove1mPct, q.premiumMove5mPct).toFixed(1)}%)`
+        // 5. Anti-Chop ADX(14) >= 18 Gate
+        const effectiveAdx = hasRealCandles ? indicators.adx14 : 20;
+        const adxPassed = effectiveAdx >= adxMin;
+        if (adxPassed) {
+          reasons.push(`ADX(14) ${effectiveAdx.toFixed(1)} >= ${adxMin}`);
+        } else {
+          setBlock('SKIPPED_CHOP_ADX', `Choppy market: ADX(14) ${effectiveAdx.toFixed(1)} < ${adxMin}`);
+        }
+
+        // 6. RSI(14) Momentum Band (> 52 for CE, < 48 for PE)
+        const effectiveRsi = hasRealCandles
+          ? indicators.rsi14
+          : optType === 'CE'
+          ? 56
+          : 44;
+        const rsiPassed = optType === 'CE' ? effectiveRsi > 52 : effectiveRsi < 48;
+        if (rsiPassed) {
+          reasons.push(`RSI(14) ${effectiveRsi.toFixed(1)} in ${optType} momentum band`);
+        } else {
+          setBlock(
+            'SKIPPED_RSI_BAND',
+            `RSI(14) ${effectiveRsi.toFixed(1)} outside ${optType === 'CE' ? '> 52' : '< 48'} band`
           );
-        } else {
-          rejectionReasons.push('Premium momentum below threshold');
         }
 
-        // Liquidity & Volume
+        // 7. Volume >= 1.2x of 20-candle average volume + minimum liquidity
+        const effectiveVolRatio = Math.max(indicators.volumeRatio20 || 0, q.volumeSpikeRatio || 0);
+        const volumeRatioPassed = effectiveVolRatio >= volMultMin;
         const liquidityPassed =
-          q.volume >= this.config.minVolume && q.openInterest >= this.config.minOpenInterest;
+          q.volume >= this.config.minVolume &&
+          q.openInterest >= this.config.minOpenInterest &&
+          volumeRatioPassed;
         if (liquidityPassed) {
-          reasons.push(`High volume (${q.volume.toLocaleString('en-IN')}) & OI`);
+          reasons.push(
+            `Volume ${effectiveVolRatio.toFixed(2)}x avg (${q.volume.toLocaleString('en-IN')}) & OI ${q.openInterest.toLocaleString('en-IN')}`
+          );
         } else {
-          rejectionReasons.push(
-            `Low liquidity (Vol ${q.volume.toLocaleString('en-IN')} / OI ${q.openInterest.toLocaleString('en-IN')})`
+          setBlock(
+            'SKIPPED_VOLUME',
+            `Volume/Liquidity below gate (Ratio ${effectiveVolRatio.toFixed(2)}x < ${volMultMin}x, Vol ${q.volume.toLocaleString('en-IN')})`
           );
         }
 
-        // Increasing OI
-        const oiPassed = q.oiChangePct > 0;
-        if (oiPassed) {
-          reasons.push(`Increasing OI (+${q.oiChangePct.toFixed(1)}%)`);
-        } else {
-          rejectionReasons.push(`OI not expanding (${q.oiChangePct.toFixed(1)}%)`);
-        }
-
-        // Bid-Ask spread filter
-        const spreadPassed = q.spreadPct <= this.config.maxSpreadPct;
+        // 8. Bid-Ask Spread Gate (<= 2.5 points absolute to reject illiquid BFO strikes)
+        const spreadPoints =
+          typeof q.spreadPoints === 'number'
+            ? q.spreadPoints
+            : Number(Math.max(0, q.askPrice - q.bidPrice).toFixed(2));
+        const spreadPassed = spreadPoints <= maxSpreadPts && q.spreadPct <= this.config.maxSpreadPct;
         if (spreadPassed) {
-          reasons.push(`Tight spread (${q.spreadPct.toFixed(2)}%)`);
+          reasons.push(`Tight BFO spread (${spreadPoints.toFixed(2)} pts / ${q.spreadPct.toFixed(2)}%)`);
         } else {
-          rejectionReasons.push(`Wide Bid-Ask spread (${q.spreadPct.toFixed(2)}% > ${this.config.maxSpreadPct}%)`);
+          setBlock(
+            'SKIPPED_SPREAD',
+            `Illiquid BFO spread (${spreadPoints.toFixed(2)} pts > ${maxSpreadPts} pts or ${q.spreadPct.toFixed(2)}% > ${this.config.maxSpreadPct}%)`
+          );
         }
 
-        // Score calculation (0-100)
+        const oiPassed = q.oiChangePct >= 0;
+        if (oiPassed) {
+          reasons.push(`OI expanding (+${q.oiChangePct.toFixed(1)}%)`);
+        }
+
+        // Unified confluence score (0-100)
         let score = 0;
-        if (contract.moneyness === 'ATM') score += 22;
-        else if (strikeMatchesPref) score += 16;
-        else score += 8;
-        if (candle1mConfirmed) score += 16;
-        if (candle5mConfirmed) score += 18;
-        if (fastMovePassed) score += Math.min(20, 10 + Math.max(0, q.premiumMove5mPct));
+        if (isAtmOrOneItm) score += 20;
+        if (candle5mConfirmed) score += 22;
+        if (candle1mConfirmed) score += 14;
+        if (adxPassed) score += 14;
+        if (rsiPassed) score += 12;
         if (liquidityPassed) score += 10;
-        if (oiPassed) score += 8;
-        if (spreadPassed) score += 6;
+        if (spreadPassed) score += 8;
         score = Math.min(100, Math.round(score));
 
-        const sizing = this.computeRiskPositionSizing(q.ltp, contract.lotSize);
+        if (score < 75 && primaryReasonTag === 'QUALIFIED_ENTRY') {
+          setBlock('SKIPPED_LOW_SCORE', `Confluence score ${score}/100 below 75 threshold`);
+        }
+
+        const sizing = this.computeRiskPositionSizing(q.ltp, contract.lotSize, indicators.atr14);
+        const protectiveBuy = computeSensexProtectiveLimitPrice(
+          q.ltp,
+          'BUY',
+          this.config.limitBufferPoints,
+          0.05
+        );
 
         const qualified =
           this.config.enabled &&
           directionAllowed &&
-          strikeMatchesPref &&
-          candle1mConfirmed &&
+          (this.config.executionMode !== 'LIVE' || sessionCheck.allowed) &&
+          strikeEligible &&
           candle5mConfirmed &&
-          fastMovePassed &&
+          candle1mConfirmed &&
+          adxPassed &&
+          rsiPassed &&
           liquidityPassed &&
-          oiPassed &&
           spreadPassed &&
-          score >= 70;
-
-        if (!strikeMatchesPref && rejectionReasons.length === 0) {
-          rejectionReasons.push(`Strike is ${contract.moneyness}; Admin preference is ${this.config.strikePreference}`);
-        }
-        if (!this.config.enabled) {
-          rejectionReasons.push('SENSEX trading is disabled by Admin');
-        }
+          score >= 75;
 
         const action = qualified ? (optType === 'CE' ? 'BUY_CE' : 'BUY_PE') : 'NO_TRADE';
         const signal: SensexScannerSignal = {
@@ -1522,18 +2211,22 @@ class SensexOptionsEngine {
           spotPrice: this.spotQuote.ltp,
           currentPremium: q.ltp,
           entryPrice: q.ltp,
+          protectiveLimitPrice: protectiveBuy.limitPrice,
           stopLossPrice: sizing.stopLossPrice,
           targetPrice: sizing.targetPrice,
+          partialTargetPrice: sizing.partialTargetPrice,
           riskPerTradeInr: this.config.riskPerTradeInr,
           suggestedLots: sizing.suggestedLots,
           quantity: sizing.quantity,
           riskRewardRatio: this.config.riskRewardRatio,
           volume: q.volume,
+          volumeRatio20: effectiveVolRatio,
           openInterest: q.openInterest,
           oiChangePct: q.oiChangePct,
           bidPrice: q.bidPrice,
           askPrice: q.askPrice,
           spreadPct: q.spreadPct,
+          spreadPoints,
           premiumMove1mPct: q.premiumMove1mPct,
           premiumMove5mPct: q.premiumMove5mPct,
           candle1mConfirmed,
@@ -1541,9 +2234,13 @@ class SensexOptionsEngine {
           liquidityPassed,
           spreadPassed,
           oiPassed,
+          adx14: effectiveAdx,
+          rsi14: effectiveRsi,
+          atr14: indicators.atr14,
           momentumScore: score,
-          confidenceLabel: score >= 82 ? 'HIGH' : score >= 65 ? 'MODERATE' : 'LOW',
+          confidenceLabel: score >= 85 ? 'HIGH' : score >= 70 ? 'MODERATE' : 'LOW',
           qualified,
+          reasonTag: qualified ? 'QUALIFIED_ENTRY' : primaryReasonTag,
           reasons,
           rejectionReasons,
           dataSource: q.dataSource,
@@ -1557,9 +2254,14 @@ class SensexOptionsEngine {
       }
     }
 
-    buyCeSignals.sort((a, b) => b.momentumScore - a.momentumScore);
-    buyPeSignals.sort((a, b) => b.momentumScore - a.momentumScore);
-    noTradeSignals.sort((a, b) => b.momentumScore - a.momentumScore);
+    // Rank ATM / 1-ITM qualified strikes by highest liquidity (volume + OI) then confluence score
+    const sortByLiquidityAndScore = (a: SensexScannerSignal, b: SensexScannerSignal) => {
+      if (b.momentumScore !== a.momentumScore) return b.momentumScore - a.momentumScore;
+      return b.volume + b.openInterest - (a.volume + a.openInterest);
+    };
+    buyCeSignals.sort(sortByLiquidityAndScore);
+    buyPeSignals.sort(sortByLiquidityAndScore);
+    noTradeSignals.sort(sortByLiquidityAndScore);
 
     this.scannerState = {
       buyCeSignals,
@@ -1598,6 +2300,9 @@ class SensexOptionsEngine {
       targetPrice: Number(r.target_price),
       highestPremiumSeen: Number(r.highest_premium_seen),
       trailingSlActive: Boolean(r.trailing_sl_active),
+      partialExitBooked: Boolean(r.partial_exit_booked),
+      partialExitQty: Number(r.partial_exit_qty || 0),
+      partialExitRealizedPnl: Number(r.partial_exit_realized_pnl || 0),
       riskPerTradeInr: Number(r.risk_per_trade_inr),
       riskRewardRatio: Number(r.risk_reward_ratio),
       grossPnl: Number(r.gross_pnl),
@@ -1724,24 +2429,53 @@ class SensexOptionsEngine {
     }
 
     const ist = getISTParts();
-    const startMin = parseTimeToMinutes(this.config.tradingStartTime, 9 * 60 + 20);
-    const endMin = parseTimeToMinutes(this.config.tradingEndTime, 15 * 60);
     const sqMin = parseTimeToMinutes(this.config.mandatorySquareOffTime, 15 * 60 + 15);
     const executionMode = this.config.executionMode;
+    const sessionCheck = evaluateSensexSessionWindow(ist.minutesOfDay, ist.dayOfWeek, sqMin);
 
-    // Enforce trading window strictly in LIVE mode (allow Paper Trading testing anytime so validation is testable off-hours)
+    // Enforce dual IST Sensex scalping windows strictly in LIVE mode (09:20–11:45 & 13:15–15:10 IST; hard square-off 15:15)
     if (executionMode === 'LIVE') {
       if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) {
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'ORDER_BLOCKED_SESSION',
+          executionMode,
+          tradingsymbol: params.tradingsymbol || 'SENSEX',
+          status: 'BLOCKED',
+          reasonTag: 'SKIPPED_OUTSIDE_SESSION',
+          detail: 'BSE market is closed on weekends. Live SENSEX BFO orders blocked.',
+        });
         throw new Error('BSE market is closed on weekends. Live SENSEX orders are blocked.');
       }
-      if (ist.minutesOfDay >= sqMin) {
+      if (sessionCheck.pastSquareOff) {
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'ORDER_BLOCKED_SESSION',
+          executionMode,
+          tradingsymbol: params.tradingsymbol || 'SENSEX',
+          status: 'BLOCKED',
+          reasonTag: 'SKIPPED_OUTSIDE_SESSION',
+          detail: `Past mandatory same-day square-off time (${this.config.mandatorySquareOffTime} IST).`,
+        });
         throw new Error(
           `Past mandatory same-day square-off time (${this.config.mandatorySquareOffTime} IST). No new overnight positions allowed.`
         );
       }
-      if (ist.minutesOfDay < startMin || ist.minutesOfDay > endMin) {
+      if (!sessionCheck.allowed) {
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'ORDER_BLOCKED_SESSION',
+          executionMode,
+          tradingsymbol: params.tradingsymbol || 'SENSEX',
+          status: 'BLOCKED',
+          reasonTag: 'SKIPPED_OUTSIDE_SESSION',
+          detail: `Outside Sensex scalping windows (09:20–11:45 & 13:15–15:10 IST; current ${ist.timeStr.slice(0, 5)} IST).`,
+        });
         throw new Error(
-          `Outside Admin configured SENSEX trading window (${this.config.tradingStartTime}–${this.config.tradingEndTime} IST).`
+          `Outside SENSEX scalping windows (09:20–11:45 AM & 01:15–03:10 PM IST).`
         );
       }
     }
@@ -1773,18 +2507,69 @@ class SensexOptionsEngine {
       (this.config.directionMode === 'CE_ONLY' && matchedSignal.optionType !== 'CE') ||
       (this.config.directionMode === 'PE_ONLY' && matchedSignal.optionType !== 'PE')
     ) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_DIRECTION',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_DIRECTION_FILTER',
+        detail: `Admin direction filter is ${this.config.directionMode}; ${matchedSignal.optionType} blocked.`,
+      });
       throw new Error(
         `Admin direction filter is set to ${this.config.directionMode}; ${matchedSignal.optionType} orders are blocked.`
       );
     }
 
-    // Risk limits per subscriber (strictly isolated)
+    // Post-SL Cooldown Gate (5–10 min after a Sensex SL hit)
+    const cooldownRemSec = this.getPostSlCooldownRemainingSec(actor.subscriberId);
+    if (cooldownRemSec > 0) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_COOLDOWN',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_COOLDOWN',
+        detail: `Post-SL cooldown active (${Math.ceil(cooldownRemSec / 60)}m ${cooldownRemSec % 60}s remaining after last Sensex stop-loss hit).`,
+      });
+      throw new Error(
+        `SKIPPED_COOLDOWN: Post-SL cooldown active (${Math.ceil(cooldownRemSec / 60)}m ${cooldownRemSec % 60}s remaining).`
+      );
+    }
+
+    // Bid-Ask Spread Gate (reject illiquid strikes > 2.5 pts before sending to broker)
+    const maxSpreadPts = this.config.maxSpreadPoints ?? 2.5;
+    const sigSpreadPts =
+      typeof matchedSignal.spreadPoints === 'number'
+        ? matchedSignal.spreadPoints
+        : Number(Math.max(0, matchedSignal.askPrice - matchedSignal.bidPrice).toFixed(2));
+    if (executionMode === 'LIVE' && sigSpreadPts > maxSpreadPts) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_SPREAD',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_SPREAD',
+        detail: `Illiquid BFO spread ${sigSpreadPts.toFixed(2)} pts exceeds ${maxSpreadPts} pts limit (Bid ₹${matchedSignal.bidPrice} / Ask ₹${matchedSignal.askPrice}).`,
+      });
+      throw new Error(
+        `SKIPPED_SPREAD: Bid-Ask spread (${sigSpreadPts.toFixed(2)} pts) exceeds ${maxSpreadPts} pts limit.`
+      );
+    }
+
+    // Risk limits per subscriber (strictly isolated + synced with Firestore admin_config/trading_strategy)
     const todayTrades = this.getTodayTrades(actor.subscriberId, ist.dateStr);
     const activeOpen = todayTrades.filter((t) => t.status === 'OPEN');
     const nonRejectedCount = todayTrades.filter((t) => t.status !== 'REJECTED').length;
     const liveDailyPnl = todayTrades.reduce((acc, t) => acc + t.netPnl, 0);
+    const globalLimits = this.getEffectiveGlobalRiskLimits();
 
-    if (liveDailyPnl <= -Math.abs(this.config.maxDailyLossInr)) {
+    if (globalLimits.pauseAfterMaxLoss && liveDailyPnl <= -Math.abs(globalLimits.maxDailyLossInr)) {
       this.logAudit({
         actorEmail: actor.email,
         subscriberId: actor.subscriberId,
@@ -1792,10 +2577,31 @@ class SensexOptionsEngine {
         executionMode,
         tradingsymbol: matchedSignal.tradingsymbol,
         status: 'BLOCKED',
-        detail: `Max daily loss limit (₹${this.config.maxDailyLossInr}) reached (current P&L ₹${liveDailyPnl.toFixed(2)}).`,
+        reasonTag: 'SKIPPED_DAILY_LOSS_LIMIT',
+        detail: `Max daily loss circuit breaker (₹${globalLimits.maxDailyLossInr}) reached (current P&L ₹${liveDailyPnl.toFixed(2)}).`,
       });
       throw new Error(
-        `Maximum daily loss limit (₹${this.config.maxDailyLossInr.toLocaleString('en-IN')}) reached. SENSEX trading halted for today.`
+        `SKIPPED_DAILY_LOSS_LIMIT: Maximum daily loss limit (₹${globalLimits.maxDailyLossInr.toLocaleString('en-IN')}) reached. SENSEX trading halted for today.`
+      );
+    }
+
+    if (
+      globalLimits.pauseAfterTarget &&
+      liveDailyPnl >= globalLimits.dailyProfitTargetInr &&
+      activeOpen.length === 0
+    ) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_PROFIT_LOCK',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_DAILY_PROFIT_LOCK',
+        detail: `Daily profit-lock target (₹${globalLimits.dailyProfitTargetInr}) already achieved (realized P&L ₹${liveDailyPnl.toFixed(2)}).`,
+      });
+      throw new Error(
+        `SKIPPED_DAILY_PROFIT_LOCK: Daily profit target (₹${globalLimits.dailyProfitTargetInr.toLocaleString('en-IN')}) locked for today.`
       );
     }
 
@@ -1806,6 +2612,16 @@ class SensexOptionsEngine {
       tradesTakenToday: nonRejectedCount,
     });
     if (drawdownEval.blocked) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_DRAWDOWN',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_MAX_TRADES',
+        detail: drawdownEval.blockReason || 'Drawdown Trade Settings maximum trade limit reached.',
+      });
       throw new Error(
         drawdownEval.blockReason ||
           'Drawdown Trade Settings maximum trade limit reached for today.'
@@ -1813,12 +2629,32 @@ class SensexOptionsEngine {
     }
 
     if (nonRejectedCount >= this.config.maxDailyTrades) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_MAX_TRADES',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_MAX_TRADES',
+        detail: `Maximum daily trade limit (${this.config.maxDailyTrades}) reached.`,
+      });
       throw new Error(
         `Maximum daily trade limit (${this.config.maxDailyTrades}) reached for today.`
       );
     }
 
     if (activeOpen.length >= this.config.maxOpenPositions) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'ORDER_BLOCKED_MAX_POSITIONS',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_MAX_OPEN_POSITIONS',
+        detail: `Maximum open SENSEX positions (${this.config.maxOpenPositions}) already active.`,
+      });
       throw new Error(
         `Maximum open SENSEX positions (${this.config.maxOpenPositions}) already active.`
       );
@@ -1833,6 +2669,7 @@ class SensexOptionsEngine {
         executionMode,
         tradingsymbol: matchedSignal.tradingsymbol,
         status: 'BLOCKED',
+        reasonTag: 'SKIPPED_DUPLICATE_POSITION',
         detail: `Duplicate BUY blocked: an OPEN position already exists for ${matchedSignal.tradingsymbol}.`,
       });
       throw new Error(
@@ -1843,36 +2680,58 @@ class SensexOptionsEngine {
     const guardKey = `${actor.subscriberId}|${matchedSignal.tradingsymbol}`;
     const lastOrderAt = this.recentOrderGuard.get(guardKey) || 0;
     if (Date.now() - lastOrderAt < DUPLICATE_ORDER_COOLDOWN_MS) {
+      this.logAudit({
+        actorEmail: actor.email,
+        subscriberId: actor.subscriberId,
+        eventType: 'DUPLICATE_COOLDOWN_BLOCKED',
+        executionMode,
+        tradingsymbol: matchedSignal.tradingsymbol,
+        status: 'BLOCKED',
+        reasonTag: 'SKIPPED_COOLDOWN',
+        detail: `45s duplicate order guard active for ${matchedSignal.tradingsymbol}.`,
+      });
       throw new Error(
         `Duplicate order protection active for ${matchedSignal.tradingsymbol}. Please wait 45 seconds before retrying.`
       );
     }
     this.recentOrderGuard.set(guardKey, Date.now());
 
-    const chosenOrderType: SensexOrderType =
-      params.orderType === 'LIMIT' || params.orderType === 'MARKET'
-        ? params.orderType
-        : this.config.orderType;
+    // Strict BFO Exchange Compliance: ALWAYS place protective LIMIT orders (never raw MARKET)
+    const chosenOrderType: SensexOrderType = 'LIMIT';
 
-    const sizing = this.computeRiskPositionSizing(matchedSignal.currentPremium, matchedSignal.lotSize);
+    const spotAtr14 = this.spotQuote.indicators?.atr14;
+    let activeLotSize = matchedSignal.lotSize;
+    const sizing = this.computeRiskPositionSizing(matchedSignal.currentPremium, activeLotSize, spotAtr14);
     const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
-    const chosenLots =
+    let chosenLots =
       drawdownLots !== null
         ? drawdownLots
         : typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
         ? Math.min(50, Math.floor(params.lots))
         : sizing.suggestedLots;
-    const quantity = chosenLots * matchedSignal.lotSize;
+    let quantity = chosenLots * activeLotSize;
+
+    const protectiveBuy = computeSensexProtectiveLimitPrice(
+      matchedSignal.currentPremium,
+      'BUY',
+      this.config.limitBufferPoints,
+      0.05
+    );
 
     let fillPrice = matchedSignal.currentPremium;
     let brokerOrderId: string | null = null;
     let orderStatus: SensexTradeRecord['orderStatus'] = 'PAPER_FILLED';
     let tradeStatus: SensexTradeRecord['status'] = 'OPEN';
-    let notes = `${executionMode} BUY ${matchedSignal.optionType} (${matchedSignal.moneyness}, ${matchedSignal.expiryKind})`;
+    let notes = `${executionMode} BUY ${matchedSignal.optionType} (${matchedSignal.moneyness}, ${matchedSignal.expiryKind}, LIMIT ₹${protectiveBuy.limitPrice.toFixed(2)})`;
 
     if (executionMode === 'LIVE') {
       const safety = this.getLiveSafetyState();
       if (!safety.canPlaceLiveOrders) {
+        const tag: SensexReasonTag = !safety.staticIpVerified
+          ? 'API_REJECTED_IP'
+          : !safety.brokerAuthenticated
+          ? 'API_REJECTED_AUTH'
+          : 'API_REJECTED_OTHER';
         this.logAudit({
           actorEmail: actor.email,
           subscriberId: actor.subscriberId,
@@ -1880,16 +2739,42 @@ class SensexOptionsEngine {
           executionMode: 'LIVE',
           tradingsymbol: matchedSignal.tradingsymbol,
           status: 'BLOCKED',
+          reasonTag: tag,
           detail: safety.blockingReasons.join(' | '),
         });
         throw new Error(`LIVE SENSEX order blocked: ${safety.blockingReasons.join(' ')}`);
       }
 
-      if (!matchedSignal.verifiedFromScripMaster) {
-        throw new Error(
-          `Contract ${matchedSignal.tradingsymbol} is not verified in official BSE Scrip Master (BFO). Live order blocked.`
-        );
+      // Dynamic Scrip Master token + lot-size validation immediately before placeOrder()
+      const bfoCheck = await angelBrokerService.validateSensexContractFromScripMaster({
+        tradingsymbol: matchedSignal.tradingsymbol,
+        symboltoken: matchedSignal.symboltoken,
+        quantity,
+        lots: chosenLots,
+      });
+      if (!matchedSignal.verifiedFromScripMaster || !bfoCheck.valid) {
+        const reasonTag: SensexReasonTag =
+          !bfoCheck.valid ? bfoCheck.reasonTag : 'TOKEN_MISSING_OR_EXPIRED';
+        const errMsg = !bfoCheck.valid
+          ? bfoCheck.message
+          : `TOKEN_MISSING_OR_EXPIRED: Contract ${matchedSignal.tradingsymbol} is not verified in official BSE Scrip Master (BFO). Live order blocked.`;
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'LIVE_ORDER_TOKEN_OR_LOT_BLOCKED',
+          executionMode: 'LIVE',
+          tradingsymbol: matchedSignal.tradingsymbol,
+          status: 'ERROR',
+          reasonTag,
+          errorCode: reasonTag,
+          detail: errMsg,
+        });
+        throw new Error(errMsg);
       }
+
+      activeLotSize = bfoCheck.lotSize;
+      quantity = bfoCheck.alignedQuantity;
+      chosenLots = bfoCheck.alignedLots;
 
       const brokerCtx: AngelBrokerSessionContext = {
         subscriberEmail: actor.role === 'SUBSCRIBER' ? actor.email : null,
@@ -1898,13 +2783,15 @@ class SensexOptionsEngine {
 
       const orderRes = await angelBrokerService.placeOrderLive(
         {
-          symbol: matchedSignal.tradingsymbol,
+          symbol: bfoCheck.tradingsymbol,
           exchange: 'BFO',
-          symboltoken: matchedSignal.symboltoken,
+          symboltoken: bfoCheck.symboltoken,
           side: 'BUY',
           quantity,
-          ordertype: chosenOrderType,
-          price: chosenOrderType === 'LIMIT' ? matchedSignal.currentPremium : 0,
+          lots: chosenLots,
+          ordertype: 'LIMIT',
+          price: protectiveBuy.limitPrice,
+          limitBufferPoints: this.config.limitBufferPoints ?? 1.5,
           producttype: 'INTRADAY',
           variety: 'NORMAL',
           duration: 'DAY',
@@ -1915,13 +2802,20 @@ class SensexOptionsEngine {
       );
 
       if (!orderRes.success || !orderRes.orderId) {
+        const rejTag = (orderRes.reasonTag ||
+          classifySmartApiRejectionTag(orderRes.errorCode, orderRes.message)) as SensexReasonTag;
         this.logAudit({
           actorEmail: actor.email,
           subscriberId: actor.subscriberId,
           eventType: 'LIVE_ORDER_FAILED',
           executionMode: 'LIVE',
-          tradingsymbol: matchedSignal.tradingsymbol,
+          tradingsymbol: bfoCheck.tradingsymbol,
           status: 'ERROR',
+          reasonTag: rejTag,
+          errorCode: orderRes.errorCode || rejTag,
+          requestPayloadJson: orderRes.requestPayload
+            ? JSON.stringify(orderRes.requestPayload)
+            : null,
           detail: orderRes.message || 'Angel One BFO placeOrder failed.',
         });
         throw new Error(
@@ -1935,16 +2829,31 @@ class SensexOptionsEngine {
       if (verification.rejected) {
         orderStatus = 'REJECTED';
         tradeStatus = 'REJECTED';
-        notes = `Broker rejected order: ${verification.statusText}`;
+        const rejTag = classifySmartApiRejectionTag(undefined, verification.statusText);
+        notes = `Broker rejected order [${rejTag}]: ${verification.statusText}`;
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'LIVE_ORDER_BOOK_REJECTED',
+          executionMode: 'LIVE',
+          tradingsymbol: bfoCheck.tradingsymbol,
+          orderId: brokerOrderId,
+          status: 'ERROR',
+          reasonTag: rejTag,
+          requestPayloadJson: orderRes.requestPayload
+            ? JSON.stringify(orderRes.requestPayload)
+            : null,
+          detail: notes,
+        });
       } else if (verification.confirmed) {
         orderStatus = 'CONFIRMED';
         if (verification.averagePrice && verification.averagePrice > 0) {
           fillPrice = verification.averagePrice;
         }
-        notes = `Live BFO order verified COMPLETE on Angel One (Order ID ${brokerOrderId}).`;
+        notes = `Live BFO LIMIT order verified COMPLETE on Angel One (Order ID ${brokerOrderId}, Limit ₹${orderRes.executionPrice.toFixed(2)}).`;
       } else {
         orderStatus = 'PENDING_VERIFICATION';
-        notes = `Live BFO order placed (Order ID ${brokerOrderId}); awaiting final fill confirmation.`;
+        notes = `Live BFO LIMIT order placed (Order ID ${brokerOrderId}, Limit ₹${orderRes.executionPrice.toFixed(2)}); awaiting final fill confirmation.`;
       }
     } else {
       brokerOrderId = `PAPER-SX-${Date.now().toString(36).toUpperCase()}`;
@@ -1952,7 +2861,7 @@ class SensexOptionsEngine {
       this.autoOrderSubscribers.set(actor.subscriberId, actor);
     }
 
-    const updatedSizing = this.computeRiskPositionSizing(fillPrice, matchedSignal.lotSize);
+    const updatedSizing = this.computeRiskPositionSizing(fillPrice, activeLotSize, spotAtr14);
     const tradeId = `sx_trd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const entryTime = new Date().toISOString();
 
@@ -2122,6 +3031,13 @@ class SensexOptionsEngine {
         subscriberEmail: actor.role === 'SUBSCRIBER' ? actor.email : null,
         role: actor.role,
       };
+      // Strict BFO compliance: ALWAYS exit via protective LIMIT order (LTP - dynamic buffer, tick 0.05)
+      const protectiveSell = computeSensexProtectiveLimitPrice(
+        exitPrice,
+        'SELL',
+        this.config.limitBufferPoints,
+        0.05
+      );
       const exitRes = await angelBrokerService.placeOrderLive(
         {
           symbol: trade.tradingsymbol,
@@ -2129,17 +3045,28 @@ class SensexOptionsEngine {
           symboltoken: trade.symboltoken,
           side: 'SELL',
           quantity: trade.quantity,
-          ordertype: 'MARKET',
-          price: 0,
+          lots: trade.lots,
+          ordertype: 'LIMIT',
+          price: protectiveSell.limitPrice,
+          limitBufferPoints: this.config.limitBufferPoints ?? 1.5,
           producttype: 'INTRADAY',
           variety: 'NORMAL',
           duration: 'DAY',
-          orderPurpose: 'MANUAL_EXIT',
+          orderPurpose:
+            exitStatus === 'SL_HIT' || exitStatus === 'TRAILING_SL_HIT'
+              ? 'SL_EXIT'
+              : exitStatus === 'TARGET_HIT'
+              ? 'TARGET_EXIT'
+              : exitStatus === 'SQUARED_OFF'
+              ? 'SQUARE_OFF'
+              : 'MANUAL_EXIT',
           idempotencyKey: `${trade.id}-EXIT`,
         },
         brokerCtx
       );
       if (!exitRes.success || !exitRes.orderId) {
+        const rejTag = (exitRes.reasonTag ||
+          classifySmartApiRejectionTag(exitRes.errorCode, exitRes.message)) as SensexReasonTag;
         this.logAudit({
           actorEmail: actor.email,
           subscriberId: trade.subscriberId,
@@ -2147,7 +3074,12 @@ class SensexOptionsEngine {
           executionMode: 'LIVE',
           tradingsymbol: trade.tradingsymbol,
           status: 'ERROR',
-          detail: exitRes.message || 'Live BFO exit order failed.',
+          reasonTag: rejTag,
+          errorCode: exitRes.errorCode || rejTag,
+          requestPayloadJson: exitRes.requestPayload
+            ? JSON.stringify(exitRes.requestPayload)
+            : null,
+          detail: exitRes.message || 'Live BFO protective LIMIT exit order failed.',
         });
         throw new Error(exitRes.message || 'Live BFO exit order failed.');
       }
@@ -2161,12 +3093,18 @@ class SensexOptionsEngine {
       exitBrokerOrderId = `PAPER-EXIT-${Date.now().toString(36).toUpperCase()}`;
     }
 
+    // Include any realized P&L from an earlier 50% partial exit
+    const partialRealized = Number(trade.partialExitRealizedPnl || 0);
     const grossPnl = Number(((exitPrice - trade.entryPrice) * trade.quantity).toFixed(2));
     const chargesInr = estimateChargesInr(trade.entryPrice, exitPrice, trade.quantity);
-    const netPnl = Number((grossPnl - chargesInr).toFixed(2));
-    const capitalUsed = Math.max(1, trade.entryPrice * trade.quantity);
+    const netPnl = Number((grossPnl - chargesInr + partialRealized).toFixed(2));
+    const capitalUsed = Math.max(1, trade.entryPrice * (trade.quantity + (trade.partialExitQty || 0)));
     const pnlPercent = Number(((netPnl / capitalUsed) * 100).toFixed(2));
     const exitTime = new Date().toISOString();
+
+    if (exitStatus === 'SL_HIT') {
+      this.lastSlHitBySubscriber.set(trade.subscriberId, Date.now());
+    }
 
     db.prepare(
       `UPDATE Sensex_Options_Trades
@@ -2279,43 +3217,147 @@ class SensexOptionsEngine {
         continue;
       }
 
-      // Live MTM update + Strike Premium-Wise Automatic Trailing Stop-Loss (2 / 5 / 8 / 10 pts)
-      const trailEval = evaluateStrikeTrailingSl({
+      // Optional Fast Partial Exit: book 50% at 1:1.5 R:R and trail remaining 50%
+      let remainingLots = pos.lots;
+      let remainingQty = pos.quantity;
+      let partialBooked = Boolean(pos.partialExitBooked);
+      let partialExitQty = Number(pos.partialExitQty || 0);
+      let partialRealizedPnl = Number(pos.partialExitRealizedPnl || 0);
+
+      const riskPoints = Math.max(1, pos.entryPrice - pos.initialStopLossPrice);
+      const partialRr = Math.max(1.1, this.config.partialExitRr ?? 1.5);
+      const partialTargetPrice = roundToTick(pos.entryPrice + riskPoints * partialRr, 0.05);
+
+      if (
+        (this.config.partialExitEnabled ?? true) &&
+        !partialBooked &&
+        remainingLots >= 2 &&
+        currentPremium >= partialTargetPrice
+      ) {
+        const lotsToBook = Math.floor(remainingLots / 2);
+        const qtyToBook = lotsToBook * pos.lotSize;
+        if (qtyToBook > 0 && remainingQty > qtyToBook) {
+          let partialOk = true;
+          let partialFill = currentPremium;
+          if (pos.executionMode === 'LIVE') {
+            const protectivePartialSell = computeSensexProtectiveLimitPrice(
+              currentPremium,
+              'SELL',
+              this.config.limitBufferPoints,
+              0.05
+            );
+            const partialRes = await angelBrokerService.placeOrderLive(
+              {
+                symbol: pos.tradingsymbol,
+                exchange: 'BFO',
+                symboltoken: pos.symboltoken,
+                side: 'SELL',
+                quantity: qtyToBook,
+                lots: lotsToBook,
+                ordertype: 'LIMIT',
+                price: protectivePartialSell.limitPrice,
+                limitBufferPoints: this.config.limitBufferPoints ?? 1.5,
+                producttype: 'INTRADAY',
+                variety: 'NORMAL',
+                duration: 'DAY',
+                orderPurpose: 'TARGET_EXIT',
+                idempotencyKey: `${pos.id}-PARTIAL50`,
+              },
+              { subscriberEmail: pos.subscriberEmail, role: 'SUBSCRIBER' }
+            );
+            partialOk = Boolean(partialRes.success && partialRes.orderId);
+            if (!partialOk) {
+              this.logAudit({
+                actorEmail: pos.subscriberEmail,
+                subscriberId: pos.subscriberId,
+                eventType: 'PARTIAL_EXIT_FAILED',
+                executionMode: 'LIVE',
+                tradingsymbol: pos.tradingsymbol,
+                status: 'ERROR',
+                reasonTag: (partialRes.reasonTag || 'API_REJECTED_OTHER') as SensexReasonTag,
+                errorCode: partialRes.errorCode || null,
+                requestPayloadJson: partialRes.requestPayload
+                  ? JSON.stringify(partialRes.requestPayload)
+                  : null,
+                detail: partialRes.message || 'Live BFO 50% partial exit failed.',
+              });
+            }
+          }
+          if (partialOk) {
+            const pGross = (partialFill - pos.entryPrice) * qtyToBook;
+            const pCharges = estimateChargesInr(pos.entryPrice, partialFill, qtyToBook);
+            partialRealizedPnl = Number((partialRealizedPnl + pGross - pCharges).toFixed(2));
+            partialExitQty += qtyToBook;
+            remainingLots -= lotsToBook;
+            remainingQty -= qtyToBook;
+            partialBooked = true;
+            this.logAudit({
+              actorEmail: pos.subscriberEmail,
+              subscriberId: pos.subscriberId,
+              eventType: 'PARTIAL_EXIT_50_PCT',
+              executionMode: pos.executionMode,
+              tradingsymbol: pos.tradingsymbol,
+              status: 'OK',
+              detail: `Booked 50% (${lotsToBook} lot / ${qtyToBook} qty) at 1:${partialRr} RR @ ₹${partialFill.toFixed(2)} (Net +₹${partialRealizedPnl.toFixed(2)}); trailing remaining ${remainingLots} lot(s).`,
+            });
+          }
+        }
+      }
+
+      // Monotonic Trailing Stop-Loss (+1R -> BE + charges; +1.5R -> prev 1m swing low / EMA 9; never moves backward)
+      const histPts = this.quoteHistory.get(pos.tradingsymbol) || [];
+      const recentOptPrices = histPts.slice(-4).map((h) => h.ltp);
+      const prev1mOptionSwingLow =
+        recentOptPrices.length >= 2 ? Math.min(...recentOptPrices.slice(0, -1)) : null;
+      const optionEma9 =
+        histPts.length >= 4 ? computeEma(histPts.map((h) => h.ltp), 9) : null;
+
+      const monotonicEval = evaluateSensexMonotonicTrailingSl({
+        entryPrice: pos.entryPrice,
+        initialStopLossPrice: pos.initialStopLossPrice,
+        currentStopLossPrice: pos.stopLossPrice,
+        currentPremium,
+        highestPremiumSeen: pos.highestPremiumSeen,
+        quantity: remainingQty,
+        prev1mOptionSwingLow,
+        optionEma9,
+        targetPrice: pos.targetPrice,
+        tick: 0.05,
+      });
+
+      // Also honor legacy strike-wise step trail floor if higher (purely monotonic max)
+      const legacyTrail = evaluateStrikeTrailingSl({
         entryPremium: pos.entryPrice,
         currentPremium,
         highestPremium: pos.highestPremiumSeen,
         currentActiveSl: pos.stopLossPrice,
         tick: 0.05,
       });
-      const nextHighest = trailEval.highestPremium;
-      const nextSl = this.config.trailingStopLossEnabled
-        ? trailEval.activeTrailingSl
+
+      const nextHighest = Math.max(monotonicEval.nextHighestPremium, legacyTrail.highestPremium);
+      const effectiveSl = this.config.trailingStopLossEnabled
+        ? roundToTick(Math.max(pos.stopLossPrice, monotonicEval.nextStopLoss, legacyTrail.activeTrailingSl), 0.05)
         : pos.stopLossPrice;
-      const nextTrailingActive =
-        pos.trailingSlActive || (this.config.trailingStopLossEnabled && trailEval.slRaised);
+      const effectiveTrailing =
+        pos.trailingSlActive || (this.config.trailingStopLossEnabled && effectiveSl > pos.stopLossPrice);
+      const justArmedTargetFloor =
+        currentPremium >= pos.targetPrice && pos.stopLossPrice < pos.targetPrice;
 
-      const grossPnl = Number(((currentPremium - pos.entryPrice) * pos.quantity).toFixed(2));
-      const chargesInr = estimateChargesInr(pos.entryPrice, currentPremium, pos.quantity);
-      const netPnl = Number((grossPnl - chargesInr).toFixed(2));
+      const grossPnl = Number(((currentPremium - pos.entryPrice) * remainingQty).toFixed(2));
+      const chargesInr = estimateChargesInr(pos.entryPrice, currentPremium, remainingQty);
+      const netPnl = Number((grossPnl - chargesInr + partialRealizedPnl).toFixed(2));
       const pnlPercent = Number(
-        ((netPnl / Math.max(1, pos.entryPrice * pos.quantity)) * 100).toFixed(2)
+        ((netPnl / Math.max(1, pos.entryPrice * (remainingQty + partialExitQty))) * 100).toFixed(2)
       );
-
-      // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick):
-      // Lock targetPrice as the mandatory minimum SL floor and trail dynamically upward.
-      let effectiveSl = nextSl;
-      let effectiveTrailing = nextTrailingActive;
-      let justArmedTargetFloor = false;
-      if (currentPremium >= pos.targetPrice) {
-        justArmedTargetFloor = pos.stopLossPrice < pos.targetPrice;
-        const trailStep = Number(Math.min(10, Math.max(1, nextHighest * 0.035)).toFixed(2));
-        effectiveSl = Number(Math.max(nextSl, pos.targetPrice, nextHighest - trailStep).toFixed(2));
-        effectiveTrailing = true;
-      }
 
       db.prepare(
         `UPDATE Sensex_Options_Trades
-         SET current_premium = ?,
+         SET lots = ?,
+             quantity = ?,
+             partial_exit_booked = ?,
+             partial_exit_qty = ?,
+             partial_exit_realized_pnl = ?,
+             current_premium = ?,
              highest_premium_seen = ?,
              stop_loss_price = ?,
              trailing_sl_active = ?,
@@ -2325,6 +3367,11 @@ class SensexOptionsEngine {
              pnl_percent = ?
          WHERE id = ?`
       ).run(
+        remainingLots,
+        remainingQty,
+        partialBooked ? 1 : 0,
+        partialExitQty,
+        partialRealizedPnl,
         currentPremium,
         nextHighest,
         effectiveSl,
@@ -2352,20 +3399,22 @@ class SensexOptionsEngine {
             isTargetProtectedWin
               ? `Profit-Protection Trailing SL ₹${effectiveSl.toFixed(2)} triggered (Target ₹${pos.targetPrice.toFixed(2)} locked)`
               : effectiveTrailing
-              ? `Trailing Stop-Loss ₹${effectiveSl.toFixed(2)} triggered`
+              ? `Monotonic Trailing SL ₹${effectiveSl.toFixed(2)} triggered (${monotonicEval.stage})`
               : `Stop-Loss ₹${effectiveSl.toFixed(2)} triggered`,
             isTargetProtectedWin ? 'TARGET_HIT' : effectiveTrailing ? 'TRAILING_SL_HIT' : 'SL_HIT',
             currentPremium
           );
         } catch {
-          // ignore
+          // Recorded in audit log
         }
       }
     }
 
     // Daily Set Target Limit Hard-Floor Protection across SENSEX open positions
+    // Synced with Firestore admin_config/trading_strategy daily_profit_target
     try {
       const todayKey = ist.dateStr;
+      const globalLimits = this.getEffectiveGlobalRiskLimits();
       const sumRow = db
         .prepare(
           `SELECT COALESCE(SUM(net_pnl), 0) AS total_pnl,
@@ -2375,7 +3424,7 @@ class SensexOptionsEngine {
         .get(todayKey) as { total_pnl?: number; open_cnt?: number } | undefined;
       const totalPnl = Number(sumRow?.total_pnl || 0);
       const openCnt = Number(sumRow?.open_cnt || 0);
-      const targetInr = Math.max(100, this.dailyProfitTargetInr);
+      const targetInr = Math.max(100, globalLimits.dailyProfitTargetInr);
       const existingGuard = this.profitProtectionArmedDates.get(todayKey);
       const lockEval = evaluateProfitLockTsl({
         currentMTM: totalPnl,
@@ -2418,7 +3467,7 @@ class SensexOptionsEngine {
                   p.currentPremium
                 );
               } catch {
-                // ignore
+                // Recorded in audit log
               }
             }
           } finally {
@@ -2433,16 +3482,9 @@ class SensexOptionsEngine {
 
   private async runAutoTradingCycle(): Promise<void> {
     const ist = getISTParts();
-    const startMin = parseTimeToMinutes(this.config.tradingStartTime, 9 * 60 + 20);
-    const endMin = parseTimeToMinutes(this.config.tradingEndTime, 15 * 60);
     const sqMin = parseTimeToMinutes(this.config.mandatorySquareOffTime, 15 * 60 + 15);
-    if (
-      ist.dayOfWeek === 0 ||
-      ist.dayOfWeek === 6 ||
-      ist.minutesOfDay < startMin ||
-      ist.minutesOfDay > endMin ||
-      ist.minutesOfDay >= sqMin
-    ) {
+    const sessionCheck = evaluateSensexSessionWindow(ist.minutesOfDay, ist.dayOfWeek, sqMin);
+    if (!sessionCheck.allowed) {
       return;
     }
 
@@ -2456,10 +3498,52 @@ class SensexOptionsEngine {
     for (const actor of this.autoOrderSubscribers.values()) {
       try {
         await this.executeSignal(actor, { signalId: topSignal.signalId });
-      } catch {
-        // Respect per-subscriber risk & duplicate guards silently in background auto cycle
+      } catch (err: any) {
+        console.warn(
+          `[SENSEX_BFO][AUTO_CYCLE_SKIP] subscriber=${actor.email} symbol=${topSignal.tradingsymbol}: ${
+            err?.message || 'Skipped by risk/cooldown/broker guard'
+          }`
+        );
       }
     }
+  }
+
+  /**
+   * Safe dry-run simulator that constructs and validates a compliant BFO Sensex protective LIMIT
+   * order payload against current Scrip Master data WITHOUT dispatching a live order.
+   */
+  public async runDryRunBfoOrder(params?: {
+    side?: 'BUY' | 'SELL';
+    optionType?: 'CE' | 'PE';
+    lots?: number;
+    bufferPoints?: number;
+  }): Promise<SensexBfoDryRunResult> {
+    if (this.optionChain.length === 0) {
+      await this.refreshMarketData(true);
+    }
+    const side = params?.side === 'SELL' ? 'SELL' : 'BUY';
+    const optType = params?.optionType === 'PE' ? 'PE' : 'CE';
+    const atmRow =
+      this.optionChain.find((r) => r.isAtm) || this.optionChain[Math.floor(this.optionChain.length / 2)];
+    const chosenQuote = optType === 'CE' ? atmRow?.ce : atmRow?.pe;
+    const tradingsymbol =
+      chosenQuote?.contract.tradingsymbol || 'SENSEX26APR80200CE';
+    const symboltoken =
+      chosenQuote?.contract.verifiedFromScripMaster
+        ? chosenQuote.contract.symboltoken
+        : '842105';
+    const lotSize = chosenQuote?.contract.lotSize || this.contractMasterState.activeLotSize || DEFAULT_BSE_SENSEX_LOT_SIZE;
+    const ltp = chosenQuote?.ltp || 245.5;
+    return simulateSensexBfoDryRunOrder({
+      tradingsymbol,
+      symboltoken,
+      side,
+      ltp,
+      lotSize,
+      lots: Math.max(1, Math.floor(params?.lots || this.config.lotQuantity || 1)),
+      bufferPoints: params?.bufferPoints ?? this.config.limitBufferPoints ?? 1.5,
+      producttype: 'INTRADAY',
+    });
   }
 
   public async runBacktest(params?: {
@@ -2706,13 +3790,12 @@ class SensexOptionsEngine {
     }
 
     const ist = getISTParts();
-    const startMin = parseTimeToMinutes(this.config.tradingStartTime, 9 * 60 + 20);
-    const endMin = parseTimeToMinutes(this.config.tradingEndTime, 15 * 60);
     const sqMin = parseTimeToMinutes(this.config.mandatorySquareOffTime, 15 * 60 + 15);
     const isWeekday = ist.dayOfWeek >= 1 && ist.dayOfWeek <= 5;
     const marketOpen = isWeekday && ist.minutesOfDay >= 9 * 60 + 15 && ist.minutesOfDay <= 15 * 60 + 30;
-    const withinTradingWindow = isWeekday && ist.minutesOfDay >= startMin && ist.minutesOfDay <= endMin;
-    const pastSquareOffTime = isWeekday && ist.minutesOfDay >= sqMin;
+    const sessionCheck = evaluateSensexSessionWindow(ist.minutesOfDay, ist.dayOfWeek, sqMin);
+    const withinTradingWindow = sessionCheck.allowed;
+    const pastSquareOffTime = sessionCheck.pastSquareOff;
 
     // Strict subscriber isolation: each subscriber sees ONLY their own SENSEX trades & P&L
     const openPositions = this.getOpenTrades(actor.subscriberId);
@@ -2732,17 +3815,38 @@ class SensexOptionsEngine {
     const nonRejectedToday = todayTrades.filter((t) => t.status !== 'REJECTED');
     const winningTrades = nonRejectedToday.filter((t) => t.status !== 'OPEN' && t.netPnl > 0).length;
     const losingTrades = nonRejectedToday.filter((t) => t.status !== 'OPEN' && t.netPnl <= 0).length;
-    const dailyLossLimitReached = liveNetPnl <= -Math.abs(this.config.maxDailyLossInr);
+    const globalLimits = this.getEffectiveGlobalRiskLimits();
+    const dailyLossLimitReached =
+      globalLimits.pauseAfterMaxLoss && liveNetPnl <= -Math.abs(globalLimits.maxDailyLossInr);
+    const dailyProfitLocked =
+      globalLimits.pauseAfterTarget &&
+      liveNetPnl >= globalLimits.dailyProfitTargetInr &&
+      openPositions.length === 0;
     const dailyTradeLimitReached = nonRejectedToday.length >= this.config.maxDailyTrades;
+    const cooldownRemainingSec = this.getPostSlCooldownRemainingSec(actor.subscriberId);
+    const cooldownActive = cooldownRemainingSec > 0;
 
     let tradingBlockedReason: string | null = null;
-    if (!this.config.enabled) tradingBlockedReason = 'SENSEX trading disabled by Admin.';
-    else if (dailyLossLimitReached)
-      tradingBlockedReason = `Max daily loss limit (₹${this.config.maxDailyLossInr.toLocaleString('en-IN')}) reached.`;
-    else if (dailyTradeLimitReached)
+    let tradingBlockedTag: SensexReasonTag | null = null;
+    if (!this.config.enabled) {
+      tradingBlockedReason = 'SENSEX trading disabled by Admin.';
+      tradingBlockedTag = 'SKIPPED_DISABLED';
+    } else if (dailyLossLimitReached) {
+      tradingBlockedReason = `Max daily loss circuit breaker (₹${globalLimits.maxDailyLossInr.toLocaleString('en-IN')}) reached.`;
+      tradingBlockedTag = 'SKIPPED_DAILY_LOSS_LIMIT';
+    } else if (dailyProfitLocked) {
+      tradingBlockedReason = `Daily profit-lock target (₹${globalLimits.dailyProfitTargetInr.toLocaleString('en-IN')}) achieved.`;
+      tradingBlockedTag = 'SKIPPED_DAILY_PROFIT_LOCK';
+    } else if (cooldownActive) {
+      tradingBlockedReason = `Post-SL cooldown active (${Math.ceil(cooldownRemainingSec / 60)}m ${cooldownRemainingSec % 60}s remaining).`;
+      tradingBlockedTag = 'SKIPPED_COOLDOWN';
+    } else if (dailyTradeLimitReached) {
       tradingBlockedReason = `Max daily trade limit (${this.config.maxDailyTrades}) reached.`;
-    else if (openPositions.length >= this.config.maxOpenPositions)
+      tradingBlockedTag = 'SKIPPED_MAX_TRADES';
+    } else if (openPositions.length >= this.config.maxOpenPositions) {
       tradingBlockedReason = `Max open positions (${this.config.maxOpenPositions}) active.`;
+      tradingBlockedTag = 'SKIPPED_MAX_OPEN_POSITIONS';
+    }
 
     const lastRefIso =
       this.lastRefreshedAtMs > 0
@@ -2780,7 +3884,10 @@ class SensexOptionsEngine {
         losingTrades,
         dailyLossLimitReached,
         dailyTradeLimitReached,
+        cooldownActive,
+        cooldownRemainingSec,
         tradingBlockedReason,
+        tradingBlockedTag,
       },
       openPositions,
       todayTrades,

@@ -7140,6 +7140,39 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/sensex/dry-run-order', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const rawSide = String(req.body?.side || 'BUY').toUpperCase();
+      const rawOpt = String(req.body?.optionType || 'CE').toUpperCase();
+      const side: 'BUY' | 'SELL' = rawSide === 'SELL' ? 'SELL' : 'BUY';
+      const optionType: 'CE' | 'PE' = rawOpt === 'PE' ? 'PE' : 'CE';
+      const lots = Number.isFinite(Number(req.body?.lots))
+        ? Math.max(1, Math.min(20, Math.floor(Number(req.body.lots))))
+        : undefined;
+      const bufferPoints = Number.isFinite(Number(req.body?.bufferPoints))
+        ? Math.max(0.05, Math.min(25, Number(req.body.bufferPoints)))
+        : undefined;
+
+      const dryRun = await sensexOptionsEngine.runDryRunBfoOrder({
+        side,
+        optionType,
+        lots,
+        bufferPoints,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, dryRun });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to generate BFO SENSEX dry-run order payload.',
+      });
+    }
+  });
+
   // Explicit JSON 404 for unknown API routes so production SPA fallback never serves HTML to API calls
   app.use('/api', (_req, res) => {
     res.status(404).json({

@@ -244,6 +244,7 @@ export interface AngelOrderPayload {
   quantity: number;
   lots?: number;
   price?: number;
+  limitBufferPoints?: number;
   triggerprice?: number;
   variety?: 'NORMAL' | 'STOPLOSS' | 'AMO' | 'ROBO';
   exchange?: 'AUTO' | 'NFO' | 'NSE' | 'BSE' | 'BFO' | 'MCX';
@@ -273,9 +274,226 @@ export interface AngelOrderResult {
   executionPrice: number;
   timestamp: string;
   errorCode?: string;
+  reasonTag?: string;
   message: string;
   httpStatus?: number;
+  requestPayload?: Record<string, string>;
   rawResponse?: any;
+}
+
+export function isBfoSensexSymbol(rawSymbol: string): boolean {
+  const s = String(rawSymbol || '').trim().toUpperCase();
+  if (!s) return false;
+  return (
+    s === 'SENSEX' ||
+    s === 'BSE SENSEX' ||
+    s === 'BANKEX' ||
+    s.startsWith('SENSEX ') ||
+    s.startsWith('BSE SENSEX ') ||
+    s.startsWith('BANKEX ') ||
+    (/^SENSEX\d/.test(s) && !s.startsWith('SENSEX50')) ||
+    /^BANKEX\d/.test(s)
+  );
+}
+
+export function roundToBfoTick(price: number, tick = 0.05): number {
+  const safeTick = Number.isFinite(tick) && tick >= 0.05 ? tick : 0.05;
+  const rounded = Math.round(price / safeTick) * safeTick;
+  return Number(Math.max(safeTick, rounded).toFixed(2));
+}
+
+export function computeSensexProtectiveLimitPrice(
+  ltp: number,
+  side: 'BUY' | 'SELL',
+  customBufferPoints?: number,
+  tick = 0.05
+): { limitPrice: number; bufferPoints: number } {
+  const safeLtp = Math.max(tick, Number(ltp || 0));
+  const defaultDynamicBuffer = Math.max(1.0, Math.min(4.0, safeLtp * 0.015));
+  const rawBuffer =
+    typeof customBufferPoints === 'number' && Number.isFinite(customBufferPoints) && customBufferPoints > 0
+      ? Math.max(0.15, Math.min(10.0, customBufferPoints))
+      : defaultDynamicBuffer;
+  const bufferPoints = roundToBfoTick(rawBuffer, tick);
+  const limitPrice =
+    side === 'BUY'
+      ? roundToBfoTick(safeLtp + bufferPoints, tick)
+      : roundToBfoTick(Math.max(tick, safeLtp - bufferPoints), tick);
+  return { limitPrice, bufferPoints };
+}
+
+export function classifySmartApiRejectionTag(
+  errorCode?: string | null,
+  message?: string | null
+):
+  | 'API_REJECTED_MARGIN'
+  | 'API_REJECTED_ORDER_TYPE'
+  | 'API_REJECTED_LOT_SIZE'
+  | 'TOKEN_MISSING_OR_EXPIRED'
+  | 'API_REJECTED_IP'
+  | 'API_REJECTED_AUTH'
+  | 'API_REJECTED_OTHER' {
+  const code = String(errorCode || '').toUpperCase();
+  const msg = String(message || '').toLowerCase();
+  if (
+    code === 'IP_NOT_REGISTERED' ||
+    code === 'STATIC_IP_MISMATCH' ||
+    /ip.*not.*register|static.*ip|outbound ip/.test(msg)
+  ) {
+    return 'API_REJECTED_IP';
+  }
+  if (
+    code === 'AG8001' ||
+    code === 'AG8002' ||
+    code === 'AB1010' ||
+    code === 'BROKER_NOT_AUTHENTICATED' ||
+    /invalid token|session expired|not authenticated/.test(msg)
+  ) {
+    return 'API_REJECTED_AUTH';
+  }
+  if (
+    code === 'CONTRACT_TOKEN_UNRESOLVED' ||
+    code === 'TOKEN_MISSING_OR_EXPIRED' ||
+    /symboltoken|scrip master|expired|contract.*not found|token.*missing/.test(msg)
+  ) {
+    return 'TOKEN_MISSING_OR_EXPIRED';
+  }
+  if (
+    code === 'AB4005' ||
+    code === 'AB4009' ||
+    /insufficient|margin|shortfall|fund|rms|exceeds.*limit/.test(msg)
+  ) {
+    return 'API_REJECTED_MARGIN';
+  }
+  if (
+    code === 'AB4014' ||
+    /lot size|multiple of|freeze|invalid quantity/.test(msg)
+  ) {
+    return 'API_REJECTED_LOT_SIZE';
+  }
+  if (
+    code === 'AB1007' ||
+    code === 'AB4018' ||
+    code === 'AB4036' ||
+    code === 'BFO_MARKET_ORDER_BLOCKED' ||
+    /market order|order type|limit|illiquid|lpp|protection|tick size|price range|circuit/.test(msg)
+  ) {
+    return 'API_REJECTED_ORDER_TYPE';
+  }
+  return 'API_REJECTED_OTHER';
+}
+
+export interface SensexBfoDryRunResult {
+  dryRun: true;
+  validated: boolean;
+  exchange: 'BFO';
+  lotSize: number;
+  lots: number;
+  quantity: number;
+  ltp: number;
+  bufferPoints: number;
+  protectiveLimitPrice: number;
+  requestPayload: Record<string, string>;
+  simulatedResponse: {
+    status: boolean;
+    message: string;
+    errorcode: string;
+    data: {
+      script: string;
+      orderid: string;
+      uniqueorderid: string;
+    };
+  };
+}
+
+export function buildSensexBfoLimitOrderPayload(params: {
+  tradingsymbol: string;
+  symboltoken: string;
+  side: 'BUY' | 'SELL';
+  ltp: number;
+  lotSize: number;
+  lots: number;
+  bufferPoints?: number;
+  producttype?: 'INTRADAY' | 'CARRYFORWARD';
+  duration?: 'DAY' | 'IOC';
+}): {
+  payload: Record<string, string>;
+  quantity: number;
+  limitPrice: number;
+  bufferPoints: number;
+} {
+  const safeLotSize = Math.max(1, Math.floor(params.lotSize));
+  const safeLots = Math.max(1, Math.floor(params.lots));
+  const quantity = safeLotSize * safeLots;
+  const { limitPrice, bufferPoints } = computeSensexProtectiveLimitPrice(
+    params.ltp,
+    params.side,
+    params.bufferPoints,
+    0.05
+  );
+  const payload: Record<string, string> = {
+    variety: 'NORMAL',
+    tradingsymbol: String(params.tradingsymbol || '').trim().toUpperCase(),
+    symboltoken: String(params.symboltoken || '').trim(),
+    transactiontype: params.side,
+    exchange: 'BFO',
+    ordertype: 'LIMIT',
+    producttype: params.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY',
+    duration: params.duration === 'IOC' ? 'IOC' : 'DAY',
+    price: limitPrice.toFixed(2),
+    squareoff: '0',
+    stoploss: '0',
+    quantity: String(quantity),
+    disclosedquantity: '0',
+  };
+  return { payload, quantity, limitPrice, bufferPoints };
+}
+
+export function simulateSensexBfoDryRunOrder(params: {
+  tradingsymbol: string;
+  symboltoken: string;
+  side: 'BUY' | 'SELL';
+  ltp: number;
+  lotSize: number;
+  lots: number;
+  bufferPoints?: number;
+  producttype?: 'INTRADAY' | 'CARRYFORWARD';
+}): SensexBfoDryRunResult {
+  const built = buildSensexBfoLimitOrderPayload(params);
+  const validToken = Boolean(
+    built.payload.symboltoken && !built.payload.symboltoken.startsWith('FALLBACK_')
+  );
+  const validLot = built.quantity > 0 && built.quantity % Math.max(1, Math.floor(params.lotSize)) === 0;
+  const validated = Boolean(
+    built.payload.exchange === 'BFO' &&
+      built.payload.ordertype === 'LIMIT' &&
+      validToken &&
+      validLot &&
+      built.limitPrice >= 0.05
+  );
+  const simOrderId = `DRYRUN-BFO-${Date.now().toString(36).toUpperCase()}`;
+  return {
+    dryRun: true,
+    validated,
+    exchange: 'BFO',
+    lotSize: Math.max(1, Math.floor(params.lotSize)),
+    lots: Math.max(1, Math.floor(params.lots)),
+    quantity: built.quantity,
+    ltp: Number(params.ltp.toFixed(2)),
+    bufferPoints: built.bufferPoints,
+    protectiveLimitPrice: built.limitPrice,
+    requestPayload: built.payload,
+    simulatedResponse: {
+      status: validated,
+      message: validated ? 'SUCCESS' : 'VALIDATION_FAILED',
+      errorcode: validated ? '' : 'TOKEN_MISSING_OR_EXPIRED',
+      data: {
+        script: built.payload.tradingsymbol,
+        orderid: validated ? simOrderId : '',
+        uniqueorderid: validated ? `u-${simOrderId.toLowerCase()}` : '',
+      },
+    },
+  };
 }
 
 export interface AngelOrderBookEntry {
@@ -488,6 +706,7 @@ export class AngelBrokerService {
   // 4) NSE equity symbol ("RELIANCE" or "RELIANCE-EQ") -> { token, symbol }
   private nseEqBySymbol: Map<string, { token: string; symbol: string }> = new Map();
   private scripMasterLoadedAt: number = 0;
+  private scripMasterLoadedIstDate: string = '';
   private scripMasterLoadingPromise: Promise<void> | null = null;
   private scripMasterLastError: string | null = null;
   // Short read-only cache to respect Angel One's 1 req/sec getOrderBook limit across rapid UI polls
@@ -4103,13 +4322,30 @@ export class AngelBrokerService {
     };
   }
 
+  private getCurrentIstDateString(now = new Date()): string {
+    const ist = new Date(now.getTime() + 330 * 60 * 1000);
+    const y = ist.getUTCFullYear();
+    const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(ist.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
   /**
-   * Lazy-load & cache Angel One's official OpenAPIScripMaster.json for NFO options & NSE equities.
-   * Resolves both human-readable ("NIFTY 25700 CE") and exact broker tradingsymbols ("NIFTY29DEC2625700CE").
+   * Lazy-load & cache Angel One's official OpenAPIScripMaster.json for NFO, BFO (Sensex), MCX & NSE.
+   * Automatically refreshes once per IST trading date (pre-session), when BFO Sensex contracts are missing,
+   * or every 6 hours so weekly Sensex expiries and dynamic lot sizes never go stale.
    */
   public async ensureScripMasterLoaded(force = false): Promise<void> {
     const SIX_HOURS = 6 * 60 * 60 * 1000;
-    if (!force && this.nfoOptionIndex.size > 0 && Date.now() - this.scripMasterLoadedAt < SIX_HOURS) {
+    const todayIst = this.getCurrentIstDateString();
+    const isFreshSession = this.scripMasterLoadedIstDate === todayIst;
+    const hasCoreContracts = this.nfoOptionIndex.size > 0 && this.bfoSensexContracts.length > 0;
+    if (
+      !force &&
+      hasCoreContracts &&
+      isFreshSession &&
+      Date.now() - this.scripMasterLoadedAt < SIX_HOURS
+    ) {
       return;
     }
     if (this.scripMasterLoadingPromise) {
@@ -4248,7 +4484,10 @@ export class AngelBrokerService {
           } else {
             targetOptMap.set(key, [entry]);
           }
-          if (exch === 'BFO' && (baseName === 'SENSEX' || sym.startsWith('SENSEX'))) {
+          if (
+            exch === 'BFO' &&
+            (baseName === 'SENSEX' || (/^SENSEX\d/.test(sym) && !sym.startsWith('SENSEX50')))
+          ) {
             nextBfoSensexList.push(entry);
           }
         }
@@ -4282,12 +4521,21 @@ export class AngelBrokerService {
         this.nfoByTradingSymbol = nextByTradingSymbol;
         this.nseEqBySymbol = nextNseEq;
         this.scripMasterLoadedAt = Date.now();
+        this.scripMasterLoadedIstDate = this.getCurrentIstDateString();
         this.scripMasterLastError = null;
+        if (nextBfoSensexList.length === 0) {
+          console.warn(
+            `[SENSEX_BFO][TOKEN_MISSING_OR_EXPIRED] OpenAPIScripMaster loaded (${list.length} rows) on ${this.scripMasterLoadedIstDate} IST but 0 active BFO SENSEX OPTIDX contracts were found.`
+          );
+        }
         if (nextLotSizes.size > 0) {
           updateLiveOptionLotSizes(nextLotSizes);
         }
       } catch (err: any) {
         this.scripMasterLastError = err?.message || 'Failed to load Angel One NFO Scrip Master.';
+        console.error(
+          `[SENSEX_BFO][SCRIP_MASTER_LOAD_FAILED] ${this.scripMasterLastError}`
+        );
       } finally {
         this.scripMasterLoadingPromise = null;
       }
@@ -4388,17 +4636,21 @@ export class AngelBrokerService {
     const cleanToken = String(explicitSymbolToken || '').trim();
     const isMcxSymbol = requestedExchange === 'MCX' || isMcxCommoditySymbol(clean);
 
+    const isSensexBfo = requestedExchange === 'BFO' || isBfoSensexSymbol(clean);
+
     // 0. Fast-path: caller already has verified broker symboltoken + formatted tradingsymbol (e.g. exit / SL order)
     if (cleanToken && clean && !clean.includes(' ')) {
-      const inferredExch =
-        requestedExchange && requestedExchange !== 'AUTO'
-          ? requestedExchange
-          : isMcxSymbol
-          ? 'MCX'
-          : clean.endsWith('CE') || clean.endsWith('PE') || clean.endsWith('FUT')
-          ? 'NFO'
-          : 'NSE';
+      const inferredExch = isSensexBfo
+        ? 'BFO'
+        : requestedExchange && requestedExchange !== 'AUTO'
+        ? requestedExchange
+        : isMcxSymbol
+        ? 'MCX'
+        : clean.endsWith('CE') || clean.endsWith('PE') || clean.endsWith('FUT')
+        ? 'NFO'
+        : 'NSE';
       const cachedMeta = this.nfoByTradingSymbol.get(clean);
+      const effectiveExch = isSensexBfo ? 'BFO' : cachedMeta?.exch_seg || inferredExch;
       const inferredInstr:
         | 'OPTIDX'
         | 'OPTSTK'
@@ -4409,11 +4661,15 @@ export class AngelBrokerService {
         | 'FUTCOM'
         | 'EQ' =
         cachedMeta?.instrumenttype ||
-        (inferredExch === 'MCX'
+        (effectiveExch === 'BFO'
+          ? clean.endsWith('FUT')
+            ? 'FUTIDX'
+            : 'OPTIDX'
+          : effectiveExch === 'MCX'
           ? clean.endsWith('FUT')
             ? 'FUTCOM'
             : 'OPTFUT'
-          : inferredExch === 'NFO'
+          : effectiveExch === 'NFO'
           ? /^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTYNXT50)\d/.test(clean)
             ? clean.endsWith('FUT')
               ? 'FUTIDX'
@@ -4424,7 +4680,7 @@ export class AngelBrokerService {
           : 'EQ');
       return {
         resolved: true,
-        exchange: cachedMeta?.exch_seg || inferredExch,
+        exchange: effectiveExch,
         tradingsymbol: clean,
         symboltoken: cleanToken,
         lotsize: cachedMeta?.lotsize,
@@ -4616,24 +4872,31 @@ export class AngelBrokerService {
       };
     }
 
-    // 2. Already-formatted NFO/MCX option or futures tradingsymbol (e.g. "TATASTEEL23NOV26165PE", "CRUDEOIL19DEC266100CE")
+    // 2. Already-formatted NFO/BFO/MCX option or futures tradingsymbol (e.g. "TATASTEEL23NOV26165PE", "SENSEX2642180000CE", "CRUDEOIL19DEC266100CE")
     const looksLikeFormattedDerivative =
       !clean.includes(' ') &&
       (clean.endsWith('CE') || clean.endsWith('PE') || clean.endsWith('FUT')) &&
       /\d/.test(clean);
-    if (looksLikeFormattedDerivative || requestedExchange === 'NFO' || requestedExchange === 'MCX') {
+    if (
+      looksLikeFormattedDerivative ||
+      requestedExchange === 'NFO' ||
+      requestedExchange === 'BFO' ||
+      requestedExchange === 'MCX' ||
+      isSensexBfo
+    ) {
       await this.ensureScripMasterLoaded();
-      const targetExch =
-        requestedExchange && requestedExchange !== 'AUTO'
-          ? requestedExchange
-          : isMcxSymbol
-          ? 'MCX'
-          : 'NFO';
+      const targetExch = isSensexBfo
+        ? 'BFO'
+        : requestedExchange && requestedExchange !== 'AUTO'
+        ? requestedExchange
+        : isMcxSymbol
+        ? 'MCX'
+        : 'NFO';
       const exactDeriv = this.nfoByTradingSymbol.get(clean);
       if (exactDeriv && exactDeriv.expiryMs >= Date.now()) {
         return {
           resolved: true,
-          exchange: exactDeriv.exch_seg || targetExch,
+          exchange: isSensexBfo ? 'BFO' : exactDeriv.exch_seg || targetExch,
           tradingsymbol: exactDeriv.symbol,
           symboltoken: exactDeriv.token,
           lotsize: exactDeriv.lotsize,
@@ -4882,6 +5145,94 @@ export class AngelBrokerService {
       loadedAt: this.scripMasterLoadedAt > 0 ? new Date(this.scripMasterLoadedAt).toISOString() : null,
       error: this.scripMasterLastError,
       contracts: active,
+    };
+  }
+
+  /**
+   * Dynamically validates a SENSEX BFO contract token, expiry, and lot size against
+   * Angel One OpenAPIScripMaster.json before calling placeOrder().
+   * Logs an explicit alert whenever the token is missing or expired.
+   */
+  public async validateSensexContractFromScripMaster(params: {
+    tradingsymbol: string;
+    symboltoken?: string;
+    quantity: number;
+    lots?: number;
+    forceRefresh?: boolean;
+  }): Promise<
+    | {
+        valid: true;
+        exchange: 'BFO';
+        tradingsymbol: string;
+        symboltoken: string;
+        lotSize: number;
+        tickSize: number;
+        freezeQty: number;
+        expiryRaw: string;
+        alignedQuantity: number;
+        alignedLots: number;
+      }
+    | {
+        valid: false;
+        reasonTag: 'TOKEN_MISSING_OR_EXPIRED' | 'API_REJECTED_LOT_SIZE';
+        message: string;
+      }
+  > {
+    const cleanSym = String(params.tradingsymbol || '').trim().toUpperCase();
+    const cleanToken = String(params.symboltoken || '').trim();
+    await this.ensureScripMasterLoaded(Boolean(params.forceRefresh));
+    const nowMs = Date.now();
+    let entry =
+      this.bfoSensexContracts.find(
+        (c) =>
+          (cleanSym && c.symbol === cleanSym) ||
+          (cleanToken && !cleanToken.startsWith('FALLBACK_') && c.token === cleanToken)
+      ) || null;
+
+    // Retry once with forced Scrip Master refresh if token looks missing or expired
+    if (!entry || entry.expiryMs < nowMs) {
+      await this.ensureScripMasterLoaded(true);
+      entry =
+        this.bfoSensexContracts.find(
+          (c) =>
+            (cleanSym && c.symbol === cleanSym) ||
+            (cleanToken && !cleanToken.startsWith('FALLBACK_') && c.token === cleanToken)
+        ) || null;
+    }
+
+    if (!entry || entry.expiryMs < nowMs || !entry.token || entry.token.startsWith('FALLBACK_')) {
+      const msg = `TOKEN_MISSING_OR_EXPIRED: Active BFO SENSEX Scrip Master token missing or expired for "${cleanSym || cleanToken}" (BFO cache count=${this.bfoSensexContracts.length}).`;
+      console.error(`[SENSEX_BFO][TOKEN_MISSING_OR_EXPIRED] ${msg}`);
+      return { valid: false, reasonTag: 'TOKEN_MISSING_OR_EXPIRED', message: msg };
+    }
+
+    const liveLotSize = Math.max(1, Number(entry.lotsize || 0));
+    const requestedLots =
+      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
+        ? Math.floor(params.lots)
+        : Math.max(1, Math.round(Math.max(1, params.quantity) / liveLotSize));
+    let alignedQuantity = requestedLots * liveLotSize;
+    if (entry.freezeQty > liveLotSize && alignedQuantity >= entry.freezeQty) {
+      const maxLots = Math.max(1, Math.floor((entry.freezeQty - 1) / liveLotSize));
+      alignedQuantity = maxLots * liveLotSize;
+    }
+    if (alignedQuantity <= 0 || alignedQuantity % liveLotSize !== 0) {
+      const msg = `API_REJECTED_LOT_SIZE: Quantity ${params.quantity} is not a valid multiple of live BFO SENSEX lot size ${liveLotSize} for ${entry.symbol}.`;
+      console.error(`[SENSEX_BFO][API_REJECTED_LOT_SIZE] ${msg}`);
+      return { valid: false, reasonTag: 'API_REJECTED_LOT_SIZE', message: msg };
+    }
+
+    return {
+      valid: true,
+      exchange: 'BFO',
+      tradingsymbol: entry.symbol,
+      symboltoken: entry.token,
+      lotSize: liveLotSize,
+      tickSize: Math.max(0.05, entry.tickSize || 0.05),
+      freezeQty: entry.freezeQty || 1000,
+      expiryRaw: entry.expiryRaw,
+      alignedQuantity,
+      alignedLots: Math.floor(alignedQuantity / liveLotSize),
     };
   }
 
@@ -5138,8 +5489,16 @@ export class AngelBrokerService {
     ctx?: AngelBrokerSessionContext
   ): Promise<AngelOrderResult> {
     const symbolClean = String(order.symbol || '').trim().toUpperCase();
+    const isSensexBfoOrder = order.exchange === 'BFO' || isBfoSensexSymbol(symbolClean);
+    const effectiveRequestedExchange: 'AUTO' | 'NFO' | 'NSE' | 'BSE' | 'BFO' | 'MCX' =
+      isSensexBfoOrder ? 'BFO' : order.exchange || this.routingContract.exchange || 'AUTO';
+    const fallbackDisplayExchange = isSensexBfoOrder
+      ? 'BFO'
+      : order.exchange === 'AUTO' || !order.exchange
+      ? 'NFO'
+      : order.exchange;
     let ordertype: 'MARKET' | 'LIMIT' | 'STOPLOSS_LIMIT' | 'STOPLOSS_MARKET' =
-      order.ordertype || this.routingContract.ordertype || 'MARKET';
+      order.ordertype || this.routingContract.ordertype || (isSensexBfoOrder ? 'LIMIT' : 'MARKET');
     // Enforce valid Angel One variety <-> ordertype pairing (prevents AB1007 invalid variety rejections)
     let variety: 'NORMAL' | 'STOPLOSS' | 'AMO' | 'ROBO' =
       order.variety || this.routingContract.variety || 'NORMAL';
@@ -5186,13 +5545,14 @@ export class AngelBrokerService {
           side: order.side,
           quantity,
           variety,
-          exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+          exchange: fallbackDisplayExchange,
           producttype,
           ordertype,
           duration,
           executionPrice: order.price || 0,
           timestamp,
           errorCode: 'PAPER_MODE_ACTIVE',
+          reasonTag: 'API_REJECTED_OTHER',
           message: paperBlockMsg,
         };
       }
@@ -5209,13 +5569,14 @@ export class AngelBrokerService {
         side: order.side,
         quantity,
         variety,
-        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        exchange: fallbackDisplayExchange,
         producttype,
         ordertype,
         duration,
         executionPrice: order.price || 0,
         timestamp,
         errorCode: 'PAPER_MODE_ACTIVE',
+        reasonTag: 'API_REJECTED_OTHER',
         message: errMsg,
       };
     }
@@ -5249,13 +5610,14 @@ export class AngelBrokerService {
         side: order.side,
         quantity,
         variety,
-        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        exchange: fallbackDisplayExchange,
         producttype,
         ordertype,
         duration,
         executionPrice: order.price || 0,
         timestamp,
         errorCode: 'BROKER_NOT_AUTHENTICATED',
+        reasonTag: 'API_REJECTED_AUTH',
         message: errMsg,
       };
     }
@@ -5299,20 +5661,63 @@ export class AngelBrokerService {
         side: order.side,
         quantity,
         variety,
-        exchange: order.exchange === 'AUTO' || !order.exchange ? 'NFO' : order.exchange,
+        exchange: fallbackDisplayExchange,
         producttype,
         ordertype,
         duration,
         executionPrice: order.price || 0,
         timestamp,
         errorCode: 'STATIC_IP_MISMATCH',
+        reasonTag: 'API_REJECTED_IP',
         message: ipBlockMsg,
       };
     }
 
+    // Dynamic Scrip Master verification for BSE F&O (BFO) Sensex options before calling placeOrder()
+    if (isSensexBfoOrder) {
+      const bfoValidation = await this.validateSensexContractFromScripMaster({
+        tradingsymbol: symbolClean,
+        symboltoken: order.symboltoken,
+        quantity,
+        lots: order.lots,
+      });
+      if (!bfoValidation.valid) {
+        activeTel.lastApiResponse = {
+          received: false,
+          httpStatus: null,
+          status: false,
+          message: bfoValidation.message,
+          errorCode: bfoValidation.reasonTag,
+          orderId: null,
+          timestamp: isoNow,
+        };
+        return {
+          success: false,
+          isRealBrokerOrder: false,
+          orderId: '',
+          symbol: symbolClean,
+          tradingsymbol: symbolClean,
+          symboltoken: order.symboltoken || '',
+          side: order.side,
+          quantity,
+          variety,
+          exchange: 'BFO',
+          producttype,
+          ordertype: 'LIMIT',
+          duration,
+          executionPrice: order.price || 0,
+          timestamp,
+          errorCode: bfoValidation.reasonTag,
+          reasonTag: bfoValidation.reasonTag,
+          message: bfoValidation.message,
+        };
+      }
+      quantity = bfoValidation.alignedQuantity;
+    }
+
     let contract = await this.resolveContractToken(
       symbolClean,
-      order.exchange || this.routingContract.exchange,
+      effectiveRequestedExchange,
       order.symboltoken,
       ctx
     );
@@ -5330,6 +5735,11 @@ export class AngelBrokerService {
           timestamp: isoNow,
         };
       }
+      if (isSensexBfoOrder) {
+        console.error(
+          `[SENSEX_BFO][TOKEN_MISSING_OR_EXPIRED] Failed to resolve BFO contract token for ${symbolClean}: ${contract.error}`
+        );
+      }
       return {
         success: false,
         isRealBrokerOrder: false,
@@ -5340,15 +5750,19 @@ export class AngelBrokerService {
         side: order.side,
         quantity,
         variety,
-        exchange: contract.exchange,
+        exchange: isSensexBfoOrder ? 'BFO' : contract.exchange,
         producttype,
         ordertype,
         duration,
         executionPrice: order.price || 0,
         timestamp,
         errorCode: 'CONTRACT_TOKEN_UNRESOLVED',
+        reasonTag: 'TOKEN_MISSING_OR_EXPIRED',
         message: contract.error,
       };
+    }
+    if (isSensexBfoOrder && contract.exchange !== 'BFO') {
+      contract = { ...contract, exchange: 'BFO' };
     }
 
     const rawContractTick =
@@ -5428,15 +5842,18 @@ export class AngelBrokerService {
       order.triggerprice && order.triggerprice > 0 ? roundTick(order.triggerprice).toFixed(2) : '0';
     let limitPrice = order.price && order.price > 0 ? roundTick(order.price) : 0;
 
-    // Proactively use real Angel One LTP + marketable LIMIT for NSE Stock Options (OPTSTK)
-    // because SEBI/NSE/Angel One routinely blocks MARKET orders on Stock Options, and also validate LIMIT orders never send price="0".
+    // Proactively enforce tick-aligned protective LIMIT orders for:
+    //  1) ALL BSE F&O (BFO) Sensex options (BSE/SEBI/SmartAPI compliance: NEVER send raw MARKET orders on BFO)
+    //  2) NSE Stock Options (OPTSTK)
+    //  3) Any caller-requested LIMIT order (validates price > 0)
     const isStockOption =
       contract.exchange === 'NFO' &&
       (contract.instrumenttype === 'OPTSTK' || cachedNfo?.instrumenttype === 'OPTSTK');
+    const isBfoExchange = contract.exchange === 'BFO';
 
     if (
       order.orderPurpose !== 'PROTECTIVE_SL' &&
-      ((isStockOption && ordertype === 'MARKET') || ordertype === 'LIMIT')
+      (isBfoExchange || (isStockOption && ordertype === 'MARKET') || ordertype === 'LIMIT')
     ) {
       const liveLtp = await this.fetchLiveLtp(
         contract.exchange,
@@ -5444,7 +5861,62 @@ export class AngelBrokerService {
         contract.symboltoken,
         ctx
       );
-      if (liveLtp && liveLtp > 0) {
+      if (isBfoExchange) {
+        // Strict BFO Sensex compliance: ALWAYS replace MARKET with tick-aligned protective LIMIT (tick 0.05)
+        const anchorLtp = liveLtp && liveLtp > 0 ? liveLtp : limitPrice > 0 ? limitPrice : 0;
+        if (anchorLtp <= 0) {
+          const noLtpMsg = `BFO_MARKET_ORDER_BLOCKED: Live LTP unavailable for ${contract.tradingsymbol} (BFO). Refusing unsafe MARKET order.`;
+          console.error(`[SENSEX_BFO][API_REJECTED_ORDER_TYPE] ${noLtpMsg}`);
+          return {
+            success: false,
+            isRealBrokerOrder: false,
+            orderId: '',
+            symbol: symbolClean,
+            tradingsymbol: contract.tradingsymbol,
+            symboltoken: contract.symboltoken,
+            side: order.side,
+            quantity,
+            variety,
+            exchange: 'BFO',
+            producttype,
+            ordertype: 'LIMIT',
+            duration,
+            executionPrice: 0,
+            timestamp,
+            errorCode: 'BFO_MARKET_ORDER_BLOCKED',
+            reasonTag: 'API_REJECTED_ORDER_TYPE',
+            message: noLtpMsg,
+          };
+        }
+        ordertype = 'LIMIT';
+        if (liveLtp && liveLtp > 0) {
+          const protective = computeSensexProtectiveLimitPrice(
+            liveLtp,
+            order.side,
+            order.limitBufferPoints,
+            0.05
+          );
+          // Re-anchor if caller sent MARKET, or if caller price is 0 or drifted >10% from live LTP
+          const driftPct = limitPrice > 0 ? Math.abs(limitPrice - liveLtp) / liveLtp : 1;
+          if (order.ordertype !== 'LIMIT' || limitPrice <= 0 || driftPct > 0.1) {
+            limitPrice = protective.limitPrice;
+          } else {
+            limitPrice = roundToBfoTick(limitPrice, 0.05);
+          }
+        } else {
+          // Caller provided a valid reference price while LTP API lagged — ensure protective tick alignment
+          const protective = computeSensexProtectiveLimitPrice(
+            anchorLtp,
+            order.side,
+            order.limitBufferPoints,
+            0.05
+          );
+          limitPrice =
+            order.ordertype === 'LIMIT' && limitPrice > 0
+              ? roundToBfoTick(limitPrice, 0.05)
+              : protective.limitPrice;
+        }
+      } else if (liveLtp && liveLtp > 0) {
         if (isStockOption && ordertype === 'MARKET') {
           ordertype = 'LIMIT';
           limitPrice = computeMarketableLimitFromLtp(liveLtp, order.side, 0.02);
@@ -5456,7 +5928,7 @@ export class AngelBrokerService {
           }
         }
       } else if (ordertype === 'LIMIT' && limitPrice <= 0) {
-        // Never dispatch an illegal LIMIT order with price "0"
+        // Never dispatch an illegal LIMIT order with price "0" (non-BFO only)
         ordertype = 'MARKET';
       }
     }
@@ -5608,8 +6080,10 @@ export class AngelBrokerService {
       status: 'IN_FLIGHT',
     });
 
+    let lastDispatchedPayload: Record<string, string> = buildOrderPayload();
     try {
-      let attempt = await dispatchOnce(buildOrderPayload());
+      lastDispatchedPayload = buildOrderPayload();
+      let attempt = await dispatchOnce(lastDispatchedPayload);
 
       // Auto-Recovery 1: Expired / Invalid JWT token (AG8001 / AG8002 / AB1010 / HTTP 401)
       if (
@@ -5624,7 +6098,8 @@ export class AngelBrokerService {
         const refreshed = await this.refreshAccessToken(ctx);
         if (refreshed) {
           auth = this.resolveActiveSessionAuth(ctx);
-          attempt = await dispatchOnce(buildOrderPayload());
+          lastDispatchedPayload = buildOrderPayload();
+          attempt = await dispatchOnce(lastDispatchedPayload);
         }
       }
 
@@ -5638,7 +6113,8 @@ export class AngelBrokerService {
           /exceeding access rate|rate limit|too many requests|access denied/i.test(attempt.errMsg))
       ) {
         await new Promise((r) => setTimeout(r, 1100));
-        attempt = await dispatchOnce(buildOrderPayload());
+        lastDispatchedPayload = buildOrderPayload();
+        attempt = await dispatchOnce(lastDispatchedPayload);
       }
 
       // Auto-Recovery 3: Lot-size / quantity mismatch (AB4014) -> refresh Scrip Master & re-align quantity
@@ -5653,7 +6129,8 @@ export class AngelBrokerService {
         if (refreshedMeta && refreshedMeta.lotsize > 0) {
           quantity = alignQuantityToContract(refreshedMeta.lotsize, refreshedMeta.freezeQty, quantity);
           activeTel.lastApiRequest.quantity = quantity;
-          attempt = await dispatchOnce(buildOrderPayload());
+          lastDispatchedPayload = buildOrderPayload();
+          attempt = await dispatchOnce(lastDispatchedPayload);
         }
       }
 
@@ -5666,10 +6143,11 @@ export class AngelBrokerService {
         /intraday|mis|nrml|carryforward|blocked|not allowed|cutoff|squareoff|product/i.test(attempt.errMsg)
       ) {
         producttype = 'CARRYFORWARD';
-        attempt = await dispatchOnce(buildOrderPayload());
+        lastDispatchedPayload = buildOrderPayload();
+        attempt = await dispatchOnce(lastDispatchedPayload);
       }
 
-      // Auto-Recovery 5: Angel One / NSE / MCX blocks MARKET orders, tick-size, or LPP / Price Range (AB1007 / AB4018 / AB4036)
+      // Auto-Recovery 5: Angel One / NSE / BFO / MCX blocks MARKET orders, tick-size, or LPP / Price Range (AB1007 / AB4018 / AB4036)
       if (
         !attempt.succeeded &&
         !attempt.isIpRejected &&
@@ -5688,9 +6166,13 @@ export class AngelBrokerService {
         if (liveLtp > 0) {
           const tighterBuffer = ordertype === 'LIMIT' ? 0.01 : 0.02;
           ordertype = 'LIMIT';
-          limitPrice = computeMarketableLimitFromLtp(liveLtp, order.side, tighterBuffer);
+          limitPrice =
+            contract.exchange === 'BFO'
+              ? computeSensexProtectiveLimitPrice(liveLtp, order.side, order.limitBufferPoints, 0.05).limitPrice
+              : computeMarketableLimitFromLtp(liveLtp, order.side, tighterBuffer);
           activeTel.lastApiRequest.ordertype = 'LIMIT';
-          attempt = await dispatchOnce(buildOrderPayload());
+          lastDispatchedPayload = buildOrderPayload();
+          attempt = await dispatchOnce(lastDispatchedPayload);
         }
       }
 
@@ -5704,10 +6186,20 @@ export class AngelBrokerService {
           attempt.errCode === 'AB1007')
       ) {
         producttype = 'CARRYFORWARD';
-        attempt = await dispatchOnce(buildOrderPayload());
+        lastDispatchedPayload = buildOrderPayload();
+        attempt = await dispatchOnce(lastDispatchedPayload);
       }
 
       const { response, json, realOrderId, uniqueOrderId, succeeded } = attempt;
+      const resolvedErrCode = succeeded
+        ? undefined
+        : attempt.isIpRejected
+        ? 'IP_NOT_REGISTERED'
+        : String(json?.errorcode || attempt.errCode || `HTTP_${response.status}`);
+      const resolvedErrMsg = attempt.errMsg || json?.message || `HTTP ${response.status}`;
+      const resolvedReasonTag = succeeded
+        ? undefined
+        : classifySmartApiRejectionTag(resolvedErrCode, resolvedErrMsg);
 
       const shouldPreserveEntrySuccess =
         !succeeded &&
@@ -5755,14 +6247,24 @@ export class AngelBrokerService {
           operation: `PLACE_ORDER_${order.side}`,
           endpoint: SMARTAPI_PLACE_ORDER_URL,
           activeIp: this.detectedPublicIp,
-          errorCode: attempt.isIpRejected
-            ? 'IP_NOT_REGISTERED'
-            : String(json?.errorcode || `HTTP_${response.status}`),
-          message: `${contract.tradingsymbol}: ${attempt.errMsg || json?.message || `HTTP ${response.status}`}`,
+          errorCode: resolvedErrCode || `HTTP_${response.status}`,
+          message: `${contract.tradingsymbol}: ${resolvedErrMsg}`,
           recoveryAction: attempt.isIpRejected
             ? 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL'
             : 'BROKER_REJECTED_ORDER',
         });
+        if (contract.exchange === 'BFO') {
+          console.error(
+            `[SENSEX_BFO][${resolvedReasonTag || 'API_REJECTED_OTHER'}] SmartAPI placeOrder failed:`,
+            JSON.stringify({
+              errorcode: resolvedErrCode,
+              message: resolvedErrMsg,
+              httpStatus: response.status,
+              requestPayload: lastDispatchedPayload,
+              rawResponse: json,
+            })
+          );
+        }
       }
 
       if (auth.isAdmin && succeeded) {
@@ -5804,14 +6306,12 @@ export class AngelBrokerService {
         executionPrice: limitPrice || order.price || 0,
         timestamp,
         httpStatus: response.status,
-        errorCode: succeeded
-          ? undefined
-          : attempt.isIpRejected
-          ? 'IP_NOT_REGISTERED'
-          : String(json?.errorcode || `HTTP_${response.status}`),
+        errorCode: resolvedErrCode,
+        reasonTag: resolvedReasonTag,
         message: succeeded
-          ? `Angel One SmartAPI Order Confirmed [${realOrderId}]: ${order.side} ${quantity} ${contract.tradingsymbol} (${contract.exchange}/${producttype}/${ordertype})`
-          : `Angel One SmartAPI Order Rejected: ${attempt.errMsg || json?.message || `HTTP ${response.status}`} ${json?.errorcode ? `[${json.errorcode}]` : ''}`.trim(),
+          ? `Angel One SmartAPI Order Confirmed [${realOrderId}]: ${order.side} ${quantity} ${contract.tradingsymbol} (${contract.exchange}/${producttype}/${ordertype} @ ₹${(limitPrice || order.price || 0).toFixed(2)})`
+          : `Angel One SmartAPI Order Rejected [${resolvedReasonTag || 'API_REJECTED_OTHER'}]: ${resolvedErrMsg} ${json?.errorcode ? `[${json.errorcode}]` : ''}`.trim(),
+        requestPayload: lastDispatchedPayload,
         rawResponse: json,
       };
 

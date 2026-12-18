@@ -1460,6 +1460,33 @@ export type SensexOrderType = 'MARKET' | 'LIMIT';
 export type SensexExecutionMode = 'PAPER_TRADING' | 'LIVE';
 export type SensexSignalAction = 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
 export type SensexExpiryKind = 'WEEKLY' | 'MONTHLY';
+export type SensexSlMode = 'ATR_1X' | 'FIXED_POINTS';
+
+export type SensexReasonTag =
+  | 'QUALIFIED_ENTRY'
+  | 'SKIPPED_LOW_SCORE'
+  | 'SKIPPED_SPREAD'
+  | 'SKIPPED_COOLDOWN'
+  | 'SKIPPED_OUTSIDE_SESSION'
+  | 'SKIPPED_CHOP_ADX'
+  | 'SKIPPED_TREND_MISMATCH'
+  | 'SKIPPED_RSI_BAND'
+  | 'SKIPPED_VOLUME'
+  | 'SKIPPED_STRIKE_FILTER'
+  | 'SKIPPED_DIRECTION_FILTER'
+  | 'SKIPPED_DISABLED'
+  | 'SKIPPED_DAILY_LOSS_LIMIT'
+  | 'SKIPPED_DAILY_PROFIT_LOCK'
+  | 'SKIPPED_MAX_TRADES'
+  | 'SKIPPED_MAX_OPEN_POSITIONS'
+  | 'SKIPPED_DUPLICATE_POSITION'
+  | 'TOKEN_MISSING_OR_EXPIRED'
+  | 'API_REJECTED_MARGIN'
+  | 'API_REJECTED_ORDER_TYPE'
+  | 'API_REJECTED_LOT_SIZE'
+  | 'API_REJECTED_IP'
+  | 'API_REJECTED_AUTH'
+  | 'API_REJECTED_OTHER';
 
 export interface SensexExpiryInfo {
   expiryRaw: string; // e.g. "28NOV2026"
@@ -1506,6 +1533,7 @@ export interface SensexOptionQuote {
   bidQty: number;
   askQty: number;
   spreadPct: number;
+  spreadPoints?: number;
   dataSource: 'ANGEL_SMARTAPI_BFO' | 'ESTIMATED_FALLBACK';
   updatedAt: string;
 }
@@ -1517,6 +1545,23 @@ export interface SensexOptionChainRow {
   isAtm: boolean;
   ce: SensexOptionQuote | null;
   pe: SensexOptionQuote | null;
+}
+
+export interface SensexScalpingIndicators {
+  timeframeExec: '1m' | '3m';
+  ema9_5m: number;
+  ema21_5m: number;
+  vwap_5m: number;
+  spotAboveVwap: boolean;
+  trend5mDirection: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+  adx14: number;
+  rsi14: number;
+  atr14: number;
+  volumeRatio20: number;
+  ema9_exec: number;
+  prev1mSwingLow: number;
+  prev1mSwingHigh: number;
+  activeSessionWindow: 'MORNING_0920_1145' | 'AFTERNOON_1315_1510' | 'OUTSIDE_WINDOW';
 }
 
 export interface SensexScannerSignal {
@@ -1534,18 +1579,22 @@ export interface SensexScannerSignal {
   spotPrice: number;
   currentPremium: number;
   entryPrice: number;
+  protectiveLimitPrice?: number;
   stopLossPrice: number;
   targetPrice: number;
+  partialTargetPrice?: number;
   riskPerTradeInr: number;
   suggestedLots: number;
   quantity: number;
   riskRewardRatio: number;
   volume: number;
+  volumeRatio20?: number;
   openInterest: number;
   oiChangePct: number;
   bidPrice: number;
   askPrice: number;
   spreadPct: number;
+  spreadPoints?: number;
   premiumMove1mPct: number;
   premiumMove5mPct: number;
   candle1mConfirmed: boolean;
@@ -1553,9 +1602,13 @@ export interface SensexScannerSignal {
   liquidityPassed: boolean;
   spreadPassed: boolean;
   oiPassed: boolean;
+  adx14?: number;
+  rsi14?: number;
+  atr14?: number;
   momentumScore: number;
   confidenceLabel: 'HIGH' | 'MODERATE' | 'LOW';
   qualified: boolean;
+  reasonTag?: SensexReasonTag;
   reasons: string[];
   rejectionReasons: string[];
   dataSource: 'ANGEL_SMARTAPI_BFO' | 'ESTIMATED_FALLBACK';
@@ -1573,6 +1626,16 @@ export interface SensexAdminConfig {
   riskRewardRatio: number;
   stopLossPct: number;
   targetPct: number;
+  slMode?: SensexSlMode;
+  fixedSlPoints?: number; // Configurable Sensex option premium SL (15-25 pts default 20)
+  partialExitEnabled?: boolean; // Optional 50% booking at 1:1.5 R:R
+  partialExitRr?: number; // Default 1.5
+  postSlCooldownMinutes?: number; // 5-10 minutes post-SL cooldown (default 7)
+  maxSpreadPoints?: number; // Max bid-ask spread in points (default 2.5)
+  limitBufferPoints?: number; // Protective LIMIT order buffer in points (default 1.5)
+  adxMinThreshold?: number; // Default 18
+  volumeMultiplierMin?: number; // Default 1.2x 20-candle average
+  scalpingTimeframe?: '1m' | '3m'; // Default '1m'
   trailingStopLossEnabled: boolean;
   trailingTriggerPct: number;
   trailingStepPct: number;
@@ -1580,7 +1643,7 @@ export interface SensexAdminConfig {
   maxDailyTrades: number;
   maxOpenPositions: number;
   tradingStartTime: string; // HH:MM IST e.g. "09:20"
-  tradingEndTime: string; // HH:MM IST e.g. "15:00"
+  tradingEndTime: string; // HH:MM IST e.g. "15:10"
   mandatorySquareOffTime: string; // HH:MM IST e.g. "15:15"
   orderType: SensexOrderType;
   autoTradingEnabled: boolean;
@@ -1626,6 +1689,9 @@ export interface SensexTradeRecord {
   targetPrice: number;
   highestPremiumSeen: number;
   trailingSlActive: boolean;
+  partialExitBooked?: boolean;
+  partialExitQty?: number;
+  partialExitRealizedPnl?: number;
   riskPerTradeInr: number;
   riskRewardRatio: number;
   grossPnl: number;
@@ -1687,6 +1753,9 @@ export interface SensexAuditLogEntry {
   tradingsymbol: string | null;
   orderId: string | null;
   status: 'OK' | 'BLOCKED' | 'ERROR';
+  reasonTag?: SensexReasonTag | null;
+  errorCode?: string | null;
+  requestPayloadJson?: string | null;
   detail: string;
 }
 
@@ -1717,6 +1786,7 @@ export interface SensexDashboardData {
     trend5m: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
     momentum1mPct: number;
     momentum5mPct: number;
+    indicators?: SensexScalpingIndicators;
     dataSource: 'ANGEL_SMARTAPI_BSE' | 'YAHOO_BSESN' | 'FALLBACK_REF';
     updatedAt: string;
   };
@@ -1757,7 +1827,10 @@ export interface SensexDashboardData {
     losingTrades: number;
     dailyLossLimitReached: boolean;
     dailyTradeLimitReached: boolean;
+    cooldownActive?: boolean;
+    cooldownRemainingSec?: number;
     tradingBlockedReason: string | null;
+    tradingBlockedTag?: SensexReasonTag | null;
   };
   openPositions: SensexTradeRecord[];
   todayTrades: SensexTradeRecord[];

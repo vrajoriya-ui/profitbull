@@ -329,20 +329,20 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                   </td>
                   <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap">
                     <div className="font-semibold text-white">₹{sig.currentPremium.toFixed(2)}</div>
-                    <div
-                      className={`text-[11px] ${
-                        sig.premiumMove5mPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {sig.premiumMove5mPct >= 0 ? '+' : ''}
-                      {sig.premiumMove5mPct.toFixed(1)}% (5m)
+                    <div className="text-[11px] text-sky-300">
+                      LMT ₹{(sig.protectiveLimitPrice ?? sig.currentPremium).toFixed(2)}
                     </div>
                   </td>
                   <td className="py-3 px-3 text-right text-rose-400 tabular-nums whitespace-nowrap">
                     ₹{sig.stopLossPrice.toFixed(2)}
                   </td>
                   <td className="py-3 px-3 text-right text-emerald-400 tabular-nums whitespace-nowrap">
-                    ₹{sig.targetPrice.toFixed(2)}
+                    <div>₹{sig.targetPrice.toFixed(2)}</div>
+                    {sig.partialTargetPrice ? (
+                      <div className="text-[10px] text-slate-400">
+                        50% @₹{sig.partialTargetPrice.toFixed(1)}
+                      </div>
+                    ) : null}
                   </td>
                   <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap">
                     <div className="text-slate-200">{sig.volume.toLocaleString('en-IN')}</div>
@@ -360,7 +360,7 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                       {sig.bidPrice.toFixed(1)} / {sig.askPrice.toFixed(1)}
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      Spread {sig.spreadPct.toFixed(2)}%
+                      {(sig.spreadPoints ?? Math.max(0, sig.askPrice - sig.bidPrice)).toFixed(2)} pt ({sig.spreadPct.toFixed(1)}%)
                     </div>
                   </td>
                   <td className="py-3 px-4 text-right font-sans whitespace-nowrap">
@@ -461,6 +461,58 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                 </strong>
               </span>
             </div>
+            {indexQuote.indicators && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] font-mono text-slate-400 tabular-nums">
+                <span>
+                  5m EMA9/21:{' '}
+                  <strong className="text-slate-200">
+                    {indexQuote.indicators.ema9_5m.toFixed(0)}/{indexQuote.indicators.ema21_5m.toFixed(0)}
+                  </strong>
+                </span>
+                <span>
+                  VWAP:{' '}
+                  <strong
+                    className={
+                      indexQuote.ltp >= indexQuote.indicators.vwap_5m
+                        ? 'text-emerald-400'
+                        : 'text-rose-400'
+                    }
+                  >
+                    {indexQuote.indicators.vwap_5m.toFixed(0)}
+                  </strong>
+                </span>
+                <span>
+                  ADX(14):{' '}
+                  <strong
+                    className={
+                      indexQuote.indicators.adx14 >= (config.adxMinThreshold ?? 18)
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                    }
+                  >
+                    {indexQuote.indicators.adx14.toFixed(1)}
+                  </strong>
+                </span>
+                <span>
+                  RSI(14): <strong className="text-slate-200">{indexQuote.indicators.rsi14.toFixed(1)}</strong>
+                </span>
+                <span>
+                  Vol:{' '}
+                  <strong
+                    className={
+                      indexQuote.indicators.volumeRatio20 >= (config.volumeMultiplierMin ?? 1.2)
+                        ? 'text-emerald-400'
+                        : 'text-slate-300'
+                    }
+                  >
+                    {indexQuote.indicators.volumeRatio20.toFixed(2)}x
+                  </strong>
+                </span>
+                <span>
+                  ATR(14): <strong className="text-slate-200">{indexQuote.indicators.atr14.toFixed(1)}</strong>
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -523,23 +575,22 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
           </div>
 
           <div>
-            <div className="text-[11px] text-slate-500">Risk &amp; Automation Rules</div>
+            <div className="text-[11px] text-slate-500">Risk &amp; BFO Execution</div>
             <div className="font-mono text-sm font-semibold text-slate-100 tabular-nums mt-1">
-              ₹{config.riskPerTradeInr.toLocaleString('en-IN')} risk · 1:{config.riskRewardRatio} RR
+              {config.slMode === 'ATR_1X' ? '1.0x ATR(14) SL' : `${config.fixedSlPoints ?? 20}pt SL`} · BFO LIMIT
             </div>
             <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-              SL -{config.stopLossPct}% · Tgt +{config.targetPct}% ·{' '}
-              {config.trailingStopLossEnabled ? 'Trailing SL On' : 'Fixed SL'}
+              TSL +1R BE / +1.5R EMA9 · {config.partialExitEnabled ? '50% @1.5R' : 'Full Trail'}
             </div>
           </div>
 
           <div>
-            <div className="text-[11px] text-slate-500">Session &amp; Square-Off</div>
+            <div className="text-[11px] text-slate-500">Scalping Windows (IST)</div>
             <div className="font-mono text-sm font-semibold text-slate-100 tabular-nums mt-1">
-              {config.tradingStartTime}–{config.tradingEndTime} IST
+              09:20–11:45 &amp; 13:15–15:10
             </div>
             <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-              Auto Square-Off {config.mandatorySquareOffTime} · No overnight
+              Hard Square-Off 15:15 · Cooldown {config.postSlCooldownMinutes ?? 7}m
             </div>
           </div>
         </div>
@@ -565,8 +616,13 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
       )}
 
       {summary.tradingBlockedReason && (
-        <div className="rounded-xl px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-center gap-2">
+        <div className="rounded-xl px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-wrap items-center gap-2">
           <ShieldAlert size={15} strokeWidth={PB_ICON_STROKE} className="shrink-0 text-amber-400" />
+          {summary.tradingBlockedTag && (
+            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200">
+              {summary.tradingBlockedTag}
+            </span>
+          )}
           <span>{summary.tradingBlockedReason}</span>
         </div>
       )}
@@ -684,6 +740,7 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                   <thead className="border-b border-slate-800/80 text-[11px] text-slate-400">
                     <tr>
                       <th className="py-2 px-4 font-medium">Contract</th>
+                      <th className="py-2 px-3 font-medium">Reason Tag</th>
                       <th className="py-2 px-3 font-medium text-right">Premium</th>
                       <th className="py-2 px-3 font-medium text-right">OI Chg</th>
                       <th className="py-2 px-3 font-medium text-right">Spread</th>
@@ -697,6 +754,11 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                           {sig.tradingsymbol}{' '}
                           <span className="text-[11px] text-slate-500">({sig.moneyness})</span>
                         </td>
+                        <td className="py-2 px-3 whitespace-nowrap">
+                          <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                            {sig.reasonTag || 'SKIPPED_LOW_SCORE'}
+                          </span>
+                        </td>
                         <td className="py-2 px-3 text-right tabular-nums">
                           ₹{sig.currentPremium.toFixed(2)}
                         </td>
@@ -705,7 +767,7 @@ export const SensexOptionsDashboard: React.FC<SensexOptionsDashboardProps> = ({
                           {sig.oiChangePct.toFixed(1)}%
                         </td>
                         <td className="py-2 px-3 text-right tabular-nums">
-                          {sig.spreadPct.toFixed(2)}%
+                          {(sig.spreadPoints ?? Math.max(0, sig.askPrice - sig.bidPrice)).toFixed(2)} pt ({sig.spreadPct.toFixed(1)}%)
                         </td>
                         <td className="py-2 px-4 font-sans text-[11px] text-slate-400">
                           {sig.rejectionReasons.slice(0, 2).join(' · ') || 'Momentum threshold not met'}
