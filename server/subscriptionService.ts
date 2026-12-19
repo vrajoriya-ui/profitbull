@@ -6012,6 +6012,7 @@ class SubscriptionService {
           mpin,
           totp: otpCode,
           timeoutMs: 6500,
+          subscriberEmail: cleanEmail,
         });
 
         const json = loginRes.json;
@@ -6136,6 +6137,7 @@ class SubscriptionService {
           mpin,
           totp: otpCode,
           timeoutMs: 6500,
+          subscriberEmail: cleanEmail,
         });
         const json = loginRes.json;
         if (

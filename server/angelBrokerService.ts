@@ -4,6 +4,7 @@ import http from 'http';
 import https from 'https';
 import os from 'os';
 import tls from 'tls';
+import { dispatchSmartApiThroughSubscriberProxyIfEnabled } from './subscriberProxyService';
 
 const ipv4DnsLookup: typeof dns.lookup = ((
   hostname: string,
@@ -3249,6 +3250,7 @@ export class AngelBrokerService {
       headers?: Record<string, string>;
       body?: string;
       timeoutMs?: number;
+      subscriberEmail?: string | null;
     },
     allowIpEchoHost = false,
     overrideProxyUrl?: URL | null
@@ -3279,6 +3281,26 @@ export class AngelBrokerService {
     const isAngelHost = targetUrl.hostname.toLowerCase() === 'apiconnect.angelone.in';
     const baseTimeoutMs = options.timeoutMs || 12000;
     const timeoutMs = isAngelHost ? Math.max(12000, baseTimeoutMs) : baseTimeoutMs;
+
+    // Minimal per-subscriber dedicated static IP proxy hook (fail-closed when proxy_enabled === true)
+    if (isAngelHost && options.subscriberEmail) {
+      const subProxyRes = await dispatchSmartApiThroughSubscriberProxyIfEnabled({
+        subscriberEmail: options.subscriberEmail,
+        targetUrl: targetUrlStr,
+        method: options.method,
+        headers: options.headers,
+        body: options.body,
+        timeoutMs,
+      });
+      if (subProxyRes.handled) {
+        return {
+          ok: subProxyRes.ok,
+          status: subProxyRes.status,
+          rawText: subProxyRes.rawText,
+        };
+      }
+    }
+
     const proxyUrl = overrideProxyUrl !== undefined ? overrideProxyUrl : this.getValidatedProxyUrl();
 
     // Direct IPv4 HTTPS request using https.Agent with custom dns.lookup (family: 4),
@@ -3543,6 +3565,7 @@ export class AngelBrokerService {
     mpin: string;
     totp: string;
     timeoutMs?: number;
+    subscriberEmail?: string | null;
   }): Promise<{
     ok: boolean;
     status: number;
@@ -3561,6 +3584,7 @@ export class AngelBrokerService {
         password: params.mpin.trim(),
         totp: params.totp.trim(),
       }),
+      subscriberEmail: params.subscriberEmail,
     });
 
     let json: any = null;
@@ -3940,6 +3964,7 @@ export class AngelBrokerService {
           jwtToken: activeAuth.jwtToken,
         }),
         body: init.body,
+        subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
       });
       const rawText = res.rawText;
       let json: any = null;
@@ -5430,6 +5455,7 @@ export class AngelBrokerService {
             jwtToken: auth.jwtToken,
           }),
           body: JSON.stringify({ refreshToken }),
+          subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
         });
         let json: any = null;
         if (res.rawText && res.rawText.trim().startsWith('{')) {
@@ -5971,6 +5997,7 @@ export class AngelBrokerService {
           jwtToken: auth.jwtToken,
         }),
         body: JSON.stringify(payload),
+        subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
       });
       const rawText = response.rawText;
       let json: any = null;
@@ -6325,6 +6352,40 @@ export class AngelBrokerService {
       return result;
     } catch (err: any) {
       const errMsg = err?.message || 'Network failure while sending placeOrder to Angel One SmartAPI.';
+
+      // Fail-closed immediately on subscriber static proxy errors — NEVER fall back to shared server IP
+      if (err?.isSubscriberProxyError) {
+        this.recordApiErrorLog({
+          operation: `PLACE_ORDER_${order.side}`,
+          endpoint: SMARTAPI_PLACE_ORDER_URL,
+          activeIp: this.detectedPublicIp,
+          errorCode: err.errorCode || 'SUBSCRIBER_PROXY_BLOCKED',
+          message: `${contract.tradingsymbol}: ${errMsg}`,
+          recoveryAction: 'BLOCKED_FAIL_CLOSED_NO_SHARED_IP_FALLBACK',
+        });
+        return {
+          success: false,
+          isRealBrokerOrder: false,
+          orderId: '',
+          symbol: symbolClean,
+          tradingsymbol: contract.tradingsymbol,
+          symboltoken: contract.symboltoken,
+          side: order.side,
+          quantity,
+          variety,
+          exchange: contract.exchange,
+          producttype,
+          ordertype,
+          duration,
+          executionPrice: limitPrice || order.price || 0,
+          timestamp,
+          httpStatus: err.statusCode || 502,
+          errorCode: err.errorCode || 'SUBSCRIBER_PROXY_BLOCKED',
+          reasonTag: 'API_REJECTED_OTHER',
+          message: errMsg,
+        };
+      }
+
       this.recordApiErrorLog({
         operation: `PLACE_ORDER_${order.side}`,
         endpoint: SMARTAPI_PLACE_ORDER_URL,

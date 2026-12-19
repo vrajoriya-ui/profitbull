@@ -193,6 +193,13 @@
         "notes": { "type": "string", "maxLength": 500 },
         "amountPaid": { "type": "number" },
         "transactionId": { "type": "string", "maxLength": 160 },
+        "proxy_host": { "type": "string", "maxLength": 253 },
+        "proxy_port": { "type": "number" },
+        "proxy_user": { "type": "string", "maxLength": 256 },
+        "proxy_pass": { "type": "string", "maxLength": 256, "description": "Server-only subscriber proxy password; never returned to frontend" },
+        "proxy_enabled": { "type": "boolean" },
+        "proxy_verified_ip": { "type": "string", "maxLength": 64 },
+        "proxy_updated_at": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "firestoreUpdatedAt": { "type": "string", "format": "date-time" }

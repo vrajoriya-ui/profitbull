@@ -49,6 +49,11 @@ import {
   extractBearerToken,
   extractEventStreamToken,
 } from './server/security.ts';
+import {
+  getSubscriberProxyPublic,
+  saveSubscriberProxy,
+  verifySubscriberProxyIp,
+} from './server/subscriberProxyService.ts';
 import type { Request, Response, NextFunction } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1222,6 +1227,70 @@ async function startServer() {
       });
     }
   });
+
+  // Protected Per-Subscriber Self-Service Static IP / Proxy Settings (Strictly scoped to logged-in subscriber's own Firestore doc)
+  app.get('/api/subscriber/proxy', requireAuthenticatedUser, async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      const session = (req as any).authSession;
+      const proxyConfig = await getSubscriberProxyPublic(session.email);
+      res.json({
+        success: true,
+        ...proxyConfig,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({
+        success: false,
+        errorCode: err?.errorCode || 'SUBSCRIBER_PROXY_ERROR',
+        error: err?.message || 'Failed to load your Static IP / Proxy settings.',
+      });
+    }
+  });
+
+  app.post('/api/subscriber/proxy', authRateLimiter, requireAuthenticatedUser, async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      const session = (req as any).authSession;
+      const { proxy_host, proxy_port, proxy_user, proxy_pass, proxy_enabled } = req.body || {};
+      const saved = await saveSubscriberProxy(session.email, {
+        proxy_host,
+        proxy_port,
+        proxy_user,
+        proxy_pass,
+        proxy_enabled,
+      });
+      res.json({
+        success: true,
+        message: 'Your Static IP / Proxy settings have been saved.',
+        ...saved,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        success: false,
+        errorCode: err?.errorCode || 'SUBSCRIBER_PROXY_ERROR',
+        error: err?.message || 'Failed to save your Static IP / Proxy settings.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/subscriber/verify-proxy-ip',
+    authRateLimiter,
+    requireAuthenticatedUser,
+    async (req, res) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const session = (req as any).authSession;
+        const result = await verifySubscriberProxyIp(session.email);
+        res.status(result.success ? 200 : 400).json(result);
+      } catch (err: any) {
+        res.status(err?.statusCode || 500).json({
+          success: false,
+          error: err?.message || 'Proxy IP verification failed.',
+        });
+      }
+    }
+  );
 
   const buildQuoteLtpMap = (state: any): Map<string, number> => {
     const map = new Map<string, number>(liveMarketFetcher.getAllStockLtpMap());

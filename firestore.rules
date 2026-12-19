@@ -491,6 +491,13 @@ service cloud.firestore {
         'notes',
         'amountPaid',
         'transactionId',
+        'proxy_host',
+        'proxy_port',
+        'proxy_user',
+        'proxy_pass',
+        'proxy_enabled',
+        'proxy_verified_ip',
+        'proxy_updated_at',
         'createdAt',
         'updatedAt',
         'firestoreUpdatedAt'
@@ -520,6 +527,13 @@ service cloud.firestore {
         'notes',
         'amountPaid',
         'transactionId',
+        'proxy_host',
+        'proxy_port',
+        'proxy_user',
+        'proxy_pass',
+        'proxy_enabled',
+        'proxy_verified_ip',
+        'proxy_updated_at',
         'updatedAt',
         'firestoreUpdatedAt'
       ];
@@ -556,7 +570,14 @@ service cloud.firestore {
         (!('registeredDeviceLabel' in data) || isOptionalString(data.registeredDeviceLabel, 160)) &&
         (!('approvedAt' in data) || isOptionalString(data.approvedAt, 64)) &&
         (!('notes' in data) || isOptionalString(data.notes, 500)) &&
-        (!('transactionId' in data) || isOptionalString(data.transactionId, 160));
+        (!('transactionId' in data) || isOptionalString(data.transactionId, 160)) &&
+        (!('proxy_host' in data) || isOptionalString(data.proxy_host, 253)) &&
+        (!('proxy_port' in data) || data.proxy_port == null || (data.proxy_port is int && data.proxy_port >= 1 && data.proxy_port <= 65535)) &&
+        (!('proxy_user' in data) || isOptionalString(data.proxy_user, 256)) &&
+        (!('proxy_pass' in data) || isOptionalString(data.proxy_pass, 256)) &&
+        (!('proxy_enabled' in data) || data.proxy_enabled is bool) &&
+        (!('proxy_verified_ip' in data) || isOptionalString(data.proxy_verified_ip, 64)) &&
+        (!('proxy_updated_at' in data) || data.proxy_updated_at == null || data.proxy_updated_at is timestamp || (data.proxy_updated_at is string && data.proxy_updated_at.size() <= 64));
     }
 
     function isValidSubscriber(data, subscriberId) {

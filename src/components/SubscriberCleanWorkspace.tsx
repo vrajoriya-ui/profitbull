@@ -38,6 +38,7 @@ import type { AppTab } from './Header';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { CombinedEnginePnlCard } from './CombinedEnginePnlCard';
 import { DailyProfitLockSettingsCard } from './DailyProfitLockSettingsCard';
+import { SubscriberProxySettingsCard } from './SubscriberProxySettingsCard';
 import { ErrorBoundary } from './ErrorBoundary';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
@@ -1607,6 +1608,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             {/* Configurable Daily Profit Lock & Dynamic Trailing Stop-Loss Card */}
             <ErrorBoundary compact sectionTitle="Daily Profit Lock & Trailing Stop-Loss">
               <DailyProfitLockSettingsCard onConfigSaved={() => onRefreshMarket(true)} />
+            </ErrorBoundary>
+
+            {/* Isolated Self-Service Static IP / Proxy Settings Card */}
+            <ErrorBoundary compact sectionTitle="My Static IP / Proxy Settings">
+              <SubscriberProxySettingsCard />
             </ErrorBoundary>
 
             {/* Active Positions */}
