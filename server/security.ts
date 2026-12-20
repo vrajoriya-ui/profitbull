@@ -89,6 +89,62 @@ export function generateNumericOtp(): string {
   return String(crypto.randomInt(100000, 999999));
 }
 
+const SUBSCRIBER_SCRYPT_N = 16384;
+const SUBSCRIBER_SCRYPT_R = 8;
+const SUBSCRIBER_SCRYPT_P = 1;
+const SUBSCRIBER_SCRYPT_KEYLEN = 64;
+
+export function hashSubscriberPassword(password: string): string {
+  const clean = String(password || '');
+  if (clean.length < 1) {
+    throw new Error('Password cannot be empty.');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto
+    .scryptSync(clean, salt, SUBSCRIBER_SCRYPT_KEYLEN, {
+      N: SUBSCRIBER_SCRYPT_N,
+      r: SUBSCRIBER_SCRYPT_R,
+      p: SUBSCRIBER_SCRYPT_P,
+    })
+    .toString('hex');
+  return `scrypt$${SUBSCRIBER_SCRYPT_N}$${SUBSCRIBER_SCRYPT_R}$${SUBSCRIBER_SCRYPT_P}$${salt}$${derived}`;
+}
+
+export function verifySubscriberPassword(
+  password: string,
+  storedHash: string | null | undefined
+): boolean {
+  if (typeof password !== 'string' || password.length === 0) return false;
+  if (typeof storedHash !== 'string' || !storedHash.trim()) return false;
+  const parts = storedHash.trim().split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
+  const N = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  const salt = parts[4];
+  const expectedHex = parts[5];
+  if (
+    !Number.isInteger(N) ||
+    !Number.isInteger(r) ||
+    !Number.isInteger(p) ||
+    N < 1024 ||
+    N > 131072 ||
+    !salt ||
+    !expectedHex ||
+    expectedHex.length % 2 !== 0
+  ) {
+    return false;
+  }
+  try {
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const derivedBuf = crypto.scryptSync(password, salt, expectedBuf.length, { N, r, p });
+    if (derivedBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derivedBuf, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
 export function encryptSensitivePayload(data: unknown): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);

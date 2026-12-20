@@ -498,6 +498,8 @@ service cloud.firestore {
         'proxy_enabled',
         'proxy_verified_ip',
         'proxy_updated_at',
+        'passwordHash',
+        'passwordUpdatedAt',
         'createdAt',
         'updatedAt',
         'firestoreUpdatedAt'
@@ -534,6 +536,8 @@ service cloud.firestore {
         'proxy_enabled',
         'proxy_verified_ip',
         'proxy_updated_at',
+        'passwordHash',
+        'passwordUpdatedAt',
         'updatedAt',
         'firestoreUpdatedAt'
       ];
@@ -577,7 +581,9 @@ service cloud.firestore {
         (!('proxy_pass' in data) || isOptionalString(data.proxy_pass, 256)) &&
         (!('proxy_enabled' in data) || data.proxy_enabled is bool) &&
         (!('proxy_verified_ip' in data) || isOptionalString(data.proxy_verified_ip, 64)) &&
-        (!('proxy_updated_at' in data) || data.proxy_updated_at == null || data.proxy_updated_at is timestamp || (data.proxy_updated_at is string && data.proxy_updated_at.size() <= 64));
+        (!('proxy_updated_at' in data) || data.proxy_updated_at == null || data.proxy_updated_at is timestamp || (data.proxy_updated_at is string && data.proxy_updated_at.size() <= 64)) &&
+        (!('passwordHash' in data) || isOptionalString(data.passwordHash, 512)) &&
+        (!('passwordUpdatedAt' in data) || data.passwordUpdatedAt == null || data.passwordUpdatedAt is timestamp || (data.passwordUpdatedAt is string && data.passwordUpdatedAt.size() <= 64));
     }
 
     function isValidSubscriber(data, subscriberId) {

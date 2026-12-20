@@ -568,6 +568,8 @@ export interface ApprovedEmailRecord {
   updatedAt: string;
   latestSubscription?: SubscriberLatestSubscriptionSummary | null;
   sessionInfo?: SubscriberSessionSummary | null;
+  hasPassword?: boolean;
+  passwordUpdatedAt?: string | null;
 }
 
 export type SubscriptionRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';

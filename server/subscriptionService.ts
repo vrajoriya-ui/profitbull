@@ -5,6 +5,8 @@ import {
   signAuthToken,
   verifyAuthToken,
   hashAuthToken,
+  hashSubscriberPassword,
+  verifySubscriberPassword,
   encryptSensitivePayload,
   decryptSensitivePayload,
   verifyRazorpaySignature,
@@ -19,6 +21,8 @@ import {
   listSubscribersFromFirestore,
   mergeAdminConsoleStateInFirestore,
   readAdminConsoleStateFromFirestore,
+  readSubscriberPasswordHashFromFirestore,
+  setSubscriberPasswordHashInFirestore,
   upsertSubscriberInFirestore,
   type FirestoreSubscriberDoc,
 } from './firebaseAdminFirestore';
@@ -1070,6 +1074,8 @@ class SubscriptionService {
       approvedAt: row.approved_at || (row.status === 'APPROVED' ? row.updated_at : null),
       addedBy: row.added_by,
       notes: row.notes || null,
+      hasPassword: Boolean(row.password_hash && String(row.password_hash).trim().length > 0),
+      passwordUpdatedAt: row.password_updated_at || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1227,31 +1233,79 @@ class SubscriptionService {
     };
   }
 
-  // Direct Admin-Controlled Single-Device Mobile Login
-  // Strictly requires Admin-added APPROVED & ACTIVE mobile + Active subscription.
-  // Never auto-registers or self-approves subscribers; terminates any prior active device session immediately.
-  public loginSubscriberByMobile(params: {
+  // Strict Admin-Controlled Single-Device Subscriber Login (Email or Mobile + Mandatory Password)
+  // Strictly requires:
+  // 1) Registered Email or 10-digit Mobile Number AND non-empty Password
+  // 2) Server-side password hash verification against Firestore `subscribers` document
+  // 3) Admin-approved APPROVED & ACTIVE status + Active unexpired subscription
+  // Never allows passwordless/auto-login; terminates any prior active device session immediately.
+  public async loginSubscriberByMobile(params: {
+    email?: string;
     mobileNumber?: string;
     identifier?: string;
+    password?: string;
     fullName?: string;
     inviteCode?: string;
     deviceId?: string;
     deviceLabel?: string;
     preferredLanguage?: string;
     ipAddress?: string;
-  }): {
+  }): Promise<{
     token: string;
     session: SubscriptionSessionResponse;
     previousDeviceTerminated?: boolean;
-  } {
-    const rawInput = String(params.mobileNumber || params.identifier || '').trim();
-    if (!rawInput || rawInput.includes('@')) {
-      const err: any = new Error('Please enter a valid 10-digit registered mobile number.');
+  }> {
+    const rawIdentifier = String(params.identifier || '').trim();
+    const rawEmail = String(params.email || '').trim();
+    const rawMobile = String(params.mobileNumber || '').trim();
+    const rawInput = rawIdentifier || rawEmail || rawMobile;
+
+    if (!rawInput) {
+      const err: any = new Error('Please enter your registered Email or 10-digit Mobile Number.');
       err.statusCode = 400;
+      err.errorCode = 'IDENTIFIER_REQUIRED';
       throw err;
     }
 
-    const mobile = normalizeMobileNumber(rawInput);
+    const rawPassword = typeof params.password === 'string' ? params.password : '';
+    if (!rawPassword.trim()) {
+      const err: any = new Error('Please enter a valid password.');
+      err.statusCode = 401;
+      err.errorCode = 'PASSWORD_REQUIRED';
+      throw err;
+    }
+
+    const isEmailMode = rawInput.includes('@');
+    let cleanEmailInput: string | null = null;
+    let mobileInput: string | null = null;
+
+    if (isEmailMode) {
+      cleanEmailInput = normalizeEmail(rawInput);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmailInput)) {
+        const err: any = new Error('Please enter a valid registered Email or 10-digit Mobile Number.');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_IDENTIFIER';
+        throw err;
+      }
+      if (this.isAdminEmail(cleanEmailInput)) {
+        const err: any = new Error(
+          'Please use the dedicated Admin Login page to access the Admin Console.'
+        );
+        err.statusCode = 403;
+        err.errorCode = 'ADMIN_USE_DEDICATED_LOGIN';
+        throw err;
+      }
+    } else {
+      try {
+        mobileInput = normalizeMobileNumber(rawInput);
+      } catch {
+        const err: any = new Error('Please enter a valid registered Email or 10-digit Mobile Number.');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_IDENTIFIER';
+        throw err;
+      }
+    }
+
     const db = getDb();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -1264,59 +1318,207 @@ class SubscriptionService {
       ).run(nowIso, cleanInviteCode);
     }
 
+    const initialApproved = this.getApprovedEmailRecord(
+      isEmailMode ? cleanEmailInput! : mobileInput!
+    );
+
+    if (initialApproved && this.isAdminEmail(initialApproved.email)) {
+      const err: any = new Error(
+        'Please use the dedicated Admin Login page to access the Admin Console.'
+      );
+      err.statusCode = 403;
+      err.errorCode = 'ADMIN_USE_DEDICATED_LOGIN';
+      throw err;
+    }
+
     const syncedAuth = this.ensureActiveSubscriptionApprovalRecord({
-      mobileNumber: mobile,
-      existingApproved: this.getApprovedEmailRecord(mobile),
+      email: isEmailMode ? cleanEmailInput : initialApproved?.email || null,
+      mobileNumber: !isEmailMode ? mobileInput : initialApproved?.mobileNumber || null,
+      existingApproved: initialApproved,
       nowMs,
     });
     const approved = syncedAuth.approved;
+    const resolvedMobile = mobileInput || approved?.mobileNumber || null;
 
-    // Unregistered, pending, rejected, or inactive mobile numbers CANNOT access the dashboard
-    if (!approved || approved.status !== 'APPROVED' || !approved.isActive) {
-      const pendingReq = db
-        .prepare(
-          `SELECT id, requested_at FROM Subscription_Requests
-           WHERE mobile_number = ? AND status = 'PENDING'
-           ORDER BY requested_at DESC LIMIT 1`
-        )
-        .get(mobile) as { id: string; requested_at: string } | undefined;
-
-      const latestRejectedReq = !pendingReq
+    if (!approved) {
+      const pendingReq = resolvedMobile
         ? (db
             .prepare(
-              `SELECT id, rejection_reason FROM Subscription_Requests
-               WHERE mobile_number = ? AND status = 'REJECTED'
+              `SELECT id, requested_at FROM Subscription_Requests
+               WHERE mobile_number = ? AND status = 'PENDING'
                ORDER BY requested_at DESC LIMIT 1`
             )
-            .get(mobile) as { id: string; rejection_reason: string | null } | undefined)
+            .get(resolvedMobile) as { id: string; requested_at: string } | undefined)
         : undefined;
 
-      const isPending = Boolean(pendingReq) || approved?.status === 'PENDING';
+      if (pendingReq) {
+        this.logAudit({
+          actorEmail: cleanEmailInput || resolvedMobile || rawInput,
+          actorRole: 'GUEST',
+          action: 'SUBSCRIBER_LOGIN_BLOCKED_PENDING',
+          targetEmail: cleanEmailInput || resolvedMobile || rawInput,
+          entityType: 'Subscription_Requests',
+          entityId: pendingReq.id,
+          details: {
+            mobileNumber: resolvedMobile,
+            status: 'PENDING',
+          },
+          ipAddress: params.ipAddress,
+        });
+
+        const err: any = new Error(SUBSCRIPTION_REQUEST_CONFIRMATION_MSG);
+        err.statusCode = 403;
+        err.errorCode = 'PENDING_APPROVAL';
+        err.approvalStatus = 'PENDING';
+        err.isActive = false;
+        err.mobileNumber = resolvedMobile;
+        throw err;
+      }
 
       this.logAudit({
-        actorEmail: approved?.email || mobile,
+        actorEmail: cleanEmailInput || resolvedMobile || rawInput,
+        actorRole: 'GUEST',
+        action: 'SUBSCRIBER_LOGIN_INVALID_CREDENTIALS',
+        targetEmail: cleanEmailInput || resolvedMobile || rawInput,
+        entityType: 'Approved_Emails',
+        entityId: null,
+        details: {
+          mobileNumber: resolvedMobile,
+          reason: 'Subscriber record not found',
+        },
+        ipAddress: params.ipAddress,
+      });
+
+      const err: any = new Error('Invalid credentials.');
+      err.statusCode = 401;
+      err.errorCode = 'INVALID_CREDENTIALS';
+      throw err;
+    }
+
+    if (this.isAdminEmail(approved.email)) {
+      const err: any = new Error(
+        'Please use the dedicated Admin Login page to access the Admin Console.'
+      );
+      err.statusCode = 403;
+      err.errorCode = 'ADMIN_USE_DEDICATED_LOGIN';
+      throw err;
+    }
+
+    // Strict server-side Firestore password hash check BEFORE any session issuance or account details
+    const firestorePasswordRecord = await readSubscriberPasswordHashFromFirestore(
+      approved.id,
+      approved.email
+    );
+
+    if (!firestorePasswordRecord.passwordHash) {
+      this.logAudit({
+        actorEmail: approved.email,
+        actorRole: 'GUEST',
+        action: 'SUBSCRIBER_LOGIN_BLOCKED_NO_PASSWORD',
+        targetEmail: approved.email,
+        entityType: 'Approved_Emails',
+        entityId: approved.id,
+        details: {
+          mobileNumber: resolvedMobile,
+          reason: 'Password not set in Firestore',
+        },
+        ipAddress: params.ipAddress,
+      });
+
+      const err: any = new Error(
+        'Password not set. Please contact Admin to set your password.'
+      );
+      err.statusCode = 401;
+      err.errorCode = 'PASSWORD_NOT_SET';
+      throw err;
+    }
+
+    const passwordMatches = verifySubscriberPassword(
+      rawPassword,
+      firestorePasswordRecord.passwordHash
+    );
+    if (!passwordMatches) {
+      this.logAudit({
+        actorEmail: approved.email,
+        actorRole: 'GUEST',
+        action: 'SUBSCRIBER_LOGIN_INVALID_PASSWORD',
+        targetEmail: approved.email,
+        entityType: 'Approved_Emails',
+        entityId: approved.id,
+        details: {
+          mobileNumber: resolvedMobile,
+          reason: 'Password hash mismatch',
+        },
+        ipAddress: params.ipAddress,
+      });
+
+      const err: any = new Error('Invalid credentials.');
+      err.statusCode = 401;
+      err.errorCode = 'INVALID_CREDENTIALS';
+      throw err;
+    }
+
+    // Keep local SQLite cache synced with verified Firestore password hash
+    db.prepare(
+      `UPDATE Approved_Emails
+       SET password_hash = ?,
+           password_updated_at = COALESCE(?, password_updated_at)
+       WHERE id = ?`
+    ).run(
+      firestorePasswordRecord.passwordHash,
+      firestorePasswordRecord.passwordUpdatedAt,
+      approved.id
+    );
+
+    // Unregistered, pending, rejected, or inactive subscribers CANNOT access the dashboard
+    if (approved.status !== 'APPROVED' || !approved.isActive) {
+      const pendingReq = resolvedMobile
+        ? (db
+            .prepare(
+              `SELECT id, requested_at FROM Subscription_Requests
+               WHERE mobile_number = ? AND status = 'PENDING'
+               ORDER BY requested_at DESC LIMIT 1`
+            )
+            .get(resolvedMobile) as { id: string; requested_at: string } | undefined)
+        : undefined;
+
+      const latestRejectedReq =
+        !pendingReq && resolvedMobile
+          ? (db
+              .prepare(
+                `SELECT id, rejection_reason FROM Subscription_Requests
+                 WHERE mobile_number = ? AND status = 'REJECTED'
+                 ORDER BY requested_at DESC LIMIT 1`
+              )
+              .get(resolvedMobile) as { id: string; rejection_reason: string | null } | undefined)
+          : undefined;
+
+      const isPending = Boolean(pendingReq) || approved.status === 'PENDING';
+
+      this.logAudit({
+        actorEmail: approved.email,
         actorRole: 'GUEST',
         action:
-          approved?.status === 'BLOCKED'
+          approved.status === 'BLOCKED'
             ? 'SUBSCRIBER_LOGIN_BLOCKED'
             : isPending
             ? 'SUBSCRIBER_LOGIN_BLOCKED_PENDING'
             : 'SUBSCRIBER_LOGIN_BLOCKED_UNAPPROVED',
-        targetEmail: approved?.email || mobile,
+        targetEmail: approved.email,
         entityType: 'Approved_Emails',
-        entityId: approved?.id || pendingReq?.id || null,
+        entityId: approved.id || pendingReq?.id || null,
         details: {
-          mobileNumber: mobile,
-          registered: Boolean(approved),
-          status: isPending ? 'PENDING' : approved?.status || 'NOT_REGISTERED',
-          isActive: approved ? approved.isActive : false,
+          mobileNumber: resolvedMobile,
+          registered: true,
+          status: isPending ? 'PENDING' : approved.status,
+          isActive: approved.isActive,
         },
         ipAddress: params.ipAddress,
       });
 
       const message = isPending
         ? SUBSCRIPTION_REQUEST_CONFIRMATION_MSG
-        : latestRejectedReq && approved?.status === 'REJECTED'
+        : latestRejectedReq && approved.status === 'REJECTED'
         ? latestRejectedReq.rejection_reason
           ? `Subscription request rejected: ${latestRejectedReq.rejection_reason}`
           : 'Your subscription request was rejected. Please submit a new request or contact the Administrator.'
@@ -1326,23 +1528,23 @@ class SubscriptionService {
       err.statusCode = 403;
       err.errorCode = isPending
         ? 'PENDING_APPROVAL'
-        : approved?.status === 'BLOCKED'
+        : approved.status === 'BLOCKED'
         ? 'MOBILE_BLOCKED'
-        : approved?.status === 'REJECTED'
+        : approved.status === 'REJECTED'
         ? 'REQUEST_REJECTED'
-        : approved && !approved.isActive
+        : !approved.isActive
         ? 'MOBILE_INACTIVE'
         : 'MOBILE_NOT_APPROVED';
-      err.approvalStatus = isPending ? 'PENDING' : approved?.status || 'NOT_LISTED';
-      err.isActive = approved ? approved.isActive : false;
-      err.mobileNumber = mobile;
+      err.approvalStatus = isPending ? 'PENDING' : approved.status;
+      err.isActive = approved.isActive;
+      err.mobileNumber = resolvedMobile;
       throw err;
     }
 
     const subRows =
       syncedAuth.allSubs.length > 0
         ? syncedAuth.allSubs
-        : this.querySubscriberSubscriptions(approved.email, mobile);
+        : this.querySubscriberSubscriptions(approved.email, resolvedMobile);
 
     const activeSub =
       syncedAuth.activeSub ||
@@ -1350,13 +1552,15 @@ class SubscriptionService {
     const latestSub = subRows[0] || null;
 
     if (!activeSub) {
-      const pendingRenewalReq = db
-        .prepare(
-          `SELECT id, requested_at FROM Subscription_Requests
-           WHERE mobile_number = ? AND status = 'PENDING'
-           ORDER BY requested_at DESC LIMIT 1`
-        )
-        .get(mobile) as { id: string; requested_at: string } | undefined;
+      const pendingRenewalReq = resolvedMobile
+        ? (db
+            .prepare(
+              `SELECT id, requested_at FROM Subscription_Requests
+               WHERE mobile_number = ? AND status = 'PENDING'
+               ORDER BY requested_at DESC LIMIT 1`
+            )
+            .get(resolvedMobile) as { id: string; requested_at: string } | undefined)
+        : undefined;
 
       if (pendingRenewalReq) {
         this.logAudit({
@@ -1367,7 +1571,7 @@ class SubscriptionService {
           entityType: 'Subscription_Requests',
           entityId: pendingRenewalReq.id,
           details: {
-            mobileNumber: mobile,
+            mobileNumber: resolvedMobile,
             latestSubscriptionStatus: latestSub?.status || 'NONE',
           },
           ipAddress: params.ipAddress,
@@ -1379,7 +1583,7 @@ class SubscriptionService {
         err.approvalStatus = 'PENDING';
         err.isActive = true;
         err.subscriptionStatus = latestSub?.status || 'NONE';
-        err.mobileNumber = mobile;
+        err.mobileNumber = resolvedMobile;
         throw err;
       }
 
@@ -1397,7 +1601,7 @@ class SubscriptionService {
         entityType: 'User_Subscriptions',
         entityId: latestSub?.id || null,
         details: {
-          mobileNumber: mobile,
+          mobileNumber: resolvedMobile,
           latestSubscriptionStatus: latestSub?.status || 'NONE',
           expiryDate: latestSub?.expiry_date || null,
         },
@@ -1418,16 +1622,15 @@ class SubscriptionService {
       err.approvalStatus = approved.status;
       err.isActive = true;
       err.subscriptionStatus = latestSub?.status || 'NONE';
-      err.mobileNumber = mobile;
+      err.mobileNumber = resolvedMobile;
       throw err;
     }
 
-    // Approved + Active + Active Subscription -> Enforce One-Subscriber One-Device One-Active-Session
-    const isAdmin = this.isAdminEmail(approved.email);
+    // Approved + Active + Password Verified + Active Subscription -> Enforce One-Subscriber One-Device One-Active-Session
     const user = this.ensureUserRecord(
       approved.email,
       params.fullName?.trim() || approved.fullName || undefined,
-      mobile
+      resolvedMobile
     );
 
     const existingUserRow = db
@@ -1458,8 +1661,9 @@ class SubscriptionService {
       !Number.isNaN(planExpiryMs) && planExpiryMs > nowMs
         ? activeSub.expiry_date
         : new Date(nowMs + SUBSCRIBER_SESSION_TTL_SECONDS * 1000).toISOString();
-    const resolvedName = approved.fullName || user.fullName || params.fullName?.trim() || mobile;
-    const role: 'ADMIN' | 'SUBSCRIBER' = isAdmin ? 'ADMIN' : 'SUBSCRIBER';
+    const resolvedName =
+      approved.fullName || user.fullName || params.fullName?.trim() || resolvedMobile || approved.email;
+    const role: 'ADMIN' | 'SUBSCRIBER' = 'SUBSCRIBER';
 
     const previousSessionId = existingUserRow?.active_session_id || null;
     const previousDeviceId = existingUserRow?.active_device_id || null;
@@ -1507,7 +1711,7 @@ class SubscriptionService {
        WHERE id = ?`
     ).run(
       resolvedName,
-      mobile,
+      resolvedMobile,
       resolvedIncomingLang,
       sessionId,
       deviceId,
@@ -1532,7 +1736,7 @@ class SubscriptionService {
         entityType: 'Users',
         entityId: user.id,
         details: {
-          mobileNumber: mobile,
+          mobileNumber: resolvedMobile,
           reason: 'REPLACED_BY_NEW_DEVICE',
           terminatedSessionId: previousSessionId,
           previousDeviceId,
@@ -1548,7 +1752,7 @@ class SubscriptionService {
         type: 'SESSION_TERMINATED',
         id: user.id,
         email: approved.email,
-        mobileNumber: mobile,
+        mobileNumber: resolvedMobile,
         terminatedSessionId: previousSessionId,
         newSessionId: sessionId,
         deviceId: previousDeviceId,
@@ -1559,7 +1763,7 @@ class SubscriptionService {
     this.logAudit({
       actorEmail: approved.email,
       actorRole: role,
-      action: 'SUBSCRIBER_MOBILE_LOGIN',
+      action: 'SUBSCRIBER_PASSWORD_LOGIN',
       targetEmail: approved.email,
       entityType: 'Users',
       entityId: user.id,
@@ -1567,7 +1771,8 @@ class SubscriptionService {
         sessionId,
         deviceId,
         deviceLabel,
-        mobileNumber: mobile,
+        mobileNumber: resolvedMobile,
+        loginMode: isEmailMode ? 'EMAIL' : 'MOBILE',
         replacedPreviousSession: hadPreviousActiveSession,
         subscriptionId: activeSub.id,
         planCode: activeSub.plan_code,
@@ -1580,7 +1785,7 @@ class SubscriptionService {
       type: 'SESSION_STARTED',
       id: user.id,
       email: approved.email,
-      mobileNumber: mobile,
+      mobileNumber: resolvedMobile,
       newSessionId: sessionId,
       deviceId,
     });
@@ -1590,6 +1795,97 @@ class SubscriptionService {
       session: this.buildSessionResponse(approved.email, role),
       previousDeviceTerminated: hadPreviousActiveSession,
     };
+  }
+
+  // Admin Set or Reset Subscriber Password (strictly stored as salted scrypt hash in Firestore + SQLite cache)
+  public async setSubscriberPasswordByAdmin(params: {
+    actorEmail: string;
+    approvedId: string;
+    password: string;
+    ipAddress?: string;
+  }): Promise<ApprovedEmailRecord> {
+    const rawPassword = typeof params.password === 'string' ? params.password : '';
+    if (rawPassword.trim().length < 6) {
+      const err: any = new Error('Password must be at least 6 characters long.');
+      err.statusCode = 400;
+      err.errorCode = 'WEAK_PASSWORD';
+      throw err;
+    }
+    if (rawPassword.length > 128) {
+      const err: any = new Error('Password must be 128 characters or fewer.');
+      err.statusCode = 400;
+      err.errorCode = 'PASSWORD_TOO_LONG';
+      throw err;
+    }
+
+    const db = getDb();
+    const targetId = String(params.approvedId || '').trim();
+    const row = db
+      .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
+      .get(targetId) as any;
+
+    if (!row) {
+      const err: any = new Error('Subscriber record not found.');
+      err.statusCode = 404;
+      err.errorCode = 'SUBSCRIBER_NOT_FOUND';
+      throw err;
+    }
+
+    if (normalizeEmail(row.email) === DEFAULT_ADMIN_EMAIL || this.isAdminEmail(row.email)) {
+      const err: any = new Error(
+        'Admin credentials cannot be modified through subscriber password management.'
+      );
+      err.statusCode = 403;
+      err.errorCode = 'ADMIN_PROTECTED';
+      throw err;
+    }
+
+    const nowIso = new Date().toISOString();
+    const passwordHash = hashSubscriberPassword(rawPassword);
+
+    // Persist hash directly to Firestore first so Firestore remains authoritative
+    const docPayload = this.buildFirestoreSubscriberDoc(row.id);
+    if (docPayload) {
+      await upsertSubscriberInFirestore({
+        ...docPayload,
+        passwordHash,
+        passwordUpdatedAt: nowIso,
+        updatedAt: nowIso,
+      });
+    } else {
+      await setSubscriberPasswordHashInFirestore({
+        id: row.id,
+        passwordHash,
+        passwordUpdatedAt: nowIso,
+      });
+    }
+
+    db.prepare(
+      `UPDATE Approved_Emails
+       SET password_hash = ?,
+           password_updated_at = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(passwordHash, nowIso, nowIso, row.id);
+
+    this.logAudit({
+      actorEmail: params.actorEmail,
+      actorRole: 'ADMIN',
+      action: 'ADMIN_SET_SUBSCRIBER_PASSWORD',
+      targetEmail: row.email,
+      entityType: 'Approved_Emails',
+      entityId: row.id,
+      details: {
+        mobileNumber: row.mobile_number || null,
+        passwordUpdatedAt: nowIso,
+      },
+      ipAddress: params.ipAddress,
+    });
+
+    const updated = db
+      .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
+      .get(row.id) as any;
+    return this.mapApprovedRow(updated);
   }
 
   // Admin Passcode Login (Role-based access for Admin_Users)
@@ -6872,6 +7168,8 @@ class SubscriptionService {
       notes: approved.notes || null,
       amountPaid: Number(latestSub?.amount_paid || 0),
       transactionId: latestSub?.transaction_id || null,
+      ...(row.password_hash ? { passwordHash: String(row.password_hash) } : {}),
+      ...(row.password_updated_at ? { passwordUpdatedAt: String(row.password_updated_at) } : {}),
       createdAt: approved.createdAt,
       updatedAt: approved.updatedAt || new Date().toISOString(),
     };
@@ -6975,8 +7273,8 @@ class SubscriptionService {
 
       db.prepare(
         `INSERT INTO Approved_Emails
-         (id, email, mobile_number, full_name, status, is_active, approved_at, added_by, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, email, mobile_number, full_name, status, is_active, approved_at, added_by, notes, password_hash, password_updated_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            email = excluded.email,
            mobile_number = excluded.mobile_number,
@@ -6986,6 +7284,8 @@ class SubscriptionService {
            approved_at = excluded.approved_at,
            added_by = excluded.added_by,
            notes = excluded.notes,
+           password_hash = excluded.password_hash,
+           password_updated_at = excluded.password_updated_at,
            updated_at = excluded.updated_at`
       ).run(
         sub.id,
@@ -6997,6 +7297,8 @@ class SubscriptionService {
         sub.approvedAt || null,
         sub.addedBy || 'admin',
         sub.notes || null,
+        sub.passwordHash || null,
+        sub.passwordUpdatedAt || null,
         sub.createdAt || nowIso,
         sub.updatedAt || nowIso
       );

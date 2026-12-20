@@ -35,6 +35,7 @@ import {
   Eye,
   EyeOff,
   HelpCircle,
+  User,
 } from 'lucide-react';
 
 interface SubscriberAccessGateProps {
@@ -98,11 +99,46 @@ function validateIndianMobileClient(raw: string): {
 }
 
 function stripCountryPrefixForInput(raw: string): string {
-  const digits = raw.replace(/\D/g, '');
+  const trimmed = raw.trim();
+  if (trimmed.includes('@')) return trimmed;
+  const digits = trimmed.replace(/\D/g, '');
   if (digits.length === 12 && digits.startsWith('91')) {
     return digits.slice(2);
   }
-  return digits.slice(-10) || raw;
+  return digits.slice(-10) || trimmed;
+}
+
+function validateLoginIdentifierClient(raw: string): {
+  valid: boolean;
+  mode?: 'EMAIL' | 'MOBILE';
+  normalized?: string;
+  error?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      error: 'Please enter your registered Email or 10-digit Mobile Number.',
+    };
+  }
+  if (trimmed.includes('@')) {
+    const cleanEmail = trimmed.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return {
+        valid: false,
+        error: 'Please enter a valid registered Email or 10-digit Mobile Number.',
+      };
+    }
+    return { valid: true, mode: 'EMAIL', normalized: cleanEmail };
+  }
+  const mobileValidation = validateIndianMobileClient(trimmed);
+  if (!mobileValidation.valid || !mobileValidation.normalized) {
+    return {
+      valid: false,
+      error: 'Please enter a valid registered Email or 10-digit Mobile Number.',
+    };
+  }
+  return { valid: true, mode: 'MOBILE', normalized: mobileValidation.normalized };
 }
 
 function getInitialSubscriberView(): 'LOGIN' | 'REQUEST' {
@@ -417,17 +453,25 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
     };
   }, [checkedMobile, fetchMobileStatus, onAccountDisabled, t]);
 
-  const attemptMobileLogin = async (targetMobileInput?: string) => {
-    const raw = (targetMobileInput ?? mobileNumber).trim();
-    const validation = validateIndianMobileClient(raw);
-    if (!validation.valid) {
-      setErrorMsg(validation.error || 'Please enter a valid 10-digit registered mobile number.');
+  const attemptMobileLogin = async (targetIdentifierInput?: string) => {
+    const raw = (targetIdentifierInput ?? mobileNumber).trim();
+    const idValidation = validateLoginIdentifierClient(raw);
+    if (!idValidation.valid || !idValidation.normalized) {
+      setErrorMsg(
+        idValidation.error || 'Please enter a valid registered Email or 10-digit Mobile Number.'
+      );
+      return;
+    }
+
+    if (!subscriberPassword.trim()) {
+      setErrorMsg('Please enter a valid password.');
       return;
     }
 
     setBusy(true);
     setErrorMsg(null);
     setInfoMsg(null);
+    setRequestConfirmedMsg(null);
     try {
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
@@ -438,8 +482,10 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
           'X-Device-Id': deviceId,
         },
         body: JSON.stringify({
-          mobileNumber: raw,
-          password: subscriberPassword.trim() || undefined,
+          identifier: idValidation.normalized,
+          email: idValidation.mode === 'EMAIL' ? idValidation.normalized : undefined,
+          mobileNumber: idValidation.mode === 'MOBILE' ? idValidation.normalized : undefined,
+          password: subscriberPassword,
           fullName: fullName.trim() || undefined,
           inviteCode: inviteContext?.code || undefined,
           deviceId,
@@ -452,7 +498,7 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
       if (res.ok && data.success && data.token && data.session) {
         const sess = data.session as SubscriptionSessionResponse;
         if (sess.role === 'ADMIN' || sess.accessLevel !== 'ACTIVE_FULL') {
-          setErrorMsg('Please sign in with an approved subscriber mobile number.');
+          setErrorMsg('Please sign in with an approved subscriber account.');
           return;
         }
         writeStorageItem('local', REMEMBER_SUBSCRIBER_PREF_KEY, rememberSubscriber ? '1' : '0');
@@ -476,15 +522,33 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
         return;
       }
 
-      const resolvedNum = data.mobileNumber || validation.normalized || raw;
-      setCheckedMobile(resolvedNum);
-      writeStorageItem('session', WATCHED_MOBILE_STORAGE_KEY, resolvedNum);
+      // Strictly display credential / password errors without falling through to passwordless status checks
+      if (
+        res.status === 401 ||
+        data.errorCode === 'PASSWORD_REQUIRED' ||
+        data.errorCode === 'PASSWORD_NOT_SET' ||
+        data.errorCode === 'INVALID_CREDENTIALS' ||
+        data.errorCode === 'IDENTIFIER_REQUIRED' ||
+        data.errorCode === 'INVALID_IDENTIFIER' ||
+        data.errorCode === 'ADMIN_USE_DEDICATED_LOGIN'
+      ) {
+        setErrorMsg(data.error || 'Invalid credentials.');
+        return;
+      }
 
-      try {
-        const statusData = await fetchMobileStatus(resolvedNum);
-        setLiveStatus(statusData);
-      } catch {
-        // Ignore if status query fails
+      const resolvedNum =
+        data.mobileNumber ||
+        (idValidation.mode === 'MOBILE' ? idValidation.normalized : undefined);
+
+      if (resolvedNum) {
+        setCheckedMobile(resolvedNum);
+        writeStorageItem('session', WATCHED_MOBILE_STORAGE_KEY, resolvedNum);
+        try {
+          const statusData = await fetchMobileStatus(resolvedNum);
+          setLiveStatus(statusData);
+        } catch {
+          // Ignore if status query fails
+        }
       }
 
       if (data.errorCode === 'PENDING_APPROVAL') {
@@ -518,11 +582,7 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
           data.error || 'Your subscription request was rejected. Please contact support.'
         );
       } else {
-        setErrorMsg(
-          language !== 'en'
-            ? t.accessGate.notApprovedMsg
-            : data.error || t.accessGate.notApprovedMsg
-        );
+        setErrorMsg(data.error || 'Invalid credentials.');
       }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to verify subscriber access. Please try again.');
@@ -577,7 +637,11 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
       }
 
       if (data.errorCode === 'SUBSCRIPTION_ALREADY_ACTIVE') {
-        await attemptMobileLogin(validation.normalized);
+        setActiveView('LOGIN');
+        setErrorMsg(null);
+        setInfoMsg(
+          'Your subscription is already active. Please sign in below with your registered Email/Mobile and Password.'
+        );
         return;
       }
 
@@ -616,7 +680,7 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
         }),
       });
     } catch {
-      // Proceed to dashboard sign-in even if ack retry needed
+      // Proceed even if ack retry needed
     } finally {
       writeStorageItem('session', WATCHED_MOBILE_STORAGE_KEY, '');
       setApprovalPopupData(null);
@@ -627,7 +691,11 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
       onAuthenticated({ ...cachedSession, pendingApprovalPopup: null });
       return;
     }
-    await attemptMobileLogin(targetMobile);
+    setActiveView('LOGIN');
+    setErrorMsg(null);
+    setInfoMsg(
+      'Your subscription is approved and active. Please enter your registered Email/Mobile and Password below to sign in.'
+    );
   };
 
   const handleManualStatusRefresh = async () => {
@@ -643,7 +711,10 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
         if (statusData.approvalPopup) {
           setApprovalPopupData(statusData.approvalPopup);
         } else {
-          await attemptMobileLogin(target);
+          setActiveView('LOGIN');
+          setInfoMsg(
+            'Your subscription is active. Please sign in below with your registered Email/Mobile and Password.'
+          );
         }
       } else if (statusData.pendingRequest) {
         setInfoMsg(null);
@@ -770,7 +841,7 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-400 mt-1">
                   {activeView === 'LOGIN'
-                    ? 'Sign in with your registered mobile number to access your trading dashboard.'
+                    ? 'Sign in with your registered email or mobile number and password to access your trading dashboard.'
                     : 'Choose a subscription plan and submit your mobile number for activation.'}
                 </p>
               </div>
@@ -838,43 +909,43 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
               {/* VIEW 1: SUBSCRIBER LOGIN */}
               {activeView === 'LOGIN' ? (
                 <form onSubmit={handleSubscriberSubmit} className="space-y-4" noValidate>
-                  {/* Registered Mobile Number */}
+                  {/* Registered Email or Mobile Number */}
                   <div>
                     <label
                       htmlFor="subscriber-mobile"
                       className="block text-xs font-semibold text-slate-300 mb-1.5"
                     >
-                      Registered Mobile Number
+                      Registered Email or Mobile Number <span className="text-rose-400">*</span>
                     </label>
-                    <div className="flex items-stretch rounded-xl border border-slate-700/90 bg-[#070D1A] focus-within:border-orange-500 focus-within:ring-2 focus-within:ring-orange-500/20 transition-all overflow-hidden">
-                      <span className="inline-flex items-center px-3.5 bg-[#0F182B] border-r border-slate-800 text-sm font-mono font-semibold text-slate-200 tabular-nums select-none">
-                        +91
-                      </span>
+                    <div className="relative flex items-center rounded-xl border border-slate-700/90 bg-[#070D1A] focus-within:border-orange-500 focus-within:ring-2 focus-within:ring-orange-500/20 transition-all">
+                      <User
+                        size={16}
+                        className="text-slate-400 ml-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
                       <input
                         id="subscriber-mobile"
-                        type="tel"
-                        inputMode="numeric"
-                        autoComplete="tel-national"
-                        maxLength={14}
+                        type="text"
+                        autoComplete="username"
                         value={mobileNumber}
                         onChange={(e) => {
-                          setMobileNumber(e.target.value.replace(/[^\d\s+-]/g, ''));
+                          setMobileNumber(e.target.value);
                           if (errorMsg) setErrorMsg(null);
                         }}
-                        placeholder="Enter 10-digit mobile number"
-                        className="w-full min-h-[46px] px-3.5 text-sm font-mono text-white placeholder:text-slate-500 placeholder:font-sans tabular-nums focus:outline-none bg-transparent"
+                        placeholder="Enter registered email or 10-digit mobile"
+                        className="w-full min-h-[46px] px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none bg-transparent"
                         required
                       />
                     </div>
                   </div>
 
-                  {/* Password with Show/Hide */}
+                  {/* Required Password with Show/Hide */}
                   <div>
                     <label
                       htmlFor="subscriber-password"
                       className="block text-xs font-semibold text-slate-300 mb-1.5"
                     >
-                      Password
+                      Password <span className="text-rose-400">*</span>
                     </label>
                     <div className="relative flex items-center rounded-xl border border-slate-700/90 bg-[#070D1A] focus-within:border-orange-500 focus-within:ring-2 focus-within:ring-orange-500/20 transition-all">
                       <Lock
@@ -893,6 +964,7 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
                         }}
                         placeholder="Enter your password"
                         className="w-full min-h-[46px] px-3 pr-11 text-sm text-white placeholder:text-slate-500 focus:outline-none bg-transparent"
+                        required
                       />
                       <button
                         type="button"
@@ -936,9 +1008,9 @@ export const SubscriberAccessGate: React.FC<SubscriberAccessGateProps> = ({
                       <HelpCircle size={15} className="text-orange-400 shrink-0 mt-0.5" />
                       <div>
                         <span className="font-semibold text-white">Password Help:</span>{' '}
-                        Subscriber access is verified using your registered mobile number and active
-                        subscription. Please contact Profit Bull support if you need help restoring
-                        account access.
+                        Subscriber login strictly requires your registered Email or Mobile Number
+                        and your account Password. Please contact the Profit Bull Administrator to
+                        set or reset your password.
                       </div>
                     </div>
                   )}

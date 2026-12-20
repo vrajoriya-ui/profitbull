@@ -4,14 +4,18 @@ import {
   CircleUser,
   ClipboardCheck,
   CreditCard,
+  Eye,
+  EyeOff,
   Globe2,
   History,
+  KeyRound,
   LogOut,
   Plus,
   Search,
   Target,
   UserCheck,
   UserX,
+  X,
   XCircle,
 } from 'lucide-react';
 import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
@@ -61,7 +65,79 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   const [newName, setNewName] = useState('');
   const [newMobile, setNewMobile] = useState('');
   const [newPlan, setNewPlan] = useState<SubscriptionPlanCode>('MONTHLY');
+  const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [addingSub, setAddingSub] = useState(false);
+
+  // Admin Set / Reset Subscriber Password Modal state
+  const [passwordModalTarget, setPasswordModalTarget] = useState<ApprovedEmailRecord | null>(null);
+  const [modalPassword, setModalPassword] = useState('');
+  const [modalPasswordConfirm, setModalPasswordConfirm] = useState('');
+  const [showModalPassword, setShowModalPassword] = useState(false);
+  const [passwordModalError, setPasswordModalError] = useState<string | null>(null);
+  const [savingPassword, setSavingPassword] = useState(false);
+
+  const openPasswordModal = (rec: ApprovedEmailRecord) => {
+    setPasswordModalTarget(rec);
+    setModalPassword('');
+    setModalPasswordConfirm('');
+    setShowModalPassword(false);
+    setPasswordModalError(null);
+  };
+
+  const closePasswordModal = () => {
+    if (savingPassword) return;
+    setPasswordModalTarget(null);
+    setModalPassword('');
+    setModalPasswordConfirm('');
+    setPasswordModalError(null);
+  };
+
+  const handleSaveSubscriberPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passwordModalTarget) return;
+    if (modalPassword.trim().length < 6) {
+      setPasswordModalError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (modalPassword !== modalPasswordConfirm) {
+      setPasswordModalError('Passwords do not match.');
+      return;
+    }
+
+    setSavingPassword(true);
+    setPasswordModalError(null);
+    try {
+      const res = await authFetch(
+        `/api/admin/subscribers/${encodeURIComponent(passwordModalTarget.id)}/password`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: modalPassword }),
+        }
+      );
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Could not save subscriber password.');
+      }
+      if (json.dashboard) onDataUpdated(json.dashboard);
+      const label =
+        passwordModalTarget.fullName ||
+        passwordModalTarget.mobileNumber ||
+        passwordModalTarget.email;
+      onNotify(
+        'success',
+        `${passwordModalTarget.hasPassword ? 'Reset' : 'Set'} password for ${label}. Saved securely to Firestore.`
+      );
+      setPasswordModalTarget(null);
+      setModalPassword('');
+      setModalPasswordConfirm('');
+    } catch (err: any) {
+      setPasswordModalError(err?.message || 'Failed to update subscriber password.');
+    } finally {
+      setSavingPassword(false);
+    }
+  };
 
   // Profit Lock & Dynamic TSL Override / Global Defaults Modal state
   const [profitLockModalOpen, setProfitLockModalOpen] = useState(false);
@@ -127,6 +203,10 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
       onNotify('error', 'Enter a valid 10-digit mobile number.');
       return;
     }
+    if (newPassword.trim().length > 0 && newPassword.trim().length < 6) {
+      onNotify('error', 'Initial password must be at least 6 characters long.');
+      return;
+    }
     setAddingSub(true);
     try {
       const res = await authFetch('/api/admin/approved-emails', {
@@ -138,15 +218,24 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
           status: 'APPROVED',
           isActive: true,
           planCode: newPlan,
+          password: newPassword.trim().length > 0 ? newPassword : undefined,
         }),
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) throw new Error(json?.error || 'Could not add subscriber.');
       if (json.dashboard) onDataUpdated(json.dashboard);
+      const hadInitialPassword = newPassword.trim().length > 0;
       setNewName('');
       setNewMobile('');
+      setNewPassword('');
+      setShowNewPassword(false);
       setShowAddForm(false);
-      onNotify('success', `Subscriber added and assigned ${newPlan === 'QUARTERLY' ? '3-Month' : '1-Month'} plan.`);
+      onNotify(
+        'success',
+        `Subscriber added and assigned ${newPlan === 'QUARTERLY' ? '3-Month' : '1-Month'} plan${
+          hadInitialPassword ? ' with password configured.' : '.'
+        }`
+      );
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to add subscriber.');
     } finally {
@@ -388,7 +477,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
           {showAddForm && (
             <form
               onSubmit={handleAddSubscriber}
-              className="px-5 py-4 bg-[#0F182B]/40 border-b border-slate-800/90 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+              className="px-5 py-4 bg-[#0F182B]/40 border-b border-slate-800/90 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
             >
               <div>
                 <label className="block text-[11px] font-medium text-slate-300 mb-1">Subscriber Name</label>
@@ -421,6 +510,29 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                   <option value="MONTHLY">1-Month Plan</option>
                   <option value="QUARTERLY">3-Month Plan</option>
                 </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Initial Password (Min 6 chars)
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewPassword ? 'text' : 'password'}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Set login password"
+                    autoComplete="new-password"
+                    className="w-full h-9 pl-3 pr-8 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((v) => !v)}
+                    aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showNewPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -525,6 +637,13 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                               <span>Online</span>
                             </div>
                           )}
+                          <div
+                            className={`text-[10px] font-medium mt-0.5 ${
+                              rec.hasPassword ? 'text-slate-400' : 'text-amber-400'
+                            }`}
+                          >
+                            {rec.hasPassword ? 'Password Set' : 'No Password'}
+                          </div>
                         </td>
                         <td className="py-3 px-4">
                           {sub ? (
@@ -560,6 +679,23 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openPasswordModal(rec)}
+                              title={
+                                rec.hasPassword
+                                  ? 'Reset subscriber login password'
+                                  : 'Set subscriber login password'
+                              }
+                              className={`px-2.5 py-1 rounded border font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                rec.hasPassword
+                                  ? 'border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300'
+                                  : 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
+                              }`}
+                            >
+                              <KeyRound size={12} />
+                              <span>{rec.hasPassword ? 'Reset Password' : 'Set Password'}</span>
+                            </button>
                             <button
                               type="button"
                               onClick={() =>
@@ -629,6 +765,119 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
           onClose={() => setProfitLockModalOpen(false)}
           onNotify={onNotify}
         />
+
+        {passwordModalTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div className="w-full max-w-md bg-[#0B1221] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden">
+              <div className="px-5 py-4 bg-[#0F182B] border-b border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <IconBadge icon={KeyRound} tone="orange" size="sm" />
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-white">
+                      {passwordModalTarget.hasPassword
+                        ? 'Reset Subscriber Password'
+                        : 'Set Subscriber Password'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 font-mono">
+                      {passwordModalTarget.fullName
+                        ? `${passwordModalTarget.fullName} · `
+                        : ''}
+                      {passwordModalTarget.mobileNumber || passwordModalTarget.email}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePasswordModal}
+                  aria-label="Close modal"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <form onSubmit={handleSaveSubscriberPassword} className="p-5 space-y-4">
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Passwords are stored securely as salted cryptographic hashes in Firestore. The
+                  subscriber must enter this password along with their registered Email or Mobile
+                  Number to log in.
+                </p>
+
+                {passwordModalError && (
+                  <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
+                    {passwordModalError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    New Password <span className="text-rose-400">*</span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showModalPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={modalPassword}
+                      onChange={(e) => {
+                        setModalPassword(e.target.value);
+                        if (passwordModalError) setPasswordModalError(null);
+                      }}
+                      placeholder="Minimum 6 characters"
+                      className="w-full h-10 pl-3 pr-10 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModalPassword((v) => !v)}
+                      aria-label={showModalPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      {showModalPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Confirm Password <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type={showModalPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={modalPasswordConfirm}
+                    onChange={(e) => {
+                      setModalPasswordConfirm(e.target.value);
+                      if (passwordModalError) setPasswordModalError(null);
+                    }}
+                    placeholder="Re-enter password"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={closePasswordModal}
+                    disabled={savingPassword}
+                    className="h-9 px-4 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPassword}
+                    className="h-9 px-4 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <KeyRound size={13} />
+                    <span>{savingPassword ? 'Saving...' : 'Save Password'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -757,29 +1006,177 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                     <th className="py-2 px-4">Plan</th>
                     <th className="py-2 px-4">Decision</th>
                     <th className="py-2 px-4">Validity</th>
+                    <th className="py-2 px-4 text-right">Password</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {historyRequests.slice(0, 15).map((req) => (
-                    <tr key={req.id} className="hover:bg-[#0F182B]/50 transition-colors">
-                      <td className="py-2.5 px-4 font-mono text-white">{req.mobileNumber}</td>
-                      <td className="py-2.5 px-4 text-slate-300">{req.selectedPlanName || '—'}</td>
-                      <td className="py-2.5 px-4">
-                        <span
-                          className={`font-semibold ${
-                            req.status === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {req.status}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono text-slate-400">
-                        {req.expiryDate ? `Until ${formatDateShort(req.expiryDate)}` : '—'}
-                      </td>
-                    </tr>
-                  ))}
+                  {historyRequests.slice(0, 15).map((req) => {
+                    const matchedApproved =
+                      req.status === 'APPROVED'
+                        ? (data?.approvedEmails || []).find(
+                            (rec) =>
+                              (rec.mobileNumber &&
+                                req.mobileNumber &&
+                                rec.mobileNumber.replace(/\D/g, '').slice(-10) ===
+                                  req.mobileNumber.replace(/\D/g, '').slice(-10)) ||
+                              (req.email &&
+                                rec.email.toLowerCase() === req.email.toLowerCase())
+                          ) || null
+                        : null;
+                    return (
+                      <tr key={req.id} className="hover:bg-[#0F182B]/50 transition-colors">
+                        <td className="py-2.5 px-4 font-mono text-white">{req.mobileNumber}</td>
+                        <td className="py-2.5 px-4 text-slate-300">{req.selectedPlanName || '—'}</td>
+                        <td className="py-2.5 px-4">
+                          <span
+                            className={`font-semibold ${
+                              req.status === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {req.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-slate-400">
+                          {req.expiryDate ? `Until ${formatDateShort(req.expiryDate)}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          {matchedApproved ? (
+                            <button
+                              type="button"
+                              onClick={() => openPasswordModal(matchedApproved)}
+                              className={`px-2.5 py-1 rounded border font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                matchedApproved.hasPassword
+                                  ? 'border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300'
+                                  : 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
+                              }`}
+                            >
+                              <KeyRound size={12} />
+                              <span>
+                                {matchedApproved.hasPassword ? 'Reset Password' : 'Set Password'}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-600">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {passwordModalTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div className="w-full max-w-md bg-[#0B1221] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden">
+              <div className="px-5 py-4 bg-[#0F182B] border-b border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <IconBadge icon={KeyRound} tone="orange" size="sm" />
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-white">
+                      {passwordModalTarget.hasPassword
+                        ? 'Reset Subscriber Password'
+                        : 'Set Subscriber Password'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 font-mono">
+                      {passwordModalTarget.fullName
+                        ? `${passwordModalTarget.fullName} · `
+                        : ''}
+                      {passwordModalTarget.mobileNumber || passwordModalTarget.email}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePasswordModal}
+                  aria-label="Close modal"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <form onSubmit={handleSaveSubscriberPassword} className="p-5 space-y-4">
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Passwords are stored securely as salted cryptographic hashes in Firestore. The
+                  subscriber must enter this password along with their registered Email or Mobile
+                  Number to log in.
+                </p>
+
+                {passwordModalError && (
+                  <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
+                    {passwordModalError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    New Password <span className="text-rose-400">*</span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showModalPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={modalPassword}
+                      onChange={(e) => {
+                        setModalPassword(e.target.value);
+                        if (passwordModalError) setPasswordModalError(null);
+                      }}
+                      placeholder="Minimum 6 characters"
+                      className="w-full h-10 pl-3 pr-10 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModalPassword((v) => !v)}
+                      aria-label={showModalPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      {showModalPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Confirm Password <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type={showModalPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={modalPasswordConfirm}
+                    onChange={(e) => {
+                      setModalPasswordConfirm(e.target.value);
+                      if (passwordModalError) setPasswordModalError(null);
+                    }}
+                    placeholder="Re-enter password"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={closePasswordModal}
+                    disabled={savingPassword}
+                    className="h-9 px-4 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPassword}
+                    className="h-9 px-4 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <KeyRound size={13} />
+                    <span>{savingPassword ? 'Saving...' : 'Save Password'}</span>
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         )}

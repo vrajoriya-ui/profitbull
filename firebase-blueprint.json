@@ -200,6 +200,8 @@
         "proxy_enabled": { "type": "boolean" },
         "proxy_verified_ip": { "type": "string", "maxLength": 64 },
         "proxy_updated_at": { "type": "string", "format": "date-time" },
+        "passwordHash": { "type": "string", "maxLength": 512, "description": "Server-only scrypt password hash for mandatory subscriber login; never returned to frontend" },
+        "passwordUpdatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "firestoreUpdatedAt": { "type": "string", "format": "date-time" }

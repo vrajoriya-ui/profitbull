@@ -652,10 +652,30 @@ async function startServer() {
     req.on('close', closeStream);
   });
 
-  // Direct Admin-controlled single-device subscriber login via registered mobile number (no OTP)
+  // Strict Admin-controlled single-device subscriber login (registered Email or Mobile + mandatory Password)
   app.post('/api/auth/mobile-login', authRateLimiter, async (req, res) => {
     try {
-      const { mobileNumber, identifier, fullName, inviteCode, deviceId, deviceLabel, preferredLanguage } = req.body || {};
+      const {
+        email,
+        mobileNumber,
+        identifier,
+        password,
+        fullName,
+        inviteCode,
+        deviceId,
+        deviceLabel,
+        preferredLanguage,
+      } = req.body || {};
+
+      // Reject empty password immediately before any lookup or sync (401 Unauthorized)
+      if (typeof password !== 'string' || !password.trim()) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'PASSWORD_REQUIRED',
+          error: 'Please enter a valid password.',
+        });
+      }
+
       const resolvedDeviceId =
         typeof deviceId === 'string' && deviceId.trim()
           ? deviceId.trim()
@@ -674,9 +694,11 @@ async function startServer() {
         }
       }
 
-      const result = subscriptionService.loginSubscriberByMobile({
-        mobileNumber,
-        identifier,
+      const result = await subscriptionService.loginSubscriberByMobile({
+        email: typeof email === 'string' ? email : undefined,
+        mobileNumber: typeof mobileNumber === 'string' ? mobileNumber : undefined,
+        identifier: typeof identifier === 'string' ? identifier : undefined,
+        password,
         fullName,
         inviteCode,
         deviceId: resolvedDeviceId,
@@ -708,14 +730,20 @@ async function startServer() {
         ...result,
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 403).json({
+      const statusCode =
+        err instanceof FirestorePersistenceError
+          ? err.statusCode
+          : typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : 401;
+      res.status(statusCode).json({
         success: false,
-        errorCode: err?.errorCode || 'MOBILE_ACCESS_DENIED',
+        errorCode: err?.errorCode || (statusCode === 401 ? 'INVALID_CREDENTIALS' : 'MOBILE_ACCESS_DENIED'),
         approvalStatus: err?.approvalStatus,
         isActive: err?.isActive,
         subscriptionStatus: err?.subscriptionStatus,
         mobileNumber: err?.mobileNumber,
-        error: err?.message || UNAUTHORIZED_MOBILE_MSG,
+        error: err?.message || 'Invalid credentials.',
       });
     }
   });
@@ -4030,9 +4058,10 @@ async function startServer() {
         planCode,
         startDate,
         amountPaid,
+        password,
       } = req.body || {};
 
-      const record = subscriptionService.upsertApprovedEmail({
+      let record = subscriptionService.upsertApprovedEmail({
         actorEmail: session.email,
         email,
         mobileNumber,
@@ -4065,6 +4094,16 @@ async function startServer() {
       // Immediately persist subscriber to Firestore `subscribers` and await confirmation
       await subscriptionService.persistSubscriberToFirestoreStrict(record.id, session.email);
 
+      // If Admin supplied an initial password while adding/updating the subscriber, hash & persist it to Firestore
+      if (typeof password === 'string' && password.trim().length > 0) {
+        record = await subscriptionService.setSubscriberPasswordByAdmin({
+          actorEmail: session.email,
+          approvedId: record.id,
+          password,
+          ipAddress: req.ip,
+        });
+      }
+
       res.status(201).json({
         success: true,
         record,
@@ -4072,11 +4111,49 @@ async function startServer() {
         dashboard: subscriptionService.getAdminDashboardData(),
       });
     } catch (err: any) {
-      const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
+      const statusCode =
+        err instanceof FirestorePersistenceError
+          ? err.statusCode
+          : typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : 400;
       res.status(statusCode).json({
         success: false,
         errorCode: err?.errorCode,
         error: err?.message || 'Failed to save subscriber record.',
+      });
+    }
+  });
+
+  // Admin Set or Reset Subscriber Password (stored securely as scrypt hash in Firestore)
+  app.post('/api/admin/subscribers/:id/password', async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const { password } = req.body || {};
+      const record = await subscriptionService.setSubscriberPasswordByAdmin({
+        actorEmail: session.email,
+        approvedId: req.params.id,
+        password: typeof password === 'string' ? password : '',
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        success: true,
+        message: 'Subscriber password updated and saved securely to Firestore.',
+        record,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      const statusCode =
+        err instanceof FirestorePersistenceError
+          ? err.statusCode
+          : typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        success: false,
+        errorCode: err?.errorCode || 'PASSWORD_UPDATE_FAILED',
+        error: err?.message || 'Failed to update subscriber password.',
       });
     }
   });

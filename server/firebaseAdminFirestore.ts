@@ -141,6 +141,8 @@ export interface FirestoreSubscriberDoc {
   notes: string | null;
   amountPaid: number;
   transactionId: string | null;
+  passwordHash?: string | null;
+  passwordUpdatedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -694,6 +696,11 @@ export async function listSubscribersFromFirestore(): Promise<FirestoreSubscribe
         notes: d.notes ? String(d.notes) : null,
         amountPaid: Number.isFinite(Number(d.amountPaid)) ? Number(d.amountPaid) : 0,
         transactionId: d.transactionId ? String(d.transactionId) : null,
+        passwordHash:
+          typeof d.passwordHash === 'string' && d.passwordHash.trim()
+            ? d.passwordHash.trim()
+            : null,
+        passwordUpdatedAt: toIsoString(d.passwordUpdatedAt, null),
         createdAt: toIsoString(d.createdAt, nowIso) || nowIso,
         updatedAt: toIsoString(d.updatedAt, nowIso) || nowIso,
       });
@@ -753,15 +760,95 @@ export async function upsertSubscriberInFirestore(
       updatedAt: record.updatedAt || new Date().toISOString(),
     };
 
-    await docRef.set(
-      {
-        ...sanitized,
-        firestoreUpdatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    const firestorePayload: Record<string, unknown> = {
+      ...sanitized,
+      firestoreUpdatedAt: FieldValue.serverTimestamp(),
+    };
+    if (typeof record.passwordHash === 'string' && record.passwordHash.trim()) {
+      firestorePayload.passwordHash = record.passwordHash.trim().slice(0, 512);
+    }
+    if (typeof record.passwordUpdatedAt === 'string' && record.passwordUpdatedAt.trim()) {
+      firestorePayload.passwordUpdatedAt = record.passwordUpdatedAt.trim().slice(0, 64);
+    }
+
+    await docRef.set(firestorePayload, { merge: true });
 
     return sanitized;
+  } catch (err) {
+    throw classifyFirestoreError(err, 'write', path);
+  }
+}
+
+export async function readSubscriberPasswordHashFromFirestore(
+  id: string,
+  email?: string | null
+): Promise<{
+  exists: boolean;
+  docId: string;
+  passwordHash: string | null;
+  passwordUpdatedAt: string | null;
+}> {
+  const docId = sanitizeDocId(id);
+  const path = `${SUBSCRIBERS_COLLECTION}/${docId}`;
+  try {
+    const db = getAdminFirestore();
+    let snap = await db.collection(SUBSCRIBERS_COLLECTION).doc(docId).get();
+    let resolvedDocId = docId;
+
+    if (!snap.exists && email && email.trim()) {
+      const cleanEmail = email.trim().toLowerCase();
+      const querySnap = await db
+        .collection(SUBSCRIBERS_COLLECTION)
+        .where('email', '==', cleanEmail)
+        .limit(1)
+        .get();
+      if (!querySnap.empty) {
+        snap = querySnap.docs[0];
+        resolvedDocId = snap.id;
+      }
+    }
+
+    if (!snap.exists) {
+      return { exists: false, docId: resolvedDocId, passwordHash: null, passwordUpdatedAt: null };
+    }
+
+    const d = (snap.data() || {}) as Record<string, any>;
+    const hash =
+      typeof d.passwordHash === 'string' && d.passwordHash.trim()
+        ? d.passwordHash.trim()
+        : null;
+    return {
+      exists: true,
+      docId: resolvedDocId,
+      passwordHash: hash,
+      passwordUpdatedAt: toIsoString(d.passwordUpdatedAt, null),
+    };
+  } catch (err) {
+    throw classifyFirestoreError(err, 'read', path);
+  }
+}
+
+export async function setSubscriberPasswordHashInFirestore(params: {
+  id: string;
+  passwordHash: string;
+  passwordUpdatedAt: string;
+}): Promise<void> {
+  const docId = sanitizeDocId(params.id);
+  const path = `${SUBSCRIBERS_COLLECTION}/${docId}`;
+  try {
+    const db = getAdminFirestore();
+    await db
+      .collection(SUBSCRIBERS_COLLECTION)
+      .doc(docId)
+      .set(
+        {
+          passwordHash: params.passwordHash.trim().slice(0, 512),
+          passwordUpdatedAt: params.passwordUpdatedAt.trim().slice(0, 64),
+          updatedAt: params.passwordUpdatedAt.trim().slice(0, 64),
+          firestoreUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
   } catch (err) {
     throw classifyFirestoreError(err, 'write', path);
   }

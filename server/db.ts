@@ -41,11 +41,26 @@ export function getDb(): DatabaseSync {
   db.exec('PRAGMA wal_autocheckpoint = 1000;');
 
   runMigrations(db);
+  ensureSubscriberPasswordColumns(db);
   ensurePerformanceIndexes(db);
   seedDefaults(db);
 
   dbInstance = db;
   return db;
+}
+
+function ensureSubscriberPasswordColumns(db: DatabaseSync): void {
+  const alterStatements = [
+    `ALTER TABLE Approved_Emails ADD COLUMN password_hash TEXT;`,
+    `ALTER TABLE Approved_Emails ADD COLUMN password_updated_at TEXT;`,
+  ];
+  for (const stmt of alterStatements) {
+    try {
+      db.exec(stmt);
+    } catch {
+      // Column already exists
+    }
+  }
 }
 
 function ensurePerformanceIndexes(db: DatabaseSync): void {
