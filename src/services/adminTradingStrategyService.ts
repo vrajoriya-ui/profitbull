@@ -8,6 +8,7 @@ import {
 } from 'firebase/firestore';
 import {
   db,
+  FIRESTORE_DATABASE_ID,
   firebaseAuth,
   handleFirestoreError,
   OperationType,
@@ -128,6 +129,8 @@ export async function saveAdminTradingStrategyToFirestore(
   };
 
   try {
+    // Force-refresh Firebase ID token right before writing so email_verified & claims are current
+    await firebaseAuth.currentUser?.getIdToken(true);
     if (existingSnap && existingSnap.exists()) {
       await updateDoc(ref, mutablePayload);
     } else {
@@ -150,9 +153,17 @@ export async function saveAdminTradingStrategyToFirestore(
           : nowIso,
       updated_at: nowIso,
     };
-  } catch (error) {
+  } catch (err: any) {
+    console.error('[admin_config/trading_strategy] Firestore save failed:', {
+      code: err?.code ?? null,
+      message: err?.message ?? String(err),
+      email: firebaseAuth.currentUser?.email ?? null,
+      uid: firebaseAuth.currentUser?.uid ?? null,
+      databaseId: FIRESTORE_DATABASE_ID,
+      path: ADMIN_STRATEGY_PATH,
+    });
     handleFirestoreError(
-      error,
+      err,
       existingSnap && existingSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
       ADMIN_STRATEGY_PATH
     );

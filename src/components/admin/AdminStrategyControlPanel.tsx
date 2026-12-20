@@ -27,6 +27,7 @@ import {
   fetchAdminTradingStrategyFromFirestore,
   saveAdminTradingStrategyToFirestore,
 } from '../../services/adminTradingStrategyService';
+import { FIRESTORE_DATABASE_ID, firebaseAuth } from '../../services/firebaseConfigService';
 import { authFetch, safeJsonResponse } from '../../utils/authClient';
 import { formatDateTimeShort, formatInr, ToggleSwitch } from './AdminConsoleShared';
 
@@ -57,7 +58,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
   }, [onNotify]);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || toast.type === 'error') return;
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
@@ -195,9 +196,33 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
         `Strategy saved to ${ADMIN_STRATEGY_PATH} (${savedDoc.admin_inputs.instrument} · Target ${formatInr(savedDoc.admin_inputs.daily_profit_target)} · ${savedDoc.auto_computed.calculated_lots} lots).`
       );
     } catch (err: any) {
-      const msg =
-        err?.message || 'Failed to save strategy to Firestore. Verify Admin Google sign-in.';
-      showToast('error', msg);
+      let code: string | null = err?.code != null ? String(err.code) : null;
+      let message: string = err?.message || String(err || 'Unknown error');
+      let email: string | null = firebaseAuth.currentUser?.email ?? null;
+      let uid: string | null = firebaseAuth.currentUser?.uid ?? null;
+      let databaseId: string = FIRESTORE_DATABASE_ID;
+      try {
+        const parsed = JSON.parse(message);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.code != null) code = String(parsed.code);
+          if (typeof parsed.error === 'string') message = parsed.error;
+          if (parsed.authInfo?.email !== undefined) email = parsed.authInfo.email;
+          if (parsed.authInfo?.userId !== undefined) uid = parsed.authInfo.userId;
+          if (typeof parsed.databaseId === 'string') databaseId = parsed.databaseId;
+        }
+      } catch {
+        // Non-JSON error message
+      }
+      console.error('[AdminStrategyControlPanel] Save failed:', {
+        code,
+        message,
+        email,
+        uid,
+        databaseId,
+        path: ADMIN_STRATEGY_PATH,
+      });
+      const diag = `Save failed (${code || 'no-code'}): ${message} | email: ${email || 'none'} | uid: ${uid || 'none'} | db: ${databaseId}`;
+      showToast('error', diag);
     } finally {
       setSaving(false);
     }

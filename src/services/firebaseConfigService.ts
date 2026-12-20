@@ -20,8 +20,9 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type { GlobalTradingMode, SystemTradingConfig } from '../types/scanner';
 
 // Initialize Firebase SDK with explicit firestoreDatabaseId
+export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(firebaseApp, FIRESTORE_DATABASE_ID);
 export const firebaseAuth = getAuth(firebaseApp);
 
 export const GLOBAL_SETTINGS_COLLECTION = 'app_config';
@@ -38,9 +39,11 @@ export enum OperationType {
 }
 
 export interface FirestoreErrorInfo {
+  code?: string | null;
   error: string;
   operationType: OperationType;
   path: string | null;
+  databaseId?: string | null;
   authInfo: {
     userId?: string | null;
     email?: string | null;
@@ -59,25 +62,45 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const errCode =
+    typeof error === 'object' && error !== null && 'code' in error && (error as any).code != null
+      ? String((error as any).code)
+      : null;
+  const errMessage = error instanceof Error ? error.message : String(error);
+  const currentUser = firebaseAuth.currentUser;
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    code: errCode,
+    error: errMessage,
     authInfo: {
-      userId: firebaseAuth.currentUser?.uid ?? null,
-      email: firebaseAuth.currentUser?.email ?? null,
-      emailVerified: firebaseAuth.currentUser?.emailVerified ?? null,
-      isAnonymous: firebaseAuth.currentUser?.isAnonymous ?? null,
-      tenantId: firebaseAuth.currentUser?.tenantId ?? null,
+      userId: currentUser?.uid ?? null,
+      email: currentUser?.email ?? null,
+      emailVerified: currentUser?.emailVerified ?? null,
+      isAnonymous: currentUser?.isAnonymous ?? null,
+      tenantId: currentUser?.tenantId ?? null,
       providerInfo:
-        firebaseAuth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
     },
     operationType,
     path,
+    databaseId: FIRESTORE_DATABASE_ID,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('Firestore Error: ', JSON.stringify(errInfo), {
+    code: errCode,
+    message: errMessage,
+    email: currentUser?.email ?? null,
+    uid: currentUser?.uid ?? null,
+    databaseId: FIRESTORE_DATABASE_ID,
+    path,
+    operationType,
+  });
+  const wrapped = new Error(JSON.stringify(errInfo));
+  if (errCode) {
+    (wrapped as any).code = errCode;
+  }
+  throw wrapped;
 }
 
 // Mandatory startup connection probe to detect offline / misconfigured Firestore early
@@ -519,6 +542,8 @@ export async function saveGlobalAdminSettingsToFirestore(
   };
 
   try {
+    // Force-refresh Firebase ID token right before writing so email_verified & claims are current
+    await firebaseAuth.currentUser?.getIdToken(true);
     if (existingSnap && existingSnap.exists()) {
       await updateDoc(ref, mutablePayload);
     } else {

@@ -45,6 +45,8 @@ import {
 } from '../../utils/authClient';
 import {
   fetchGlobalAdminSettingsFromFirestore,
+  FIRESTORE_DATABASE_ID,
+  firebaseAuth,
   getCurrentFirebaseAdminUser,
   saveGlobalAdminSettingsToFirestore,
   signInFirebaseAdminWithGoogle,
@@ -255,24 +257,42 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
   const formatPersistenceError = (err: any): string => {
     const raw = err?.message || String(err || 'Unable to save settings to cloud database.');
+    let code: string | null = err?.code != null ? String(err.code) : null;
+    let message: string = raw;
+    let email: string | null = firebaseAuth.currentUser?.email ?? null;
+    let uid: string | null = firebaseAuth.currentUser?.uid ?? null;
+    let databaseId: string = FIRESTORE_DATABASE_ID;
+    let path: string | null = null;
     try {
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.error === 'string') {
-        if (parsed.error.toLowerCase().includes('permission')) {
-          return 'Firestore permission denied. Please connect your verified Administrator Google account to save global settings.';
-        }
-        return `Cloud database error: ${parsed.error}`;
+      if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string') {
+        code = parsed.code != null ? String(parsed.code) : code;
+        message = parsed.error;
+        if (parsed.authInfo?.email !== undefined) email = parsed.authInfo.email;
+        if (parsed.authInfo?.userId !== undefined) uid = parsed.authInfo.userId;
+        if (typeof parsed.databaseId === 'string') databaseId = parsed.databaseId;
+        if (typeof parsed.path === 'string') path = parsed.path;
+        console.error('[Settings Console] Firestore error:', {
+          code,
+          message,
+          email,
+          uid,
+          databaseId,
+          path,
+        });
+        return `Firestore error (${code || 'no-code'}): ${message} | email: ${email || 'none'} | uid: ${uid || 'none'} | db: ${databaseId}${path ? ` | path: ${path}` : ''}`;
       }
     } catch {
       // Not JSON
     }
     if (raw.includes('auth/popup-closed-by-user') || raw.includes('auth/cancelled-popup-request')) {
-      return 'Google sign-in popup was closed before completing. Please sign in with your verified Administrator Google account to persist settings.';
+      return `Google sign-in popup was closed (${code || 'auth/popup-closed-by-user'}). Please sign in with your verified Administrator Google account.`;
     }
     if (raw.includes('auth/popup-blocked')) {
-      return 'Browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+      return `Browser blocked the Google sign-in popup (${code || 'auth/popup-blocked'}). Please allow popups for this site and try again.`;
     }
-    return raw;
+    console.error('[Settings Console] Save error:', { code, message: raw, email, uid, databaseId });
+    return `Save error (${code || 'no-code'}): ${raw} | email: ${email || 'none'} | uid: ${uid || 'none'} | db: ${databaseId}`;
   };
 
   const handleConnectCloudSync = async () => {
