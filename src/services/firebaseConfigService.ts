@@ -275,6 +275,10 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       data.sensex_scalping && typeof data.sensex_scalping === 'object'
         ? (data.sensex_scalping as Record<string, unknown>)
         : {};
+    const foConfluenceRaw =
+      data.fo_entry_confluence && typeof data.fo_entry_confluence === 'object'
+        ? (data.fo_entry_confluence as Record<string, unknown>)
+        : {};
     const rawLotOverride = data.custom_lot_size_override;
     const parsedLotOverride =
       rawLotOverride === null || rawLotOverride === undefined || Number(rawLotOverride) === 0
@@ -299,6 +303,29 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
         adx_min_threshold: clampNum(sensexRaw.adx_min_threshold, 10, 35, 18),
         volume_multiplier_min: clampNum(sensexRaw.volume_multiplier_min, 1.0, 3.0, 1.2),
         partial_exit_enabled: Boolean(sensexRaw.partial_exit_enabled ?? true),
+      },
+      fo_entry_confluence: {
+        enabled: Boolean(foConfluenceRaw.enabled ?? true),
+        breakout_body_atr_min: clampNum(foConfluenceRaw.breakout_body_atr_min, 0.5, 3.0, 1.3),
+        wick_rejection_min_pct: clampNum(foConfluenceRaw.wick_rejection_min_pct, 20, 70, 40, true),
+        max_extension_atr: clampNum(foConfluenceRaw.max_extension_atr, 0.5, 5.0, 2.0),
+        require_vwap_alignment: Boolean(foConfluenceRaw.require_vwap_alignment ?? true),
+        volume_lookback_candles: clampNum(foConfluenceRaw.volume_lookback_candles, 5, 50, 20, true),
+        volume_surge_multiplier: clampNum(foConfluenceRaw.volume_surge_multiplier, 1.0, 5.0, 1.8),
+        pullback_contraction_max_ratio: clampNum(
+          foConfluenceRaw.pullback_contraction_max_ratio,
+          0.4,
+          1.5,
+          1.0
+        ),
+        adx_min_threshold: clampNum(foConfluenceRaw.adx_min_threshold, 10, 45, 20),
+        require_adx_rising: Boolean(foConfluenceRaw.require_adx_rising ?? true),
+        rsi_ce_min: clampNum(foConfluenceRaw.rsi_ce_min, 45, 68, 58),
+        rsi_ce_max: clampNum(foConfluenceRaw.rsi_ce_max, 62, 85, 72),
+        rsi_pe_min: clampNum(foConfluenceRaw.rsi_pe_min, 15, 40, 28),
+        rsi_pe_max: clampNum(foConfluenceRaw.rsi_pe_max, 32, 55, 42),
+        require_ema9_ema21_alignment: Boolean(foConfluenceRaw.require_ema9_ema21_alignment ?? true),
+        swing_lookback_candles: clampNum(foConfluenceRaw.swing_lookback_candles, 3, 20, 8, true),
       },
       require_candle_close_confirmation: Boolean(data.require_candle_close_confirmation ?? true),
       require_vwap_alignment: Boolean(data.require_vwap_alignment ?? true),
@@ -480,6 +507,29 @@ export async function saveGlobalAdminSettingsToFirestore(
       adx_min_threshold: clampNum(config.sensex_scalping?.adx_min_threshold, 10, 35, 18),
       volume_multiplier_min: clampNum(config.sensex_scalping?.volume_multiplier_min, 1.0, 3.0, 1.2),
       partial_exit_enabled: Boolean(config.sensex_scalping?.partial_exit_enabled ?? true),
+    },
+    fo_entry_confluence: {
+      enabled: Boolean(config.fo_entry_confluence?.enabled ?? true),
+      breakout_body_atr_min: clampNum(config.fo_entry_confluence?.breakout_body_atr_min, 0.5, 3.0, 1.3),
+      wick_rejection_min_pct: clampNum(config.fo_entry_confluence?.wick_rejection_min_pct, 20, 70, 40, true),
+      max_extension_atr: clampNum(config.fo_entry_confluence?.max_extension_atr, 0.5, 5.0, 2.0),
+      require_vwap_alignment: Boolean(config.fo_entry_confluence?.require_vwap_alignment ?? true),
+      volume_lookback_candles: clampNum(config.fo_entry_confluence?.volume_lookback_candles, 5, 50, 20, true),
+      volume_surge_multiplier: clampNum(config.fo_entry_confluence?.volume_surge_multiplier, 1.0, 5.0, 1.8),
+      pullback_contraction_max_ratio: clampNum(
+        config.fo_entry_confluence?.pullback_contraction_max_ratio,
+        0.4,
+        1.5,
+        1.0
+      ),
+      adx_min_threshold: clampNum(config.fo_entry_confluence?.adx_min_threshold, 10, 45, 20),
+      require_adx_rising: Boolean(config.fo_entry_confluence?.require_adx_rising ?? true),
+      rsi_ce_min: clampNum(config.fo_entry_confluence?.rsi_ce_min, 45, 68, 58),
+      rsi_ce_max: clampNum(config.fo_entry_confluence?.rsi_ce_max, 62, 85, 72),
+      rsi_pe_min: clampNum(config.fo_entry_confluence?.rsi_pe_min, 15, 40, 28),
+      rsi_pe_max: clampNum(config.fo_entry_confluence?.rsi_pe_max, 32, 55, 42),
+      require_ema9_ema21_alignment: Boolean(config.fo_entry_confluence?.require_ema9_ema21_alignment ?? true),
+      swing_lookback_candles: clampNum(config.fo_entry_confluence?.swing_lookback_candles, 3, 20, 8, true),
     },
     strike_selection_mode: 'ATM_OR_1_ITM' as const,
     target_delta_min: deltaMin,

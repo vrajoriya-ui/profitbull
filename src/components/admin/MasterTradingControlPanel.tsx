@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   CentralizedConfigReadiness,
+  FoEntryConfluenceConfig,
   GlobalTradingMode,
   GlobalTradingModeStatus,
   PrecisionAlertEntry,
@@ -119,6 +120,25 @@ const DEFAULT_SENSEX_SCALPING: SensexScalpingSettingsConfig = {
   adx_min_threshold: 18,
   volume_multiplier_min: 1.2,
   partial_exit_enabled: true,
+};
+
+const DEFAULT_FO_ENTRY_CONFLUENCE: FoEntryConfluenceConfig = {
+  enabled: true,
+  breakout_body_atr_min: 1.3,
+  wick_rejection_min_pct: 40,
+  max_extension_atr: 2.0,
+  require_vwap_alignment: true,
+  volume_lookback_candles: 20,
+  volume_surge_multiplier: 1.8,
+  pullback_contraction_max_ratio: 1.0,
+  adx_min_threshold: 20,
+  require_adx_rising: true,
+  rsi_ce_min: 58,
+  rsi_ce_max: 72,
+  rsi_pe_min: 28,
+  rsi_pe_max: 42,
+  require_ema9_ema21_alignment: true,
+  swing_lookback_candles: 8,
 };
 
 const STRATEGY_MODULE_ITEMS: Array<{
@@ -353,6 +373,11 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               ...(effectiveConfig.sensex_scalping || {}),
               ...(cloudSnap.config.sensex_scalping || {}),
             },
+            fo_entry_confluence: {
+              ...DEFAULT_FO_ENTRY_CONFLUENCE,
+              ...(effectiveConfig.fo_entry_confluence || {}),
+              ...(cloudSnap.config.fo_entry_confluence || {}),
+            },
             enabled_segments: {
               ...effectiveConfig.enabled_segments,
               ...(cloudSnap.config.enabled_segments || {}),
@@ -386,6 +411,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           sensex_scalping: {
             ...DEFAULT_SENSEX_SCALPING,
             ...(effectiveConfig.sensex_scalping || {}),
+          },
+          fo_entry_confluence: {
+            ...DEFAULT_FO_ENTRY_CONFLUENCE,
+            ...(effectiveConfig.fo_entry_confluence || {}),
           },
         };
 
@@ -553,6 +582,25 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             sensex_scalping: {
               ...DEFAULT_SENSEX_SCALPING,
               ...(prev.sensex_scalping || {}),
+              [key]: value,
+            },
+          }
+        : prev
+    );
+    setLocalSuccess(null);
+  };
+
+  const updateFoEntryConfluence = <K extends keyof FoEntryConfluenceConfig>(
+    key: K,
+    value: FoEntryConfluenceConfig[K]
+  ) => {
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            fo_entry_confluence: {
+              ...DEFAULT_FO_ENTRY_CONFLUENCE,
+              ...(prev.fo_entry_confluence || {}),
               [key]: value,
             },
           }
@@ -1781,6 +1829,285 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </div>
                     </div>
                   )}
+                </div>
+
+                {/* F&O Entry: Price Action, Volume & Momentum (Strict 3-Pillar F&O Options Confluence) */}
+                <div className="rounded-xl bg-[#070D19] border border-emerald-500/30 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                          F&amp;O Entry: Price Action, Volume &amp; Momentum
+                        </h3>
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300">
+                          NIFTY · BANKNIFTY · SENSEX · NSE F&amp;O Only
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        All 3 pillars must confirm on 5m candle close (+ 15m HTF trend bias) before firing an F&amp;O entry.
+                        MCX rules, Trailing SL, Initial SL, Breakeven, Partial Book, Time Exit &amp; Daily Caps remain unchanged. Live reload updates scanner immediately without disturbing open trades.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-300 font-medium">3-Pillar Gate</span>
+                      <ToggleSwitch
+                        checked={draft.fo_entry_confluence?.enabled ?? true}
+                        onChange={(v) => updateFoEntryConfluence('enabled', v)}
+                        label="Enable F&O 3-Pillar Confluence Entry"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Pillar A: Price Action Structure */}
+                  <div className="rounded-lg bg-[#0B1221] border border-slate-800/90 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                        A. Price Action Structure (Breakout / Pullback Rejection &amp; No Chasing)
+                      </span>
+                      <div className="flex items-center gap-2 text-[11px] text-slate-300">
+                        <span>Spot vs VWAP Align</span>
+                        <ToggleSwitch
+                          checked={draft.fo_entry_confluence?.require_vwap_alignment ?? true}
+                          onChange={(v) => updateFoEntryConfluence('require_vwap_alignment', v)}
+                          label="Require Spot vs VWAP Alignment"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Breakout Body Min (×ATR14)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={3.0}
+                          value={draft.fo_entry_confluence?.breakout_body_atr_min ?? 1.3}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'breakout_body_atr_min',
+                              Number(e.target.value || 1.3)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Pullback Wick Rejection Min (%)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={20}
+                          max={70}
+                          value={draft.fo_entry_confluence?.wick_rejection_min_pct ?? 40}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'wick_rejection_min_pct',
+                              Number(e.target.value || 40)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Max Extension vs VWAP/EMA (×ATR)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={5.0}
+                          value={draft.fo_entry_confluence?.max_extension_atr ?? 2.0}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'max_extension_atr',
+                              Number(e.target.value || 2.0)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">5m Swing Lookback (Candles)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={3}
+                          max={20}
+                          value={draft.fo_entry_confluence?.swing_lookback_candles ?? 8}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'swing_lookback_candles',
+                              Number(e.target.value || 8)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Pillar B: Volume Confirmation */}
+                  <div className="rounded-lg bg-[#0B1221] border border-slate-800/90 p-3.5 space-y-3">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                      B. Volume Confirmation (20-Period Avg Surge &amp; Pullback Contraction)
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Volume Surge Multiplier (× Avg)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={1.0}
+                          max={5.0}
+                          value={draft.fo_entry_confluence?.volume_surge_multiplier ?? 1.8}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'volume_surge_multiplier',
+                              Number(e.target.value || 1.8)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Average Volume Lookback (Bars)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={5}
+                          max={50}
+                          value={draft.fo_entry_confluence?.volume_lookback_candles ?? 20}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'volume_lookback_candles',
+                              Number(e.target.value || 20)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">Pullback Contraction Max (× Avg)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.4}
+                          max={1.5}
+                          value={draft.fo_entry_confluence?.pullback_contraction_max_ratio ?? 1.0}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'pullback_contraction_max_ratio',
+                              Number(e.target.value || 1.0)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Pillar C: Momentum Confirmation */}
+                  <div className="rounded-lg bg-[#0B1221] border border-slate-800/90 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-purple-300">
+                        C. Momentum Confirmation (ADX 14 Rising, RSI 14 Zones &amp; 5m EMA 9/21 Slope)
+                      </span>
+                      <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+                        <div className="flex items-center gap-2">
+                          <span>Require ADX Rising</span>
+                          <ToggleSwitch
+                            checked={draft.fo_entry_confluence?.require_adx_rising ?? true}
+                            onChange={(v) => updateFoEntryConfluence('require_adx_rising', v)}
+                            label="Require ADX Rising"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span>5m EMA 9/21 + Slope</span>
+                          <ToggleSwitch
+                            checked={draft.fo_entry_confluence?.require_ema9_ema21_alignment ?? true}
+                            onChange={(v) =>
+                              updateFoEntryConfluence('require_ema9_ema21_alignment', v)
+                            }
+                            label="Require 5m EMA 9/21 & Slope Alignment"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">ADX(14) Min</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={10}
+                          max={45}
+                          value={draft.fo_entry_confluence?.adx_min_threshold ?? 20}
+                          onChange={(e) =>
+                            updateFoEntryConfluence(
+                              'adx_min_threshold',
+                              Number(e.target.value || 20)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-emerald-400">CE RSI Min</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={45}
+                          max={68}
+                          value={draft.fo_entry_confluence?.rsi_ce_min ?? 58}
+                          onChange={(e) =>
+                            updateFoEntryConfluence('rsi_ce_min', Number(e.target.value || 58))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-emerald-400">CE RSI Max (OB Cap)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={62}
+                          max={85}
+                          value={draft.fo_entry_confluence?.rsi_ce_max ?? 72}
+                          onChange={(e) =>
+                            updateFoEntryConfluence('rsi_ce_max', Number(e.target.value || 72))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-rose-400">PE RSI Min (OS Floor)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={15}
+                          max={40}
+                          value={draft.fo_entry_confluence?.rsi_pe_min ?? 28}
+                          onChange={(e) =>
+                            updateFoEntryConfluence('rsi_pe_min', Number(e.target.value || 28))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-rose-400">PE RSI Max</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={32}
+                          max={55}
+                          value={draft.fo_entry_confluence?.rsi_pe_max ?? 42}
+                          onChange={(e) =>
+                            updateFoEntryConfluence('rsi_pe_max', Number(e.target.value || 42))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 text-xs font-mono text-white"
+                        />
+                      </label>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Core 7 Mandatory Rule Gates */}

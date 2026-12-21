@@ -2529,6 +2529,7 @@ export interface PrecisionTradingConfig {
   mcx_last_entry_time_ist: string;
   auto_square_off_time: string;
   expiry_afternoon_strike_mode: '2_STEP_ITM_ONLY' | 'NEXT_WEEK_EXPIRY';
+  fo_entry_confluence?: FoEntryConfluenceConfig;
   updatedBy: string;
   updatedAt: string;
 }
@@ -2586,6 +2587,13 @@ export interface PrecisionIndicatorSnapshot {
   opposingOiUnwinding?: boolean;
   atmIv?: number;
   ivCrushDetected?: boolean;
+  volumeRatio20?: number;
+  avg20Volume?: number;
+  adx14_5m_prev?: number;
+  adxRising?: boolean;
+  extensionAtr?: number;
+  wickRejectionPct?: number;
+  ema9SlopeAligned?: boolean;
 }
 
 export interface PrecisionStrikeCandidate {
@@ -2649,6 +2657,7 @@ export interface PrecisionSignalEvaluation {
   selectedStrike: PrecisionStrikeCandidate | null;
   ruleChecks: PrecisionRuleCheckItem[];
   rejectionReasons: string[];
+  foEntryConfluence?: FoEntryConfluenceEvaluation;
   cooldownActiveUntil: string | null;
   dataSource: string;
   scannedAt: string;
@@ -2804,6 +2813,7 @@ export interface PrecisionDashboardData {
   openPositions: PrecisionTradePosition[];
   closedToday: PrecisionTradePosition[];
   recentAlerts: PrecisionAlertEntry[];
+  foSkippedDiagnostics?: FoSkippedSignalDiagnostic[];
   summary: {
     scannedCount: number;
     qualifiedCount: number;
@@ -2839,10 +2849,81 @@ export interface SensexScalpingSettingsConfig {
   partial_exit_enabled: boolean;
 }
 
+export interface FoEntryConfluenceConfig {
+  enabled: boolean;
+  breakout_body_atr_min: number;
+  wick_rejection_min_pct: number;
+  max_extension_atr: number;
+  require_vwap_alignment: boolean;
+  volume_lookback_candles: number;
+  volume_surge_multiplier: number;
+  pullback_contraction_max_ratio: number;
+  adx_min_threshold: number;
+  require_adx_rising: boolean;
+  rsi_ce_min: number;
+  rsi_ce_max: number;
+  rsi_pe_min: number;
+  rsi_pe_max: number;
+  require_ema9_ema21_alignment: boolean;
+  swing_lookback_candles: number;
+}
+
+export interface FoEntryConfluenceEvaluation {
+  applied: boolean;
+  passed: boolean;
+  direction: 'CE' | 'PE';
+  entrySetupType: 'BREAKOUT' | 'PULLBACK_REJECTION' | 'NONE';
+  priceActionPassed: boolean;
+  volumePassed: boolean;
+  momentumPassed: boolean;
+  bodyAtrRatio: number;
+  wickRejectionPct: number;
+  extensionAtr: number;
+  volumeRatio20: number;
+  avg20Volume: number;
+  pullbackContractingVol: boolean;
+  adx14: number;
+  adx14Prev: number;
+  adxRising: boolean;
+  rsi14: number;
+  ema9: number;
+  ema9Prev: number;
+  ema21: number;
+  emaAligned: boolean;
+  vwapAligned: boolean;
+  summary: string;
+  skippedReasons: string[];
+}
+
+export interface FoSkippedSignalDiagnostic {
+  id: string;
+  timestamp: string;
+  istTime: string;
+  symbol: string;
+  exchange: 'NFO' | 'BFO';
+  direction: 'CE' | 'PE';
+  entrySetupType: 'BREAKOUT' | 'PULLBACK_REJECTION' | 'NONE';
+  failedPillars: Array<'PRICE_ACTION' | 'VOLUME' | 'MOMENTUM' | 'OTHER'>;
+  primaryReason: string;
+  allReasons: string[];
+  metrics: {
+    spotPrice: number;
+    vwap: number;
+    bodyAtrRatio: number;
+    wickRejectionPct: number;
+    extensionAtr: number;
+    volumeRatio20: number;
+    adx14: number;
+    adx14Prev: number;
+    rsi14: number;
+  };
+}
+
 export interface SystemTradingConfig {
   // 0. Centralized Strategy Module Master Switches (Single Source of Truth)
   strategy_modules?: StrategyModulesConfig;
   sensex_scalping?: SensexScalpingSettingsConfig;
+  fo_entry_confluence?: FoEntryConfluenceConfig;
 
   // 1. Entry & Filters
   require_candle_close_confirmation: boolean;

@@ -116,6 +116,62 @@ service cloud.firestore {
         s.partial_exit_enabled is bool;
     }
 
+    function isValidFoEntryConfluence(f) {
+      return f is map &&
+        f.keys().hasAll([
+          'enabled',
+          'breakout_body_atr_min',
+          'wick_rejection_min_pct',
+          'max_extension_atr',
+          'require_vwap_alignment',
+          'volume_lookback_candles',
+          'volume_surge_multiplier',
+          'pullback_contraction_max_ratio',
+          'adx_min_threshold',
+          'require_adx_rising',
+          'rsi_ce_min',
+          'rsi_ce_max',
+          'rsi_pe_min',
+          'rsi_pe_max',
+          'require_ema9_ema21_alignment',
+          'swing_lookback_candles'
+        ]) &&
+        f.keys().hasOnly([
+          'enabled',
+          'breakout_body_atr_min',
+          'wick_rejection_min_pct',
+          'max_extension_atr',
+          'require_vwap_alignment',
+          'volume_lookback_candles',
+          'volume_surge_multiplier',
+          'pullback_contraction_max_ratio',
+          'adx_min_threshold',
+          'require_adx_rising',
+          'rsi_ce_min',
+          'rsi_ce_max',
+          'rsi_pe_min',
+          'rsi_pe_max',
+          'require_ema9_ema21_alignment',
+          'swing_lookback_candles'
+        ]) &&
+        f.enabled is bool &&
+        f.breakout_body_atr_min is number && f.breakout_body_atr_min >= 0.5 && f.breakout_body_atr_min <= 3.0 &&
+        f.wick_rejection_min_pct is number && f.wick_rejection_min_pct >= 20 && f.wick_rejection_min_pct <= 70 &&
+        f.max_extension_atr is number && f.max_extension_atr >= 0.5 && f.max_extension_atr <= 5.0 &&
+        f.require_vwap_alignment is bool &&
+        f.volume_lookback_candles is number && f.volume_lookback_candles >= 5 && f.volume_lookback_candles <= 50 &&
+        f.volume_surge_multiplier is number && f.volume_surge_multiplier >= 1.0 && f.volume_surge_multiplier <= 5.0 &&
+        f.pullback_contraction_max_ratio is number && f.pullback_contraction_max_ratio >= 0.4 && f.pullback_contraction_max_ratio <= 1.5 &&
+        f.adx_min_threshold is number && f.adx_min_threshold >= 10 && f.adx_min_threshold <= 45 &&
+        f.require_adx_rising is bool &&
+        f.rsi_ce_min is number && f.rsi_ce_min >= 45 && f.rsi_ce_min <= 68 &&
+        f.rsi_ce_max is number && f.rsi_ce_max >= 62 && f.rsi_ce_max <= 85 &&
+        f.rsi_pe_min is number && f.rsi_pe_min >= 15 && f.rsi_pe_min <= 40 &&
+        f.rsi_pe_max is number && f.rsi_pe_max >= 32 && f.rsi_pe_max <= 55 &&
+        f.require_ema9_ema21_alignment is bool &&
+        f.swing_lookback_candles is number && f.swing_lookback_candles >= 3 && f.swing_lookback_candles <= 20;
+    }
+
     function requiredConfigKeys() {
       return [
         'configKey',
@@ -215,6 +271,7 @@ service cloud.firestore {
         'enabled_segments',
         'strategy_modules',
         'sensex_scalping',
+        'fo_entry_confluence',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -291,6 +348,7 @@ service cloud.firestore {
         'enabled_segments',
         'strategy_modules',
         'sensex_scalping',
+        'fo_entry_confluence',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -435,6 +493,7 @@ service cloud.firestore {
         data.keys().hasOnly(allowedConfigKeys()) &&
         (!('strategy_modules' in data) || isValidStrategyModules(data.strategy_modules)) &&
         (!('sensex_scalping' in data) || isValidSensexScalping(data.sensex_scalping)) &&
+        (!('fo_entry_confluence' in data) || isValidFoEntryConfluence(data.fo_entry_confluence)) &&
         isValidEntryFilters(data) &&
         isValidMomentumAndWindows(data) &&
         isValidStrikeAndExecution(data) &&

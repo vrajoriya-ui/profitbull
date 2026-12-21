@@ -40,6 +40,11 @@ import {
   applyProfitLockLotReduction,
   evaluateDailyKillSwitchAndProfitSizing,
 } from './tradingSafeguardsRules';
+import {
+  DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
+  recordFoSkippedSignalDiagnostic,
+  sanitizeFoEntryConfluenceConfig,
+} from './foEntryConfluenceRules';
 import type {
   AdminFOMonitorOverview,
   AdminSubscriberFOMonitorRow,
@@ -58,6 +63,7 @@ import type {
   FOSignal,
   FOStrategyConfig,
   FOTradingDashboardData,
+  FoEntryConfluenceConfig,
   MarketApiHealthStatus,
   Nifty50Data,
   ScannerState,
@@ -451,6 +457,23 @@ class FOTradingEngine {
       };
     }
     return cfg;
+  }
+
+  private foEntryConfluenceConfig: FoEntryConfluenceConfig = {
+    ...DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
+  };
+
+  public setFoEntryConfluenceConfig(
+    cfg?: Partial<FoEntryConfluenceConfig> | null
+  ): void {
+    this.foEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+      cfg,
+      this.foEntryConfluenceConfig
+    );
+  }
+
+  public getFoEntryConfluenceConfig(): FoEntryConfluenceConfig {
+    return { ...this.foEntryConfluenceConfig };
   }
 
   public getEffectiveDailyProfitTarget(subscriberId?: string | null): number {
@@ -1603,10 +1626,12 @@ class FOTradingEngine {
           isIndex: true,
         });
 
+        const foCfg = this.foEntryConfluenceConfig;
+        const requiredIndexVolMult = foCfg.enabled ? foCfg.volume_surge_multiplier : 1.5;
         const abnormalSpike = abnormalIntradaySpike || mom.abnormalSingleMinuteSpike;
         const fastPremiumConfirmed = mom.premiumMove1mPct >= 1.0;
         const preferredFastMove = mom.premiumMove1mPct >= 2.0;
-        const volumeConfirmed = mom.volumeSpikeRatio >= 1.5 && optionVolume >= 45_000;
+        const volumeConfirmed = mom.volumeSpikeRatio >= requiredIndexVolMult && optionVolume >= 45_000;
         const oiConfirmed = Boolean(
           directionActive &&
             openInterest >= 100_000 &&
@@ -1857,12 +1882,42 @@ class FOTradingEngine {
           isIndex: false,
         });
 
+        const foCfg = this.foEntryConfluenceConfig;
+        const requiredStockVolMult = foCfg.enabled ? foCfg.volume_surge_multiplier : 1.5;
+        const stockVwap = Number((stock as any).vwap || 0);
+        const stockRsi = Number((stock as any).rsi14 ?? (stock as any).rsi ?? 0);
+        const stockAdx = Number((stock as any).adx14 ?? (stock as any).adx ?? 0);
+        const stockAtr = Number((stock as any).atr14 ?? (stock as any).atr ?? 0);
+
+        const foVwapPass =
+          !foCfg.enabled ||
+          !foCfg.require_vwap_alignment ||
+          stockVwap <= 0 ||
+          (isBullish ? stock.ltp > stockVwap : stock.ltp < stockVwap);
+        const stockExtensionAtr =
+          stockVwap > 0 && stockAtr > 0
+            ? Number((Math.abs(stock.ltp - stockVwap) / stockAtr).toFixed(2))
+            : 0;
+        const foExtensionPass =
+          !foCfg.enabled ||
+          stockExtensionAtr <= 0 ||
+          stockExtensionAtr <= foCfg.max_extension_atr;
+        const foRsiPass =
+          !foCfg.enabled ||
+          stockRsi <= 0 ||
+          (isBullish
+            ? stockRsi >= foCfg.rsi_ce_min && stockRsi <= foCfg.rsi_ce_max
+            : stockRsi >= foCfg.rsi_pe_min && stockRsi <= foCfg.rsi_pe_max);
+        const foAdxPass =
+          !foCfg.enabled || stockAdx <= 0 || stockAdx >= foCfg.adx_min_threshold;
+
         const abnormalSpike =
           absMove > 12.0 || entryPrice <= 0 || stockMom.abnormalSingleMinuteSpike;
         const illiquid = optionVol < 45_000 || optionOi < 100_000 || bidAskSpreadPct > 0.65;
-        const isSidewaysWeak = absMove < 0.8 || !stockMom.trendAgreed;
+        const isSidewaysWeak = absMove < 0.8 || !stockMom.trendAgreed || !foAdxPass;
         const fastPremiumConfirmed = stockMom.premiumMove1mPct >= 1.0;
-        const volumeConfirmed = stockMom.volumeSpikeRatio >= 1.5 && optionVol >= 45_000;
+        const volumeConfirmed =
+          stockMom.volumeSpikeRatio >= requiredStockVolMult && optionVol >= 45_000;
         // STRICT OI rule: reject unreliable/unavailable OI data; require live OI > 100k and OI change > 5%
         const oiConfirmed = Boolean(
           stock.oiQualification !== 'DATA UNAVAILABLE' &&
@@ -1885,6 +1940,51 @@ class FOTradingEngine {
             ? 0
             : Number(Math.min(100, volPts + oiPts + spreadPts + trendPts).toFixed(1));
 
+        const foConfluenceReasons: string[] = [];
+        const failedPillars: Array<'PRICE_ACTION' | 'VOLUME' | 'MOMENTUM' | 'OTHER'> = [];
+        if (foCfg.enabled) {
+          if (!foVwapPass) {
+            failedPillars.push('PRICE_ACTION');
+            foConfluenceReasons.push(
+              `Skipped ${optionType}: Spot ${stock.ltp.toFixed(1)} ${isBullish ? 'below' : 'above'} VWAP ${stockVwap.toFixed(1)}`
+            );
+          }
+          if (!foExtensionPass) {
+            if (!failedPillars.includes('PRICE_ACTION')) failedPillars.push('PRICE_ACTION');
+            foConfluenceReasons.push(
+              `Skipped ${optionType}: Extended ${stockExtensionAtr.toFixed(2)}x ATR > ${foCfg.max_extension_atr.toFixed(1)}x max`
+            );
+          }
+          if (!volumeConfirmed) {
+            failedPillars.push('VOLUME');
+            foConfluenceReasons.push(
+              `Skipped ${optionType}: Volume ${stockMom.volumeSpikeRatio.toFixed(2)}x < ${requiredStockVolMult.toFixed(1)}x required`
+            );
+          }
+          if (!foAdxPass) {
+            failedPillars.push('MOMENTUM');
+            foConfluenceReasons.push(
+              `Skipped ${optionType}: ADX(14) ${stockAdx.toFixed(1)} < ${foCfg.adx_min_threshold} required`
+            );
+          }
+          if (!foRsiPass) {
+            if (!failedPillars.includes('MOMENTUM')) failedPillars.push('MOMENTUM');
+            if (isBullish && stockRsi > foCfg.rsi_ce_max) {
+              foConfluenceReasons.push(
+                `Skipped CE: RSI ${stockRsi.toFixed(1)} overbought (> ${foCfg.rsi_ce_max})`
+              );
+            } else if (!isBullish && stockRsi < foCfg.rsi_pe_min) {
+              foConfluenceReasons.push(
+                `Skipped PE: RSI ${stockRsi.toFixed(1)} oversold (< ${foCfg.rsi_pe_min})`
+              );
+            } else {
+              foConfluenceReasons.push(
+                `Skipped ${optionType}: RSI ${stockRsi.toFixed(1)} outside ${isBullish ? `${foCfg.rsi_ce_min}–${foCfg.rsi_ce_max}` : `${foCfg.rsi_pe_min}–${foCfg.rsi_pe_max}`} zone`
+              );
+            }
+          }
+        }
+
         const qualifiedSignal = Boolean(
           !abnormalSpike &&
             !illiquid &&
@@ -1892,6 +1992,10 @@ class FOTradingEngine {
             breakoutTriggered &&
             fastPremiumConfirmed &&
             volumeConfirmed &&
+            foVwapPass &&
+            foExtensionPass &&
+            foRsiPass &&
+            foAdxPass &&
             oiConfirmed &&
             stockMom.trendAgreed &&
             stockMom.consecutive1mCandles >= 1 &&
@@ -1899,6 +2003,29 @@ class FOTradingEngine {
             liquidityScore >= 40 &&
             rrValidated
         );
+
+        if (foCfg.enabled && breakoutTriggered && !qualifiedSignal && foConfluenceReasons.length > 0) {
+          recordFoSkippedSignalDiagnostic({
+            symbol: stock.symbol,
+            exchange: 'NFO',
+            direction: optionType,
+            entrySetupType: 'BREAKOUT',
+            failedPillars: failedPillars.length > 0 ? failedPillars : ['OTHER'],
+            primaryReason: foConfluenceReasons[0],
+            allReasons: foConfluenceReasons,
+            metrics: {
+              spotPrice: Number(stock.ltp.toFixed(2)),
+              vwap: Number(stockVwap.toFixed(2)),
+              bodyAtrRatio: 0,
+              wickRejectionPct: 0,
+              extensionAtr: stockExtensionAtr,
+              volumeRatio20: stockMom.volumeSpikeRatio,
+              adx14: stockAdx,
+              adx14Prev: stockAdx,
+              rsi14: stockRsi,
+            },
+          });
+        }
 
         const stockRiskCalc = this.calculateRiskBasedLots({
           entryPrice,
@@ -1916,11 +2043,11 @@ class FOTradingEngine {
         if (stockMom.premiumMove1mPct >= 2.0) notes.push(`Fast 1m move +${stockMom.premiumMove1mPct.toFixed(2)}% (≥2%)`);
         else if (fastPremiumConfirmed) notes.push(`1m move +${stockMom.premiumMove1mPct.toFixed(2)}% (≥1%)`);
         else notes.push(`1m move ${stockMom.premiumMove1mPct.toFixed(2)}% (<1% min)`);
-        if (stockMom.volumeSpikeRatio >= 2.0) notes.push(`Volume surge ${stockMom.volumeSpikeRatio.toFixed(2)}x avg`);
-        else if (volumeConfirmed) notes.push(`Volume ${stockMom.volumeSpikeRatio.toFixed(2)}x avg`);
-        else notes.push(`Weak volume (${stockMom.volumeSpikeRatio.toFixed(2)}x)`);
+        if (stockMom.volumeSpikeRatio >= requiredStockVolMult) notes.push(`Volume surge ${stockMom.volumeSpikeRatio.toFixed(2)}x avg`);
+        else notes.push(`Weak volume (${stockMom.volumeSpikeRatio.toFixed(2)}x < ${requiredStockVolMult.toFixed(1)}x)`);
         if (oiConfirmed && rawOiChange !== null) notes.push(`OI +${rawOiChange.toFixed(1)}% confirmed`);
         else notes.push('OI unconfirmed / unavailable');
+        if (foConfluenceReasons.length > 0) notes.push(foConfluenceReasons[0]);
 
         signals.push({
           signalId: `sig-${stock.symbol}-${strike}-${optionType}-${ist.dateStr}`,
@@ -1949,6 +2076,8 @@ class FOTradingEngine {
             ? `Rejected abnormal spike (${dayChangePct.toFixed(2)}%)`
             : illiquid
             ? `Rejected illiquid contract (spread ${bidAskSpreadPct}%)`
+            : foConfluenceReasons.length > 0 && !qualifiedSignal
+            ? foConfluenceReasons[0]
             : isSidewaysWeak
             ? `Ignored sideways/weak momentum (${dayChangePct.toFixed(2)}%)`
             : qualifiedSignal

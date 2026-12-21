@@ -16,6 +16,7 @@ import {
 } from './firebaseAdminFirestore';
 import type {
   CentralizedConfigReadiness,
+  FoEntryConfluenceConfig,
   GlobalTradingMode,
   SensexScalpingSettingsConfig,
   StrategyModulesConfig,
@@ -26,6 +27,10 @@ import {
   sanitizeStrategyModules,
   setStrategyModulesState,
 } from './strategyModuleGate';
+import {
+  DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
+  sanitizeFoEntryConfluenceConfig,
+} from './foEntryConfluenceRules';
 
 // ============================================================================
 // DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
@@ -45,9 +50,10 @@ export const DEFAULT_SENSEX_SCALPING_CONFIG: SensexScalpingSettingsConfig = {
 };
 
 export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
-  // 0. Centralized Strategy Modules & Sensex Scalping Controls
+  // 0. Centralized Strategy Modules, Sensex Scalping & F&O Entry Confluence Controls
   strategy_modules: { ...DEFAULT_STRATEGY_MODULES },
   sensex_scalping: { ...DEFAULT_SENSEX_SCALPING_CONFIG },
+  fo_entry_confluence: { ...DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG },
 
   // 1. Entry & Filters
   require_candle_close_confirmation: true,
@@ -335,6 +341,14 @@ class SystemTradingConfigService {
         baseSensex.partial_exit_enabled
       ),
     };
+    const baseFoConfluence: FoEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+      base.fo_entry_confluence,
+      DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
+    );
+    const mergedFoConfluence: FoEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+      patch.fo_entry_confluence,
+      baseFoConfluence
+    );
     const deltaMin = clampNum(patch.target_delta_min, 0.25, 0.75, base.target_delta_min);
     const rawDeltaMax = clampNum(patch.target_delta_max, 0.3, 0.9, base.target_delta_max);
     const deltaMax = Math.max(deltaMin + 0.05, rawDeltaMax);
@@ -354,9 +368,10 @@ class SystemTradingConfigService {
     const maxConcurrentTrades = clampNum(rawConcurrentInput, 1, 10, baseConcurrent, true);
 
     return {
-      // 0. Centralized Strategy Modules & Sensex Scalping Controls
+      // 0. Centralized Strategy Modules, Sensex Scalping & F&O Entry Confluence Controls
       strategy_modules: mergedModules,
       sensex_scalping: mergedSensex,
+      fo_entry_confluence: mergedFoConfluence,
 
       // 1. Entry & Filters
       require_candle_close_confirmation: sanitizeBool(
@@ -762,6 +777,10 @@ class SystemTradingConfigService {
       ...DEFAULT_SENSEX_SCALPING_CONFIG,
       ...(cfg.sensex_scalping || {}),
     };
+    const foConfluence: FoEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+      cfg.fo_entry_confluence,
+      DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
+    );
     const effectiveRiskPerTradeInr = Math.max(
       200,
       Math.min(
@@ -774,6 +793,7 @@ class SystemTradingConfigService {
       ...cfg,
       strategy_modules: modules,
       sensex_scalping: sensexScalp,
+      fo_entry_confluence: foConfluence,
       auto_trading_enabled: effectiveAutoEnabled && modules.precision_rules_engine,
       daily_profit_target_inr: effectiveDailyTargetInr,
       max_concurrent_trades: effectiveMaxConcurrent,
@@ -834,6 +854,7 @@ class SystemTradingConfigService {
         },
         actorEmail
       );
+      foTradingEngine.setFoEntryConfluenceConfig(foConfluence);
     } catch {
       // Non-fatal
     }

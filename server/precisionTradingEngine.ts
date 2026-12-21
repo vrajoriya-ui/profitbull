@@ -46,7 +46,16 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule';
+import {
+  DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
+  evaluateFoEntryConfluence,
+  getFoSkippedSignalDiagnostics,
+  recordFoSkippedSignalDiagnostic,
+  sanitizeFoEntryConfluenceConfig,
+} from './foEntryConfluenceRules';
 import type {
+  FoEntryConfluenceConfig,
+  FoSkippedSignalDiagnostic,
   NseOptionChainSnapshot,
   NseOptionChainStrikeData,
   PrecisionAlertEntry,
@@ -126,6 +135,7 @@ export const DEFAULT_PRECISION_CONFIG: PrecisionTradingConfig = {
   mcx_last_entry_time_ist: '22:45', // Block after 22:45 IST (MCX)
   auto_square_off_time: '15:15',
   expiry_afternoon_strike_mode: 'NEXT_WEEK_EXPIRY',
+  fo_entry_confluence: { ...DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG },
   updatedBy: 'system',
   updatedAt: new Date().toISOString(),
 };
@@ -1575,6 +1585,7 @@ class PrecisionTradingEngine {
         r.expiry_afternoon_strike_mode === '2_STEP_ITM_ONLY'
           ? '2_STEP_ITM_ONLY'
           : 'NEXT_WEEK_EXPIRY',
+      fo_entry_confluence: { ...this.foEntryConfluenceConfig },
       updatedBy: String(r.updated_by || 'system'),
       updatedAt: String(r.updated_at || new Date().toISOString()),
     };
@@ -1598,6 +1609,19 @@ class PrecisionTradingEngine {
   private profitLockRuleConfig: ProfitLockRuleConfig = { ...DEFAULT_PROFIT_LOCK_RULE_CONFIG };
   private profitFloorExitInFlight = new Set<string>();
   private activeProfitFloorBySubDate = new Map<string, number>();
+  private foEntryConfluenceConfig: FoEntryConfluenceConfig = {
+    ...DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
+  };
+
+  public getFoSkippedDiagnostics(limit = 60): FoSkippedSignalDiagnostic[] {
+    return getFoSkippedSignalDiagnostics(limit);
+  }
+
+  public recordExternalFoSkippedDiagnostic(
+    entry: Omit<FoSkippedSignalDiagnostic, 'id' | 'timestamp' | 'istTime'>
+  ): void {
+    recordFoSkippedSignalDiagnostic(entry);
+  }
 
   public setProfitLockConfig(cfg: Partial<ProfitLockRuleConfig>): void {
     this.profitLockRuleConfig = sanitizeProfitLockConfig({
@@ -1608,12 +1632,19 @@ class PrecisionTradingEngine {
 
   /**
    * Synchronizes all parameters from the centralized persistent `system_trading_config` table.
+   * Live-reloads F&O entry confluence thresholds immediately without touching open trades or TSL.
    */
   public applySystemTradingConfig(
     sysCfg: SystemTradingConfig,
     updatedBy: string
   ): PrecisionTradingConfig {
     this.ensureSchema();
+    if (sysCfg.fo_entry_confluence) {
+      this.foEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+        sysCfg.fo_entry_confluence,
+        this.foEntryConfluenceConfig
+      );
+    }
     const db = getDb();
     const nowIso = new Date().toISOString();
     const triggerInr =
@@ -2388,9 +2419,12 @@ class PrecisionTradingEngine {
 
     const supertrend = computeSupertrend(candles5m, 10, 2);
     const adxInfo = computeAdx14(candles5m, 14);
+    const adxInfoPrev =
+      candles5m.length >= 30 ? computeAdx14(candles5m.slice(0, -1), 14) : adxInfo;
     const rsi14_5m = computeRsi14(closes5m, 14);
     const atrSeries = computeAtrSeries(candles5m, 14);
     const atr14_5m = Number((atrSeries[atrSeries.length - 1] || 0).toFixed(2));
+    const vwap_5m = computeIntradayVwap(candles5m);
     const candleBodyAtrRatio =
       atr14_5m > 0 ? Number((candleBody5m / atr14_5m).toFixed(2)) : 0;
     const volInfo = computeVolumeRatio10(candles5m);
@@ -2405,6 +2439,29 @@ class PrecisionTradingEngine {
         ? 'CE'
         : 'PE';
     const isBull = candidateOptionType === 'CE';
+
+    // Strict F&O Options 3-Pillar Entry Confluence (Price Action + Volume + Momentum)
+    // Scoped strictly to Index Options (NIFTY, BANKNIFTY, SENSEX, FINNIFTY) & NSE F&O Options; never MCX.
+    const activeFoConfluenceCfg = sanitizeFoEntryConfluenceConfig(
+      cfg.fo_entry_confluence ?? this.foEntryConfluenceConfig,
+      DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
+    );
+    const foConfluence = evaluateFoEntryConfluence({
+      symbol: item.symbol,
+      exchange: item.exchange,
+      direction: candidateOptionType,
+      candles5m,
+      spotPrice,
+      vwap5m: vwap_5m,
+      vwap15m: vwap_15m,
+      atr14_5m,
+      ema9Series5m,
+      ema21Series5m,
+      adx14Current: adxInfo.adx,
+      adx14Prev: adxInfoPrev.adx,
+      rsi14_5m,
+      config: activeFoConfluenceCfg,
+    });
 
     // Deduplicated Gate 1A: Multi-Timeframe Alignment (15m EMA 21/50 + 15m Supertrend must confirm 5m direction)
     const mtfEval = evaluateMtf15mAlignment({
@@ -2425,7 +2482,9 @@ class PrecisionTradingEngine {
       atrSeries15m,
       atrSeries5m: atrSeries,
       adx15mThreshold: MTF_15M_ADX_DEADZONE_MIN,
-      adx5mMinThreshold: cfg.adx_min_threshold,
+      adx5mMinThreshold: foConfluence.applied
+        ? activeFoConfluenceCfg.adx_min_threshold
+        : cfg.adx_min_threshold,
     });
 
     // Deduplicated Gate 1C: Option Chain Opposing-Side OI Unwinding (Short Covering) & ATM IV Crush Guard
@@ -2444,9 +2503,12 @@ class PrecisionTradingEngine {
     // 1. Candle-close confirmation: closed 5m candle matches trade direction
     const candleCloseConfirmed = isBull ? close5m > open5m : close5m < open5m;
     // 2. Spot > VWAP for Calls / Spot < VWAP for Puts
-    const spotVsVwapAligned = isBull ? spotPrice > vwap_15m : spotPrice < vwap_15m;
-    // 3. Breakout candle body >= 1.2x ATR(14)
-    const bodyAtrPass = candleBodyAtrRatio >= cfg.breakout_body_atr_multiplier;
+    const effectiveVwapRef = vwap_5m > 0 ? vwap_5m : vwap_15m;
+    const spotVsVwapAligned = isBull ? spotPrice > effectiveVwapRef : spotPrice < effectiveVwapRef;
+    // 3. Breakout candle body >= threshold ATR(14)
+    const bodyAtrPass = foConfluence.applied
+      ? foConfluence.priceActionPassed
+      : candleBodyAtrRatio >= cfg.breakout_body_atr_multiplier;
 
     const indicators: PrecisionIndicatorSnapshot = {
       spotPrice: Number(spotPrice.toFixed(2)),
@@ -2473,11 +2535,18 @@ class PrecisionTradingEngine {
       supertrend10_2: supertrend.trend,
       supertrendValue: supertrend.value,
       adx14_5m: adxInfo.adx,
+      adx14_5m_prev: adxInfoPrev.adx,
+      adxRising: foConfluence.adxRising,
       plusDi14: adxInfo.plusDi,
       minusDi14: adxInfo.minusDi,
       rsi14_5m,
       atr14_5m,
       volumeRatio10: volInfo.ratio,
+      volumeRatio20: foConfluence.volumeRatio20,
+      avg20Volume: foConfluence.avg20Volume,
+      extensionAtr: foConfluence.extensionAtr,
+      wickRejectionPct: foConfluence.wickRejectionPct,
+      ema9SlopeAligned: foConfluence.emaAligned,
       current5mVolume: volInfo.currentVolume,
       avg10Volume: volInfo.avg10Volume,
       opposingOiChange: oiIvEval.opposingOiChange,
@@ -2531,11 +2600,12 @@ class PrecisionTradingEngine {
 
     const checkCandleClosePass = !cfg.require_candle_close_confirmation || candleCloseConfirmed;
     const checkVwapPass = !cfg.require_vwap_alignment || spotVsVwapAligned;
-    // Unified Sideways / Chop Dead-Zone Check: 15m ADX >= 22 + no ATR squeeze + 5m ADX > threshold
+    // Unified Sideways / Chop Dead-Zone Check: 15m ADX >= 22 + no ATR squeeze + 5m ADX >= threshold
     const checkSidewaysAdxPass =
       !chopEval.inDeadZone &&
       (!cfg.sideways_market_filter_enabled ||
-        (adxInfo.adx > cfg.adx_min_threshold && Math.abs(adxInfo.plusDi - adxInfo.minusDi) >= 3));
+        (adxInfo.adx >= (foConfluence.applied ? activeFoConfluenceCfg.adx_min_threshold : cfg.adx_min_threshold) &&
+          Math.abs(adxInfo.plusDi - adxInfo.minusDi) >= 3));
     const checkBodyAtrPass = bodyAtrPass;
     // Unified MTF Trend Stack Check: 15m EMA21/50 + 15m Supertrend AND 5m EMA9/21/50 + 5m Supertrend
     const check5mTrendPass =
@@ -2543,11 +2613,12 @@ class PrecisionTradingEngine {
       (isBull ? supertrend.trend === 'GREEN' : supertrend.trend === 'RED');
     const checkMtfTrendPass = mtfEval.aligned && check5mTrendPass;
     const checkOiIvPass = oiIvEval.passed;
-    const checkRsiVolPass =
-      (isBull
-        ? rsi14_5m >= cfg.rsi_bullish_min && rsi14_5m <= cfg.rsi_bullish_max
-        : rsi14_5m >= cfg.rsi_bearish_min && rsi14_5m <= cfg.rsi_bearish_max) &&
-      volInfo.ratio >= cfg.volume_surge_multiplier;
+    const checkRsiVolPass = foConfluence.applied
+      ? foConfluence.volumePassed && foConfluence.momentumPassed
+      : (isBull
+          ? rsi14_5m >= cfg.rsi_bullish_min && rsi14_5m <= cfg.rsi_bullish_max
+          : rsi14_5m >= cfg.rsi_bearish_min && rsi14_5m <= cfg.rsi_bearish_max) &&
+        volInfo.ratio >= cfg.volume_surge_multiplier;
     const checkDeltaPass = Boolean(selectedStrike && selectedStrike.deltaInRange);
     const checkSpreadPctPass = liquidityEval.passed;
     const requiredMinRr = Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0));
@@ -2563,102 +2634,212 @@ class PrecisionTradingEngine {
       : 0;
     const checkRiskRewardPass = Boolean(selectedStrike && computedStrikeRr >= requiredMinRr);
 
-    // Weights sum cleanly to 100 across deduplicated checks (14+15+14+12+12+10+7+8+8 = 100)
-    const ruleChecks: PrecisionRuleCheckItem[] = [
-      {
-        key: 'candle_close_vwap',
-        label: 'Candle-Close Confirmation + Spot vs VWAP',
-        passed: checkCandleClosePass && checkVwapPass,
-        weight: 14,
-        scoreEarned: checkCandleClosePass && checkVwapPass ? 14 : 0,
-        detail: `Close ${close5m} vs Open ${open5m} (${candleCloseConfirmed ? 'Confirmed' : 'Unconfirmed'}) · Spot ${spotPrice} ${
-          isBull ? '>' : '<'
-        } VWAP ${vwap_15m} (${spotVsVwapAligned ? 'Aligned' : 'Misaligned'})`,
-      },
-      {
-        key: 'mtf_trend_stack',
-        label: 'MTF Alignment (15m EMA21/50 + ST & 5m Stack)',
-        passed: checkMtfTrendPass,
-        weight: 15,
-        scoreEarned: checkMtfTrendPass ? 15 : 0,
-        detail: `${mtfEval.detail} · 5m Stack ${emaStack5m} / ST ${supertrend.trend}`,
-      },
-      {
-        key: 'sideways_market_filter',
-        label: `Sideways / Chop Dead-Zone (15m ADX ≥ ${MTF_15M_ADX_DEADZONE_MIN} & ATR Squeeze)`,
-        passed: checkSidewaysAdxPass,
-        weight: 14,
-        scoreEarned: checkSidewaysAdxPass ? 14 : 0,
-        detail: chopEval.reason,
-      },
-      {
-        key: 'breakout_body_atr',
-        label: `Breakout Body ≥ ${cfg.breakout_body_atr_multiplier}x ATR(14)`,
-        passed: checkBodyAtrPass,
-        weight: 12,
-        scoreEarned: checkBodyAtrPass ? 12 : 0,
-        detail: `Body ${candleBody5m} pts = ${candleBodyAtrRatio}x ATR(14) (${atr14_5m} pts)`,
-      },
-      {
-        key: 'option_chain_oi_iv_guard',
-        label: 'Option Chain Opposing OI Unwinding & ATM IV Crush Guard',
-        passed: checkOiIvPass,
-        weight: 12,
-        scoreEarned: checkOiIvPass ? 12 : 0,
-        detail: oiIvEval.detail,
-      },
-      {
-        key: 'rsi_volume',
-        label: `RSI Band & Vol ≥ ${cfg.volume_surge_multiplier}x`,
-        passed: checkRsiVolPass,
-        weight: 10,
-        scoreEarned: checkRsiVolPass ? 10 : 0,
-        detail: `RSI(14)=${rsi14_5m} · Vol=${volInfo.ratio}x Avg(10)`,
-      },
-      {
-        key: 'strike_delta_band',
-        label: `Strike Δ [${cfg.target_delta_min}–${cfg.target_delta_max}] & Expiry Shift`,
-        passed: checkDeltaPass,
-        weight: 7,
-        scoreEarned: checkDeltaPass ? 7 : 0,
-        detail: selectedStrike
-          ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} (${selectedStrike.moneyness}) · Δ ${selectedStrike.estimatedDelta}${
-              selectedStrike.rolledToNextWeekExpiry ? ' · Next-Week Roll' : ''
-            }`
-          : sessionWindow.isExpiryRolloverWindow
-            ? 'Current-week ATM/OTM blocked after 13:30 IST on expiry day (next-week chain unavailable)'
-            : 'Option chain unavailable',
-      },
-      {
-        key: 'bid_ask_spread_pct',
-        label: `Strict Liquidity & Spread ≤ ${liquidityEval.effectiveMaxSpreadPct}%`,
-        passed: checkSpreadPctPass,
-        weight: 8,
-        scoreEarned: checkSpreadPctPass ? 8 : 0,
-        detail: selectedStrike
-          ? `${liquidityEval.detail} · Limit ₹${selectedStrike.limitEntryPrice} (Max chase ₹${selectedStrike.limitChaseMaxPrice})`
-          : 'Quote unavailable',
-      },
-      {
-        key: 'min_risk_reward_ratio',
-        label: `Minimum 1:${requiredMinRr} Risk-Reward Ratio`,
-        passed: checkRiskRewardPass,
-        weight: 8,
-        scoreEarned: checkRiskRewardPass ? 8 : 0,
-        detail: selectedStrike
-          ? `R:R 1:${computedStrikeRr} (Entry ₹${selectedStrike.ltp}, SL ₹${selectedStrike.initialSlPremium}, Target ₹${selectedStrike.targetPremium ?? roundToTick(selectedStrike.ltp + selectedStrike.initialRiskPerUnit * requiredMinRr)})`
-          : 'Option strike required to compute R:R',
-      },
-    ];
+    // Weights sum cleanly to 100 across deduplicated checks
+    const ruleChecks: PrecisionRuleCheckItem[] = foConfluence.applied
+      ? [
+          {
+            key: 'fo_price_action_structure',
+            label: `Pillar A · Price Action (Body≥${activeFoConfluenceCfg.breakout_body_atr_min}x ATR / Pullback≥${activeFoConfluenceCfg.wick_rejection_min_pct}% Wick, Ext≤${activeFoConfluenceCfg.max_extension_atr}x ATR)`,
+            passed: foConfluence.priceActionPassed,
+            weight: 16,
+            scoreEarned: foConfluence.priceActionPassed ? 16 : 0,
+            detail: foConfluence.priceActionPassed
+              ? `${foConfluence.entrySetupType} · Body ${foConfluence.bodyAtrRatio}x ATR · Wick ${foConfluence.wickRejectionPct}% · Ext ${foConfluence.extensionAtr}x ATR · Spot ${spotPrice} vs VWAP ${effectiveVwapRef}`
+              : foConfluence.skippedReasons.find(
+                  (r) =>
+                    r.includes('Breakout') ||
+                    r.includes('swing') ||
+                    r.includes('VWAP') ||
+                    r.includes('Extended') ||
+                    r.includes('doji') ||
+                    r.includes('closed against')
+                ) || foConfluence.summary,
+          },
+          {
+            key: 'fo_volume_confirmation',
+            label: `Pillar B · Volume Surge ≥ ${activeFoConfluenceCfg.volume_surge_multiplier}x (${activeFoConfluenceCfg.volume_lookback_candles}-bar Avg)`,
+            passed: foConfluence.volumePassed,
+            weight: 12,
+            scoreEarned: foConfluence.volumePassed ? 12 : 0,
+            detail: `Vol ${foConfluence.volumeRatio20}x ${activeFoConfluenceCfg.volume_lookback_candles}-bar avg${
+              foConfluence.entrySetupType === 'PULLBACK_REJECTION'
+                ? ` · Pullback contraction ${foConfluence.pullbackContractingVol ? 'Confirmed' : 'Failed'}`
+                : ''
+            }`,
+          },
+          {
+            key: 'fo_momentum_confirmation',
+            label: `Pillar C · Momentum (ADX≥${activeFoConfluenceCfg.adx_min_threshold}↑, RSI ${isBull ? `${activeFoConfluenceCfg.rsi_ce_min}–${activeFoConfluenceCfg.rsi_ce_max}` : `${activeFoConfluenceCfg.rsi_pe_min}–${activeFoConfluenceCfg.rsi_pe_max}`}, EMA 9/21)`,
+            passed: foConfluence.momentumPassed,
+            weight: 14,
+            scoreEarned: foConfluence.momentumPassed ? 14 : 0,
+            detail: `ADX ${foConfluence.adx14} (prev ${foConfluence.adx14Prev}, ${foConfluence.adxRising ? 'Rising' : 'Flat/Falling'}) · RSI ${foConfluence.rsi14} · EMA9 ${foConfluence.ema9} (${foConfluence.emaAligned ? 'Aligned' : 'Misaligned'})`,
+          },
+          {
+            key: 'mtf_trend_stack',
+            label: '15m HTF Trend Bias + 5m Stack',
+            passed: checkMtfTrendPass,
+            weight: 14,
+            scoreEarned: checkMtfTrendPass ? 14 : 0,
+            detail: `${mtfEval.detail} · 5m Stack ${emaStack5m} / ST ${supertrend.trend}`,
+          },
+          {
+            key: 'sideways_market_filter',
+            label: `Sideways / Chop Dead-Zone (15m ADX ≥ ${MTF_15M_ADX_DEADZONE_MIN} & ATR Squeeze)`,
+            passed: checkSidewaysAdxPass,
+            weight: 12,
+            scoreEarned: checkSidewaysAdxPass ? 12 : 0,
+            detail: chopEval.reason,
+          },
+          {
+            key: 'option_chain_oi_iv_guard',
+            label: 'Option Chain Opposing OI Unwinding & ATM IV Crush Guard',
+            passed: checkOiIvPass,
+            weight: 10,
+            scoreEarned: checkOiIvPass ? 10 : 0,
+            detail: oiIvEval.detail,
+          },
+          {
+            key: 'strike_delta_band',
+            label: `Strike Δ [${cfg.target_delta_min}–${cfg.target_delta_max}] & Expiry Shift`,
+            passed: checkDeltaPass,
+            weight: 7,
+            scoreEarned: checkDeltaPass ? 7 : 0,
+            detail: selectedStrike
+              ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} (${selectedStrike.moneyness}) · Δ ${selectedStrike.estimatedDelta}${
+                  selectedStrike.rolledToNextWeekExpiry ? ' · Next-Week Roll' : ''
+                }`
+              : sessionWindow.isExpiryRolloverWindow
+                ? 'Current-week ATM/OTM blocked after 13:30 IST on expiry day (next-week chain unavailable)'
+                : 'Option chain unavailable',
+          },
+          {
+            key: 'bid_ask_spread_pct',
+            label: `Strict Liquidity & Spread ≤ ${liquidityEval.effectiveMaxSpreadPct}%`,
+            passed: checkSpreadPctPass,
+            weight: 8,
+            scoreEarned: checkSpreadPctPass ? 8 : 0,
+            detail: selectedStrike
+              ? `${liquidityEval.detail} · Limit ₹${selectedStrike.limitEntryPrice} (Max chase ₹${selectedStrike.limitChaseMaxPrice})`
+              : 'Quote unavailable',
+          },
+          {
+            key: 'min_risk_reward_ratio',
+            label: `Minimum 1:${requiredMinRr} Risk-Reward Ratio`,
+            passed: checkRiskRewardPass,
+            weight: 7,
+            scoreEarned: checkRiskRewardPass ? 7 : 0,
+            detail: selectedStrike
+              ? `R:R 1:${computedStrikeRr} (Entry ₹${selectedStrike.ltp}, SL ₹${selectedStrike.initialSlPremium}, Target ₹${selectedStrike.targetPremium ?? roundToTick(selectedStrike.ltp + selectedStrike.initialRiskPerUnit * requiredMinRr)})`
+              : 'Option strike required to compute R:R',
+          },
+        ]
+      : [
+          {
+            key: 'candle_close_vwap',
+            label: 'Candle-Close Confirmation + Spot vs VWAP',
+            passed: checkCandleClosePass && checkVwapPass,
+            weight: 14,
+            scoreEarned: checkCandleClosePass && checkVwapPass ? 14 : 0,
+            detail: `Close ${close5m} vs Open ${open5m} (${candleCloseConfirmed ? 'Confirmed' : 'Unconfirmed'}) · Spot ${spotPrice} ${
+              isBull ? '>' : '<'
+            } VWAP ${vwap_15m} (${spotVsVwapAligned ? 'Aligned' : 'Misaligned'})`,
+          },
+          {
+            key: 'mtf_trend_stack',
+            label: 'MTF Alignment (15m EMA21/50 + ST & 5m Stack)',
+            passed: checkMtfTrendPass,
+            weight: 15,
+            scoreEarned: checkMtfTrendPass ? 15 : 0,
+            detail: `${mtfEval.detail} · 5m Stack ${emaStack5m} / ST ${supertrend.trend}`,
+          },
+          {
+            key: 'sideways_market_filter',
+            label: `Sideways / Chop Dead-Zone (15m ADX ≥ ${MTF_15M_ADX_DEADZONE_MIN} & ATR Squeeze)`,
+            passed: checkSidewaysAdxPass,
+            weight: 14,
+            scoreEarned: checkSidewaysAdxPass ? 14 : 0,
+            detail: chopEval.reason,
+          },
+          {
+            key: 'breakout_body_atr',
+            label: `Breakout Body ≥ ${cfg.breakout_body_atr_multiplier}x ATR(14)`,
+            passed: checkBodyAtrPass,
+            weight: 12,
+            scoreEarned: checkBodyAtrPass ? 12 : 0,
+            detail: `Body ${candleBody5m} pts = ${candleBodyAtrRatio}x ATR(14) (${atr14_5m} pts)`,
+          },
+          {
+            key: 'option_chain_oi_iv_guard',
+            label: 'Option Chain Opposing OI Unwinding & ATM IV Crush Guard',
+            passed: checkOiIvPass,
+            weight: 12,
+            scoreEarned: checkOiIvPass ? 12 : 0,
+            detail: oiIvEval.detail,
+          },
+          {
+            key: 'rsi_volume',
+            label: `RSI Band & Vol ≥ ${cfg.volume_surge_multiplier}x`,
+            passed: checkRsiVolPass,
+            weight: 10,
+            scoreEarned: checkRsiVolPass ? 10 : 0,
+            detail: `RSI(14)=${rsi14_5m} · Vol=${volInfo.ratio}x Avg(10)`,
+          },
+          {
+            key: 'strike_delta_band',
+            label: `Strike Δ [${cfg.target_delta_min}–${cfg.target_delta_max}] & Expiry Shift`,
+            passed: checkDeltaPass,
+            weight: 7,
+            scoreEarned: checkDeltaPass ? 7 : 0,
+            detail: selectedStrike
+              ? `${selectedStrike.strikePrice} ${selectedStrike.optionType} (${selectedStrike.moneyness}) · Δ ${selectedStrike.estimatedDelta}${
+                  selectedStrike.rolledToNextWeekExpiry ? ' · Next-Week Roll' : ''
+                }`
+              : sessionWindow.isExpiryRolloverWindow
+                ? 'Current-week ATM/OTM blocked after 13:30 IST on expiry day (next-week chain unavailable)'
+                : 'Option chain unavailable',
+          },
+          {
+            key: 'bid_ask_spread_pct',
+            label: `Strict Liquidity & Spread ≤ ${liquidityEval.effectiveMaxSpreadPct}%`,
+            passed: checkSpreadPctPass,
+            weight: 8,
+            scoreEarned: checkSpreadPctPass ? 8 : 0,
+            detail: selectedStrike
+              ? `${liquidityEval.detail} · Limit ₹${selectedStrike.limitEntryPrice} (Max chase ₹${selectedStrike.limitChaseMaxPrice})`
+              : 'Quote unavailable',
+          },
+          {
+            key: 'min_risk_reward_ratio',
+            label: `Minimum 1:${requiredMinRr} Risk-Reward Ratio`,
+            passed: checkRiskRewardPass,
+            weight: 8,
+            scoreEarned: checkRiskRewardPass ? 8 : 0,
+            detail: selectedStrike
+              ? `R:R 1:${computedStrikeRr} (Entry ₹${selectedStrike.ltp}, SL ₹${selectedStrike.initialSlPremium}, Target ₹${selectedStrike.targetPremium ?? roundToTick(selectedStrike.ltp + selectedStrike.initialRiskPerUnit * requiredMinRr)})`
+              : 'Option strike required to compute R:R',
+          },
+        ];
 
     const signalScore = ruleChecks.reduce((sum, c) => sum + c.scoreEarned, 0);
     const allMandatoryPassed = ruleChecks.every((c) => c.passed);
-    const rejectionReasons = ruleChecks
-      .filter((c) => !c.passed)
-      .map((c) => `${c.label}: ${c.detail}`);
+    const rejectionReasons: string[] = [];
+
+    if (foConfluence.applied && !foConfluence.passed && foConfluence.skippedReasons.length > 0) {
+      rejectionReasons.push(...foConfluence.skippedReasons);
+    }
+
+    for (const c of ruleChecks) {
+      if (!c.passed) {
+        const msg = `${c.label}: ${c.detail}`;
+        if (!rejectionReasons.includes(msg)) {
+          rejectionReasons.push(msg);
+        }
+      }
+    }
 
     // Hard Dead-Zone Override: even if qualification score >= 80–85%+, lock engine into NO_TRADE
-    if (chopEval.inDeadZone) {
+    if (chopEval.inDeadZone && !rejectionReasons.includes(chopEval.reason)) {
       rejectionReasons.unshift(chopEval.reason);
     }
 
@@ -2678,10 +2859,47 @@ class PrecisionTradingEngine {
       !chopEval.inDeadZone &&
       mtfEval.aligned &&
       !oiIvEval.ivCrushDetected &&
+      (!foConfluence.applied || foConfluence.passed) &&
       allMandatoryPassed &&
       signalScore >= cfg.min_signal_score &&
       Boolean(selectedStrike) &&
       !matchingCooldown;
+
+    // Record exact pass/fail diagnostic for every skipped F&O signal
+    if (foConfluence.applied && !qualified) {
+      const failedPillars: Array<'PRICE_ACTION' | 'VOLUME' | 'MOMENTUM' | 'OTHER'> = [];
+      if (!foConfluence.priceActionPassed) failedPillars.push('PRICE_ACTION');
+      if (!foConfluence.volumePassed) failedPillars.push('VOLUME');
+      if (!foConfluence.momentumPassed) failedPillars.push('MOMENTUM');
+      if (failedPillars.length === 0) failedPillars.push('OTHER');
+
+      const allDiagReasons =
+        foConfluence.skippedReasons.length > 0
+          ? foConfluence.skippedReasons
+          : rejectionReasons.slice(0, 4);
+
+      this.recordExternalFoSkippedDiagnostic({
+        symbol: item.symbol,
+        exchange: item.exchange,
+        direction: candidateOptionType,
+        entrySetupType: foConfluence.entrySetupType,
+        failedPillars,
+        primaryReason:
+          allDiagReasons[0] || `Skipped ${candidateOptionType}: Confluence criteria not met`,
+        allReasons: allDiagReasons,
+        metrics: {
+          spotPrice: Number(spotPrice.toFixed(2)),
+          vwap: Number(effectiveVwapRef.toFixed(2)),
+          bodyAtrRatio: foConfluence.bodyAtrRatio,
+          wickRejectionPct: foConfluence.wickRejectionPct,
+          extensionAtr: foConfluence.extensionAtr,
+          volumeRatio20: foConfluence.volumeRatio20,
+          adx14: foConfluence.adx14,
+          adx14Prev: foConfluence.adx14Prev,
+          rsi14: foConfluence.rsi14,
+        },
+      });
+    }
 
     return {
       signalId: `PREC-${item.symbol}-${candidateOptionType}-${Date.now()}`,
@@ -2702,6 +2920,7 @@ class PrecisionTradingEngine {
       selectedStrike,
       ruleChecks,
       rejectionReasons,
+      foEntryConfluence: foConfluence,
       cooldownActiveUntil: matchingCooldown?.expiresAt || null,
       dataSource,
       scannedAt: ist.iso,
@@ -5479,6 +5698,7 @@ class PrecisionTradingEngine {
       openPositions,
       closedToday,
       recentAlerts,
+      foSkippedDiagnostics: this.getFoSkippedDiagnostics(60),
       summary: {
         scannedCount: evaluations.length,
         qualifiedCount,

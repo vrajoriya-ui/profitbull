@@ -7406,19 +7406,30 @@ async function startServer() {
       next();
     });
 
-    // Prevent browsers from mixing a cached /src/main.tsx (pointing to an older ?v= React chunk)
-    // with freshly loaded /src/* modules across dev restarts when HMR is disabled.
+    // Prevent browsers from mixing a cached /src/* module or stale ?v= Vite dep chunk
+    // with freshly loaded React chunks across dev restarts when HMR is disabled.
     app.use((req, res, next) => {
       const reqPath = req.path || '';
-      if (
+      const isDevModuleOrHtml =
         reqPath === '/' ||
         reqPath === '/index.html' ||
-        reqPath.startsWith('/src/')
-      ) {
+        reqPath.startsWith('/src/') ||
+        reqPath.startsWith('/node_modules/.vite/deps/');
+
+      if (isDevModuleOrHtml) {
         delete req.headers['if-none-match'];
         delete req.headers['if-modified-since'];
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+        const origSetHeader = res.setHeader.bind(res);
+        res.setHeader = ((name: string, value: any) => {
+          if (String(name).toLowerCase() === 'cache-control') {
+            return origSetHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+          return origSetHeader(name, value);
+        }) as typeof res.setHeader;
+        origSetHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       }
+
       viteReadyPromise
         .then((vite) => vite.middlewares(req, res, next))
         .catch((err) => next(err));

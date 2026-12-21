@@ -286,8 +286,18 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
 
   if (!data) return null;
 
-  const { config, sessionWindow, guardrails, liveSafety, evaluations, openPositions, closedToday, recentAlerts } =
-    data;
+  const {
+    config,
+    sessionWindow,
+    guardrails,
+    liveSafety,
+    evaluations,
+    openPositions,
+    closedToday,
+    recentAlerts,
+    foSkippedDiagnostics = [],
+  } = data;
+  const foCfg = config.fo_entry_confluence;
 
   const sessionTone =
     sessionWindow.code === 'MORNING_ACTIVE' || sessionWindow.code === 'AFTERNOON_ACTIVE'
@@ -597,12 +607,21 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
             {evaluations.map((ev: PrecisionSignalEvaluation) => {
               const ind = ev.indicators;
               const isExpanded = expandedSymbol === ev.symbol;
-              const adxOk = ind.adx14_5m > config.adx_min_threshold;
-              const rsiBullOk =
-                ind.rsi14_5m >= config.rsi_bullish_min && ind.rsi14_5m <= config.rsi_bullish_max;
-              const rsiBearOk =
-                ind.rsi14_5m >= config.rsi_bearish_min && ind.rsi14_5m <= config.rsi_bearish_max;
+              const adxMin = foCfg?.enabled ? foCfg.adx_min_threshold : config.adx_min_threshold;
+              const adxOk =
+                ind.adx14_5m >= adxMin &&
+                (!foCfg?.enabled || !foCfg.require_adx_rising || ind.adxRising !== false);
+              const rsiCeMin = foCfg?.enabled ? foCfg.rsi_ce_min : config.rsi_bullish_min;
+              const rsiCeMax = foCfg?.enabled ? foCfg.rsi_ce_max : config.rsi_bullish_max;
+              const rsiPeMin = foCfg?.enabled ? foCfg.rsi_pe_min : config.rsi_bearish_min;
+              const rsiPeMax = foCfg?.enabled ? foCfg.rsi_pe_max : config.rsi_bearish_max;
+              const rsiBullOk = ind.rsi14_5m >= rsiCeMin && ind.rsi14_5m <= rsiCeMax;
+              const rsiBearOk = ind.rsi14_5m >= rsiPeMin && ind.rsi14_5m <= rsiPeMax;
               const rsiOk = rsiBullOk || rsiBearOk;
+              const displayVolRatio = ind.volumeRatio20 ?? ind.volumeRatio10;
+              const requiredVolMult = foCfg?.enabled
+                ? foCfg.volume_surge_multiplier
+                : config.volume_surge_multiplier;
 
               return (
                 <React.Fragment key={ev.symbol}>
@@ -676,15 +695,23 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                       </div>
                       <div className="text-[10px] font-mono text-slate-500">
                         EMA9 {ind.ema9_5m || '—'} · ATR14 {ind.atr14_5m || '—'}
+                        {typeof ind.extensionAtr === 'number' && ind.extensionAtr > 0
+                          ? ` · Ext ${ind.extensionAtr.toFixed(1)}×`
+                          : ''}
                       </div>
                     </td>
 
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       <span className={adxOk ? 'text-emerald-400 font-bold' : 'text-rose-400'}>
                         {ind.adx14_5m.toFixed(1)}
+                        {ind.adxRising !== undefined ? (ind.adxRising ? '↑' : '↓') : ''}
                       </span>
                       <div className="text-[10px] text-slate-500">
-                        {adxOk ? 'Trend' : `Chop ≤${config.adx_min_threshold}`}
+                        {adxOk
+                          ? 'Rising'
+                          : ind.adx14_5m < adxMin
+                            ? `Chop <${adxMin}`
+                            : 'Flat/Fall'}
                       </div>
                     </td>
 
@@ -693,12 +720,12 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                         {ind.rsi14_5m.toFixed(1)}
                       </span>
                       <div className="text-[10px] text-slate-500">
-                        {ind.rsi14_5m > config.rsi_bullish_max
-                          ? `OB >${config.rsi_bullish_max}`
-                          : ind.rsi14_5m < config.rsi_bearish_min
-                          ? `OS <${config.rsi_bearish_min}`
+                        {ind.rsi14_5m > rsiCeMax
+                          ? `OB >${rsiCeMax}`
+                          : ind.rsi14_5m < rsiPeMin
+                          ? `OS <${rsiPeMin}`
                           : rsiOk
-                          ? 'In Band'
+                          ? 'In Zone'
                           : 'Neutral'}
                       </div>
                     </td>
@@ -706,12 +733,12 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       <span
                         className={
-                          ind.volumeRatio10 >= config.volume_surge_multiplier
+                          displayVolRatio >= requiredVolMult
                             ? 'text-emerald-400 font-bold'
                             : 'text-slate-300'
                         }
                       >
-                        {ind.volumeRatio10.toFixed(2)}x
+                        {displayVolRatio.toFixed(2)}x
                       </span>
                       <div className="text-[10px] text-slate-500">
                         Body {(ind.candleBodyAtrRatio ?? 0).toFixed(2)}×ATR
@@ -1047,6 +1074,86 @@ export const PrecisionTradingPanel: React.FC<PrecisionTradingPanelProps> = ({
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* F&O Entry Trade Diagnostics (Skipped Signals Audit Log) */}
+      {!compact && (
+        <div className="p-4 border-t border-slate-800/80 bg-[#080E1B]/80 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+              <Activity size={13} className="text-sky-400" />
+              <span>
+                F&amp;O Entry Trade Diagnostics — Skipped Signals Audit ({foSkippedDiagnostics.length})
+              </span>
+            </div>
+            <span className="text-[10px] font-mono text-slate-400">
+              3-Pillar Confluence: Body ≥ {foCfg?.breakout_body_atr_min ?? 1.3}×ATR · Ext ≤{' '}
+              {foCfg?.max_extension_atr ?? 2.0}×ATR · Vol ≥ {foCfg?.volume_surge_multiplier ?? 1.8}×(
+              {foCfg?.volume_lookback_candles ?? 20}) · ADX ≥ {foCfg?.adx_min_threshold ?? 20}↑ · RSI CE{' '}
+              {foCfg?.rsi_ce_min ?? 58}–{foCfg?.rsi_ce_max ?? 72} / PE {foCfg?.rsi_pe_min ?? 28}–
+              {foCfg?.rsi_pe_max ?? 42}
+            </span>
+          </div>
+
+          {foSkippedDiagnostics.length === 0 ? (
+            <div className="rounded-lg bg-[#0D1526] border border-slate-800/80 px-3 py-3 text-[11px] text-slate-400">
+              No skipped F&amp;O signals logged yet. Click &ldquo;Scan Now&rdquo; or wait for the next 5m candle evaluation to inspect exact pass/fail reasons for NIFTY, BANKNIFTY, SENSEX, and NSE F&amp;O Options.
+            </div>
+          ) : (
+            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+              {foSkippedDiagnostics.slice(0, 25).map((diag) => (
+                <div
+                  key={diag.id}
+                  className="rounded-lg bg-[#0D1526] border border-slate-800/90 px-3 py-2 text-[11px] space-y-1"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-bold text-white">{diag.symbol}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300">
+                        {diag.exchange}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                          diag.direction === 'CE'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-rose-500/15 text-rose-300'
+                        }`}
+                      >
+                        {diag.direction}
+                      </span>
+                      {diag.failedPillars.map((pillar) => (
+                        <span
+                          key={pillar}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300"
+                        >
+                          {pillar.replace('_', ' ')}
+                        </span>
+                      ))}
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-500">{diag.istTime}</span>
+                  </div>
+                  <div className="text-rose-200 font-medium">{diag.primaryReason}</div>
+                  {diag.allReasons.length > 1 && (
+                    <div className="text-[10px] text-slate-400">
+                      Also: {diag.allReasons.slice(1, 3).join(' · ')}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] font-mono text-slate-400">
+                    <span>Spot {diag.metrics.spotPrice}</span>
+                    <span>VWAP {diag.metrics.vwap}</span>
+                    <span>Body {diag.metrics.bodyAtrRatio}×ATR</span>
+                    <span>Ext {diag.metrics.extensionAtr}×ATR</span>
+                    <span>Vol {diag.metrics.volumeRatio20}×</span>
+                    <span>
+                      ADX {diag.metrics.adx14} (prev {diag.metrics.adx14Prev})
+                    </span>
+                    <span>RSI {diag.metrics.rsi14}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>
