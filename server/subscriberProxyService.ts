@@ -42,6 +42,7 @@ export interface SubscriberProxyVerifyResult {
 
 interface SubscriberProxyStoredRecord {
   docId: string;
+  proxy_protocol: 'http' | 'https';
   proxy_host: string;
   proxy_port: number | null;
   proxy_user: string;
@@ -179,6 +180,14 @@ async function assertResolvedProxyHostIsPublic(host: string): Promise<void> {
   }
 }
 
+function extractProxyProtocol(rawHost: unknown, rawProtocol?: unknown): 'http' | 'https' {
+  const protoStr = String(rawProtocol ?? '').trim().toLowerCase().replace(/:$/, '');
+  if (protoStr === 'https') return 'https';
+  const hostStr = String(rawHost ?? '').trim().toLowerCase();
+  if (hostStr.startsWith('https://')) return 'https';
+  return 'http';
+}
+
 function sanitizeProxyHost(rawHost: unknown, required: boolean): string {
   let host = String(rawHost ?? '').trim();
   if (!host) {
@@ -191,7 +200,7 @@ function sanitizeProxyHost(rawHost: unknown, required: boolean): string {
     return '';
   }
 
-  // Allow users who accidentally paste http://ip or https://host without path
+  // Allow users who paste http://ip or https://host without path
   host = host.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 
   if (
@@ -295,6 +304,7 @@ function describeProxyNetworkError(err: unknown, secrets: string[]): string {
 }
 
 function buildProxyAgentFromConfig(cfg: SubscriberProxyStoredRecord): HttpsProxyAgent<string> {
+  const protocol: 'http' | 'https' = cfg.proxy_protocol === 'https' ? 'https' : 'http';
   const host = sanitizeProxyHost(cfg.proxy_host, true);
   const port = sanitizeProxyPort(cfg.proxy_port, true)!;
   const user = sanitizeProxyCredential(cfg.proxy_user, 'Proxy Username');
@@ -305,8 +315,15 @@ function buildProxyAgentFromConfig(cfg: SubscriberProxyStoredRecord): HttpsProxy
       { statusCode: 400, errorCode: 'SUBSCRIBER_PROXY_INCOMPLETE' }
     );
   }
-  const proxyUrl = `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
-  return new HttpsProxyAgent(proxyUrl);
+  const proxyUrl = `${protocol}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+  const parsed = new URL(proxyUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new SubscriberProxyError('Only HTTP and HTTPS proxy URLs are supported.', {
+      statusCode: 400,
+      errorCode: 'SUBSCRIBER_PROXY_INVALID',
+    });
+  }
+  return new HttpsProxyAgent(parsed.toString());
 }
 
 function toPublicView(record: SubscriberProxyStoredRecord): SubscriberProxyPublicView {
@@ -337,13 +354,29 @@ function parseStoredProxyFields(
         })()
       : null;
 
+  const rawHostStr = typeof raw.proxy_host === 'string' ? raw.proxy_host.trim() : '';
+  const proxyProtocol = extractProxyProtocol(rawHostStr, raw.proxy_protocol);
+  const cleanHost = rawHostStr.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const cleanUser = typeof raw.proxy_user === 'string' ? raw.proxy_user.trim() : '';
+  const cleanPass = typeof raw.proxy_pass === 'string' ? raw.proxy_pass.trim() : '';
+  const hasAllFourFields = Boolean(cleanHost && parsedPort && cleanUser && cleanPass);
+
+  // Route through proxy whenever explicitly enabled OR all 4 proxy fields are saved without explicit false
+  const effectiveEnabled =
+    raw.proxy_enabled === true
+      ? true
+      : raw.proxy_enabled === false
+      ? false
+      : hasAllFourFields;
+
   return {
     docId,
-    proxy_host: typeof raw.proxy_host === 'string' ? raw.proxy_host.trim() : '',
+    proxy_protocol: proxyProtocol,
+    proxy_host: cleanHost,
     proxy_port: parsedPort,
-    proxy_user: typeof raw.proxy_user === 'string' ? raw.proxy_user.trim() : '',
-    proxy_pass: typeof raw.proxy_pass === 'string' ? raw.proxy_pass.trim() : '',
-    proxy_enabled: raw.proxy_enabled === true,
+    proxy_user: cleanUser,
+    proxy_pass: cleanPass,
+    proxy_enabled: effectiveEnabled,
     proxy_verified_ip:
       typeof raw.proxy_verified_ip === 'string' && raw.proxy_verified_ip.trim()
         ? raw.proxy_verified_ip.trim()
@@ -484,6 +517,7 @@ export async function saveSubscriberProxy(
   const rawPort = hasPortInput ? input.proxy_port : existing.proxy_port;
   const rawUser = hasUserInput ? input.proxy_user : existing.proxy_user;
   const newPass = sanitizeProxyCredential(input.proxy_pass ?? '', 'Proxy Password');
+  const proxyProtocol = extractProxyProtocol(rawHost, hasHostInput ? undefined : existing.proxy_protocol);
 
   const host = sanitizeProxyHost(rawHost, proxyEnabled);
   const port = sanitizeProxyPort(rawPort, proxyEnabled);
@@ -512,6 +546,7 @@ export async function saveSubscriberProxy(
     newPass.length > 0;
 
   const mergePayload: Record<string, unknown> = {
+    proxy_protocol: proxyProtocol,
     proxy_host: host,
     proxy_port: port,
     proxy_user: user,
@@ -589,6 +624,7 @@ export async function verifySubscriberProxyIp(
       httpsAgent,
       proxy: false,
       timeout: 12000,
+      maxRedirects: 0,
       headers: {
         Accept: 'application/json',
         'User-Agent': 'Profitbull-ProxyVerify/1.0',
@@ -715,10 +751,14 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
 
   const requestHeaders: Record<string, string> = {
     'User-Agent': 'Profitbull-Backend/1.0',
-    ...(params.headers || {}),
   };
+  for (const [k, v] of Object.entries(params.headers || {})) {
+    // Strip inherited server outbound IP so Angel One never sees the default Cloud Run IP
+    if (k.toLowerCase() === 'x-clientpublicip') continue;
+    requestHeaders[k] = v;
+  }
 
-  // Align Angel One X-ClientPublicIP header with the subscriber's dedicated static IPv4
+  // Align Angel One X-ClientPublicIP header with the subscriber's dedicated static IPv4 when known
   const dedicatedIp =
     record.proxy_verified_ip && net.isIP(record.proxy_verified_ip) === 4
       ? record.proxy_verified_ip
@@ -738,6 +778,7 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
       data: params.body,
       httpsAgent,
       proxy: false,
+      maxRedirects: 0,
       timeout: Math.max(9000, params.timeoutMs || 12000),
       responseType: 'text',
       transformResponse: [(data) => (typeof data === 'string' ? data : data == null ? '' : String(data))],

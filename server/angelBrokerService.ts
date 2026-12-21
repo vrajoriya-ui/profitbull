@@ -3600,8 +3600,10 @@ export class AngelBrokerService {
     const unregisteredIp = this.extractUnregisteredIp(rawMsg);
     let formattedError: string | null = null;
     if (json?.status === true && typeof json?.data?.jwtToken === 'string' && json.data.jwtToken.length > 20) {
-      this.markOutboundIpAcceptedByBroker();
-    } else if (unregisteredIp || this.isUnregisteredIpError(rawMsg)) {
+      if (!params.subscriberEmail) {
+        this.markOutboundIpAcceptedByBroker();
+      }
+    } else if (!params.subscriberEmail && (unregisteredIp || this.isUnregisteredIpError(rawMsg))) {
       formattedError = this.formatUnregisteredIpMessage(rawMsg, unregisteredIp);
     }
 
