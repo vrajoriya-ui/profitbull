@@ -2919,11 +2919,23 @@ export interface FoSkippedSignalDiagnostic {
   };
 }
 
+export type ActiveRuleSetMode = 'OLD_RULES' | 'NEW_RULES' | 'BOTH' | 'NONE';
+
+export interface RuleSetsConfig {
+  old_rules_enabled: boolean;
+  new_rules_enabled: boolean;
+  active_rule_set: ActiveRuleSetMode;
+  new_rules_items: {
+    fo_price_action_confluence: boolean;
+  };
+}
+
 export interface SystemTradingConfig {
   // 0. Centralized Strategy Module Master Switches (Single Source of Truth)
   strategy_modules?: StrategyModulesConfig;
   sensex_scalping?: SensexScalpingSettingsConfig;
   fo_entry_confluence?: FoEntryConfluenceConfig;
+  rule_sets?: RuleSetsConfig;
 
   // 1. Entry & Filters
   require_candle_close_confirmation: boolean;

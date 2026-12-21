@@ -418,6 +418,32 @@ function buildGlobalAdminSettingsFirestorePayload(
       require_ema9_ema21_alignment: Boolean(config.fo_entry_confluence?.require_ema9_ema21_alignment ?? true),
       swing_lookback_candles: clampNum(config.fo_entry_confluence?.swing_lookback_candles, 3, 20, 8, true),
     },
+    rule_sets: (() => {
+      const oldEnabled = Boolean(config.rule_sets?.old_rules_enabled ?? true);
+      const newEnabled = Boolean(
+        config.rule_sets?.new_rules_enabled ?? (config.fo_entry_confluence?.enabled ?? true)
+      );
+      const activeMode =
+        oldEnabled && newEnabled
+          ? 'BOTH'
+          : oldEnabled
+          ? 'OLD_RULES'
+          : newEnabled
+          ? 'NEW_RULES'
+          : 'NONE';
+      return {
+        old_rules_enabled: oldEnabled,
+        new_rules_enabled: newEnabled,
+        active_rule_set: activeMode,
+        new_rules_items: {
+          fo_price_action_confluence: Boolean(
+            config.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+              config.fo_entry_confluence?.enabled ??
+              true
+          ),
+        },
+      };
+    })(),
     strike_selection_mode: 'ATM_OR_1_ITM',
     target_delta_min: deltaMin,
     target_delta_max: Number(deltaMax.toFixed(2)),

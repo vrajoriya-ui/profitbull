@@ -18,13 +18,17 @@ import type {
   CentralizedConfigReadiness,
   FoEntryConfluenceConfig,
   GlobalTradingMode,
+  RuleSetsConfig,
   SensexScalpingSettingsConfig,
   StrategyModulesConfig,
   SystemTradingConfig,
 } from '../src/types/scanner';
 import {
+  DEFAULT_RULE_SETS,
   DEFAULT_STRATEGY_MODULES,
+  sanitizeRuleSets,
   sanitizeStrategyModules,
+  setRuleSetsState,
   setStrategyModulesState,
 } from './strategyModuleGate';
 import {
@@ -54,6 +58,10 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   strategy_modules: { ...DEFAULT_STRATEGY_MODULES },
   sensex_scalping: { ...DEFAULT_SENSEX_SCALPING_CONFIG },
   fo_entry_confluence: { ...DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG },
+  rule_sets: {
+    ...DEFAULT_RULE_SETS,
+    new_rules_items: { ...DEFAULT_RULE_SETS.new_rules_items },
+  },
 
   // 1. Entry & Filters
   require_candle_close_confirmation: true,
@@ -349,6 +357,12 @@ class SystemTradingConfigService {
       patch.fo_entry_confluence,
       baseFoConfluence
     );
+    const baseRuleSets: RuleSetsConfig = sanitizeRuleSets(base.rule_sets, {
+      ...DEFAULT_RULE_SETS,
+      new_rules_enabled: baseFoConfluence.enabled,
+      new_rules_items: { fo_price_action_confluence: baseFoConfluence.enabled },
+    });
+    const mergedRuleSets: RuleSetsConfig = sanitizeRuleSets(patch.rule_sets, baseRuleSets);
     const deltaMin = clampNum(patch.target_delta_min, 0.25, 0.75, base.target_delta_min);
     const rawDeltaMax = clampNum(patch.target_delta_max, 0.3, 0.9, base.target_delta_max);
     const deltaMax = Math.max(deltaMin + 0.05, rawDeltaMax);
@@ -368,10 +382,11 @@ class SystemTradingConfigService {
     const maxConcurrentTrades = clampNum(rawConcurrentInput, 1, 10, baseConcurrent, true);
 
     return {
-      // 0. Centralized Strategy Modules, Sensex Scalping & F&O Entry Confluence Controls
+      // 0. Centralized Strategy Modules, Sensex Scalping, F&O Entry Confluence & Rule Sets Controls
       strategy_modules: mergedModules,
       sensex_scalping: mergedSensex,
       fo_entry_confluence: mergedFoConfluence,
+      rule_sets: mergedRuleSets,
 
       // 1. Entry & Filters
       require_candle_close_confirmation: sanitizeBool(
@@ -770,17 +785,43 @@ class SystemTradingConfigService {
     );
     // Fail-closed: if persistent cloud config has not successfully loaded yet, block auto-trading entries
     const effectiveAutoEnabled = this.persistentConfigReady ? cfg.auto_trading_enabled : false;
-    const modules = sanitizeStrategyModules(cfg.strategy_modules, DEFAULT_STRATEGY_MODULES);
-    setStrategyModulesState(modules);
+    const rawModules = sanitizeStrategyModules(cfg.strategy_modules, DEFAULT_STRATEGY_MODULES);
+    const rawFoConfluence: FoEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
+      cfg.fo_entry_confluence,
+      DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
+    );
+    const ruleSets: RuleSetsConfig = sanitizeRuleSets(cfg.rule_sets, {
+      ...DEFAULT_RULE_SETS,
+      new_rules_enabled: rawFoConfluence.enabled,
+      new_rules_items: { fo_price_action_confluence: rawFoConfluence.enabled },
+    });
+    setStrategyModulesState(rawModules);
+    setRuleSetsState(ruleSets);
+
+    // Apply master Option A (Old Rules) gate without erasing saved per-module preferences
+    const modules: StrategyModulesConfig = ruleSets.old_rules_enabled
+      ? rawModules
+      : {
+          precision_rules_engine: false,
+          qualified_stocks_options: false,
+          directional_momentum: false,
+          high_vol_options_trail_sl: false,
+          sensex_options_scalping: false,
+        };
+
+    // Apply master Option B (New Rules) gate to F&O 3-pillar confluence entry rule
+    const foConfluence: FoEntryConfluenceConfig = {
+      ...rawFoConfluence,
+      enabled:
+        ruleSets.new_rules_enabled &&
+        ruleSets.new_rules_items.fo_price_action_confluence &&
+        rawFoConfluence.enabled,
+    };
 
     const sensexScalp: SensexScalpingSettingsConfig = {
       ...DEFAULT_SENSEX_SCALPING_CONFIG,
       ...(cfg.sensex_scalping || {}),
     };
-    const foConfluence: FoEntryConfluenceConfig = sanitizeFoEntryConfluenceConfig(
-      cfg.fo_entry_confluence,
-      DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
-    );
     const effectiveRiskPerTradeInr = Math.max(
       200,
       Math.min(
@@ -791,9 +832,10 @@ class SystemTradingConfigService {
 
     const effectiveCfg: SystemTradingConfig = {
       ...cfg,
-      strategy_modules: modules,
+      strategy_modules: rawModules,
       sensex_scalping: sensexScalp,
       fo_entry_confluence: foConfluence,
+      rule_sets: ruleSets,
       auto_trading_enabled: effectiveAutoEnabled && modules.precision_rules_engine,
       daily_profit_target_inr: effectiveDailyTargetInr,
       max_concurrent_trades: effectiveMaxConcurrent,

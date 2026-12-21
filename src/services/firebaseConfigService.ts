@@ -279,6 +279,16 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       data.fo_entry_confluence && typeof data.fo_entry_confluence === 'object'
         ? (data.fo_entry_confluence as Record<string, unknown>)
         : {};
+    const ruleSetsRaw =
+      data.rule_sets && typeof data.rule_sets === 'object'
+        ? (data.rule_sets as Record<string, unknown>)
+        : null;
+    const ruleSetItemsRaw =
+      ruleSetsRaw &&
+      ruleSetsRaw.new_rules_items &&
+      typeof ruleSetsRaw.new_rules_items === 'object'
+        ? (ruleSetsRaw.new_rules_items as Record<string, unknown>)
+        : {};
     const rawLotOverride = data.custom_lot_size_override;
     const parsedLotOverride =
       rawLotOverride === null || rawLotOverride === undefined || Number(rawLotOverride) === 0
@@ -327,6 +337,25 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
         require_ema9_ema21_alignment: Boolean(foConfluenceRaw.require_ema9_ema21_alignment ?? true),
         swing_lookback_candles: clampNum(foConfluenceRaw.swing_lookback_candles, 3, 20, 8, true),
       },
+      rule_sets: ruleSetsRaw
+        ? {
+            old_rules_enabled: Boolean(ruleSetsRaw.old_rules_enabled ?? true),
+            new_rules_enabled: Boolean(ruleSetsRaw.new_rules_enabled ?? (foConfluenceRaw.enabled ?? true)),
+            active_rule_set:
+              ruleSetsRaw.old_rules_enabled === false && ruleSetsRaw.new_rules_enabled === false
+                ? 'NONE'
+                : ruleSetsRaw.old_rules_enabled === false
+                ? 'NEW_RULES'
+                : ruleSetsRaw.new_rules_enabled === false
+                ? 'OLD_RULES'
+                : 'BOTH',
+            new_rules_items: {
+              fo_price_action_confluence: Boolean(
+                ruleSetItemsRaw.fo_price_action_confluence ?? foConfluenceRaw.enabled ?? true
+              ),
+            },
+          }
+        : undefined,
       require_candle_close_confirmation: Boolean(data.require_candle_close_confirmation ?? true),
       require_vwap_alignment: Boolean(data.require_vwap_alignment ?? true),
       sideways_market_filter_enabled: Boolean(data.sideways_market_filter_enabled ?? true),
@@ -531,6 +560,32 @@ export async function saveGlobalAdminSettingsToFirestore(
       require_ema9_ema21_alignment: Boolean(config.fo_entry_confluence?.require_ema9_ema21_alignment ?? true),
       swing_lookback_candles: clampNum(config.fo_entry_confluence?.swing_lookback_candles, 3, 20, 8, true),
     },
+    rule_sets: (() => {
+      const oldEnabled = Boolean(config.rule_sets?.old_rules_enabled ?? true);
+      const newEnabled = Boolean(
+        config.rule_sets?.new_rules_enabled ?? (config.fo_entry_confluence?.enabled ?? true)
+      );
+      const activeMode =
+        oldEnabled && newEnabled
+          ? ('BOTH' as const)
+          : oldEnabled
+          ? ('OLD_RULES' as const)
+          : newEnabled
+          ? ('NEW_RULES' as const)
+          : ('NONE' as const);
+      return {
+        old_rules_enabled: oldEnabled,
+        new_rules_enabled: newEnabled,
+        active_rule_set: activeMode,
+        new_rules_items: {
+          fo_price_action_confluence: Boolean(
+            config.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+              config.fo_entry_confluence?.enabled ??
+              true
+          ),
+        },
+      };
+    })(),
     strike_selection_mode: 'ATM_OR_1_ITM' as const,
     target_delta_min: deltaMin,
     target_delta_max: Number(deltaMax.toFixed(2)),

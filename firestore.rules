@@ -172,6 +172,30 @@ service cloud.firestore {
         f.swing_lookback_candles is number && f.swing_lookback_candles >= 3 && f.swing_lookback_candles <= 20;
     }
 
+    function isValidRuleSets(r) {
+      return r is map &&
+        r.keys().hasAll([
+          'old_rules_enabled',
+          'new_rules_enabled',
+          'active_rule_set',
+          'new_rules_items'
+        ]) &&
+        r.keys().hasOnly([
+          'old_rules_enabled',
+          'new_rules_enabled',
+          'active_rule_set',
+          'new_rules_items'
+        ]) &&
+        r.old_rules_enabled is bool &&
+        r.new_rules_enabled is bool &&
+        r.active_rule_set is string &&
+        (r.active_rule_set == 'OLD_RULES' || r.active_rule_set == 'NEW_RULES' || r.active_rule_set == 'BOTH' || r.active_rule_set == 'NONE') &&
+        r.new_rules_items is map &&
+        r.new_rules_items.keys().hasAll(['fo_price_action_confluence']) &&
+        r.new_rules_items.keys().hasOnly(['fo_price_action_confluence']) &&
+        r.new_rules_items.fo_price_action_confluence is bool;
+    }
+
     function requiredConfigKeys() {
       return [
         'configKey',
@@ -272,6 +296,7 @@ service cloud.firestore {
         'strategy_modules',
         'sensex_scalping',
         'fo_entry_confluence',
+        'rule_sets',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -349,6 +374,7 @@ service cloud.firestore {
         'strategy_modules',
         'sensex_scalping',
         'fo_entry_confluence',
+        'rule_sets',
         'strike_selection_mode',
         'target_delta_min',
         'target_delta_max',
@@ -494,6 +520,7 @@ service cloud.firestore {
         (!('strategy_modules' in data) || isValidStrategyModules(data.strategy_modules)) &&
         (!('sensex_scalping' in data) || isValidSensexScalping(data.sensex_scalping)) &&
         (!('fo_entry_confluence' in data) || isValidFoEntryConfluence(data.fo_entry_confluence)) &&
+        (!('rule_sets' in data) || isValidRuleSets(data.rule_sets)) &&
         isValidEntryFilters(data) &&
         isValidMomentumAndWindows(data) &&
         isValidStrikeAndExecution(data) &&

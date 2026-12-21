@@ -1,12 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Bell,
   BriefcaseBusiness,
   ChartCandlestick,
-  ChartNoAxesCombined,
   CheckCircle2,
-  CircleUser,
+  Compass,
   Download,
   Globe,
   History,
@@ -15,18 +13,19 @@ import {
   LogOut,
   Network,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
-  Settings,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Target,
   TrendingDown,
   TrendingUp,
-  Users,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
 import {
@@ -38,7 +37,6 @@ import {
   FOSignal,
   GlobalTradingMode,
   GlobalTradingModeStatus,
-  PerformanceDashboardResponse,
   ScannerState,
   TradeDirectionType,
   TradePnlFilterType,
@@ -57,15 +55,47 @@ import { MasterTradingControlPanel } from './MasterTradingControlPanel';
 import { AdminStrategyControlPanel } from './AdminStrategyControlPanel';
 import { ControlledBySettingsBanner } from './ControlledBySettingsBanner';
 
+const PrecisionTradingPanel = lazy(() =>
+  import('../PrecisionTradingPanel').then((m) => ({ default: m.PrecisionTradingPanel }))
+);
+const DirectionalMomentumPanel = lazy(() =>
+  import('../DirectionalMomentumPanel').then((m) => ({ default: m.DirectionalMomentumPanel }))
+);
+const HighVolumeOptionsPanel = lazy(() =>
+  import('../HighVolumeOptionsPanel').then((m) => ({ default: m.HighVolumeOptionsPanel }))
+);
+const AdminSensexControlsPanel = lazy(() =>
+  import('../AdminSensexControlsPanel').then((m) => ({ default: m.AdminSensexControlsPanel }))
+);
+const AdminStaticIpManagementPanel = lazy(() =>
+  import('./AdminStaticIpManagementPanel').then((m) => ({ default: m.AdminStaticIpManagementPanel }))
+);
+
+export type SettingsSubTab =
+  | 'rules-control'
+  | 'strategies'
+  | 'api-status'
+  | 'static-ip'
+  | 'daily-target';
+
+export type StrategySubTab =
+  | 'precision-engine'
+  | 'qualified'
+  | 'directional-momentum'
+  | 'high-volume-options'
+  | 'sensex-options';
+
+const SettingsModuleFallback: React.FC = () => (
+  <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
+    <RefreshCw size={14} className="animate-spin text-orange-400" />
+    <span>Loading configuration panel...</span>
+  </div>
+);
+
 interface AdminTradingAndSystemViewsProps {
-  section:
-    | 'live-trading'
-    | 'qualified'
-    | 'trade-history'
-    | 'api-status'
-    | 'reports'
-    | 'notifications'
-    | 'settings';
+  section: 'live-trading' | 'trade-history' | 'settings';
+  initialSettingsSubTab?: SettingsSubTab;
+  initialStrategySubTab?: StrategySubTab;
   scannerState: ScannerState | null;
   subData: AdminDashboardData | null;
   foOverview: AdminFOMonitorOverview | null;
@@ -88,6 +118,8 @@ interface AdminTradingAndSystemViewsProps {
 
 export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProps> = ({
   section,
+  initialSettingsSubTab = 'rules-control',
+  initialStrategySubTab = 'precision-engine',
   scannerState,
   subData,
   foOverview,
@@ -107,6 +139,17 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   sessionMode,
   onSetSessionMode,
 }) => {
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>(initialSettingsSubTab);
+  const [strategySubTab, setStrategySubTab] = useState<StrategySubTab>(initialStrategySubTab);
+
+  useEffect(() => {
+    setSettingsSubTab(initialSettingsSubTab);
+  }, [initialSettingsSubTab]);
+
+  useEffect(() => {
+    setStrategySubTab(initialStrategySubTab);
+  }, [initialStrategySubTab]);
+
   // Live Trading Monitor: Angel Book state
   const [liveSubTab, setLiveSubTab] = useState<'positions' | 'accounts' | 'order-book'>('positions');
   const [angelBook, setAngelBook] = useState<AngelBookSnapshot | null>(null);
@@ -150,14 +193,8 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   const [connectingBroker, setConnectingBroker] = useState(false);
   const [showConnectForm, setShowConnectForm] = useState(false);
 
-  // Reports & Performance state
-  const [reportPeriod, setReportPeriod] = useState<'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ALL'>('MONTHLY');
-  const [reportDateFrom, setReportDateFrom] = useState('');
-  const [reportDateTo, setReportDateTo] = useState('');
-  const [reportData, setReportData] = useState<PerformanceDashboardResponse | null>(null);
-  const [monthlyRefData, setMonthlyRefData] = useState<PerformanceDashboardResponse | null>(null);
-  const [loadingReport, setLoadingReport] = useState(false);
-  const [exportingReport, setExportingReport] = useState(false);
+  // (Reports & standalone alerts moved out to keep Settings & navigation lean)
+  const [runningChecks, setRunningChecks] = useState(false);
 
   // Single Centralized Trading Mode state (Settings-only control)
   const [globalModeStatus, setGlobalModeStatus] = useState<GlobalTradingModeStatus | null>(null);
@@ -165,26 +202,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   const [switchingGlobalMode, setSwitchingGlobalMode] = useState(false);
   const [globalModeError, setGlobalModeError] = useState<string | null>(null);
 
-  // System Settings state (synced from foOverview.config)
   const cfg = foOverview?.config;
-  const [cfgAutoEnabled, setCfgAutoEnabled] = useState(false);
-  const [cfgScannerEnabled, setCfgScannerEnabled] = useState(true);
-  const [cfgSquareOffTime, setCfgSquareOffTime] = useState('15:15');
-  const [cfgTrailingSl, setCfgTrailingSl] = useState(false);
-  const [cfgRiskPerTrade, setCfgRiskPerTrade] = useState(2500);
-  const [cfgDailyLossLimit, setCfgDailyLossLimit] = useState(5000);
-  const [cfgMaxTrades, setCfgMaxTrades] = useState(2);
-  const [cfgMaxOpen, setCfgMaxOpen] = useState(2);
-  const [cfgSlPct, setCfgSlPct] = useState(15);
-  const [cfgRiskReward, setCfgRiskReward] = useState(2);
-  const [cfgNoRecovery, setCfgNoRecovery] = useState(true);
-  const [cfgNifty, setCfgNifty] = useState(true);
-  const [cfgBankNifty, setCfgBankNifty] = useState(true);
-  const [cfgFoStocks, setCfgFoStocks] = useState(true);
-  const [cfgCommodity, setCfgCommodity] = useState(true);
-  const [cfgInitialized, setCfgInitialized] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [runningChecks, setRunningChecks] = useState(false);
 
   const loadGlobalTradingMode = useCallback(async (forceRefresh = false) => {
     setLoadingGlobalMode(true);
@@ -207,27 +225,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       loadGlobalTradingMode(false);
     }
   }, [section, loadGlobalTradingMode]);
-
-  useEffect(() => {
-    if (cfg && !cfgInitialized) {
-      setCfgAutoEnabled(cfg.isAutoEnabled);
-      setCfgScannerEnabled(cfg.scannerEnabled !== false);
-      setCfgSquareOffTime(cfg.squareOffTime || '15:15');
-      setCfgTrailingSl(Boolean(cfg.trailingSlEnabled));
-      setCfgRiskPerTrade(cfg.riskAmountPerTradeInr || 2500);
-      setCfgDailyLossLimit(cfg.dailyLossLimitInr || 5000);
-      setCfgMaxTrades(cfg.maxNormalTrades || 2);
-      setCfgMaxOpen(cfg.maxOpenPositions || 2);
-      setCfgSlPct(cfg.stopLossPct || 15);
-      setCfgRiskReward(Math.max(2, cfg.riskRewardRatio || 2));
-      setCfgNoRecovery(cfg.noRecoveryAveraging !== false);
-      setCfgNifty(Boolean(cfg.instruments?.NIFTY));
-      setCfgBankNifty(Boolean(cfg.instruments?.BANKNIFTY));
-      setCfgFoStocks(Boolean(cfg.instruments?.FO_STOCKS));
-      setCfgCommodity(cfg.instruments?.COMMODITY !== false);
-      setCfgInitialized(true);
-    }
-  }, [cfg, cfgInitialized]);
 
   // Load Angel Book when opening Live Trading Monitor Order Book tab
   const loadAngelBook = useCallback(async () => {
@@ -269,10 +266,10 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }, [scannerState?.istTime]);
 
   useEffect(() => {
-    if (section === 'api-status') {
+    if (section === 'settings' && settingsSubTab === 'api-status') {
       checkServerHealth();
     }
-  }, [section, checkServerHealth]);
+  }, [section, settingsSubTab, checkServerHealth]);
 
   // Load Trading History
   const buildHistQuery = useCallback(() => {
@@ -310,34 +307,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     return () => window.clearTimeout(t);
   }, [section, loadTradeHistory]);
 
-  // Load Reports & Performance
-  const loadReport = useCallback(async () => {
-    setLoadingReport(true);
-    try {
-      const p = new URLSearchParams();
-      p.set('period', reportPeriod);
-      if (reportDateFrom) p.set('dateFrom', reportDateFrom);
-      if (reportDateTo) p.set('dateTo', reportDateTo);
-      const [res, monthRes] = await Promise.all([
-        authFetch(`/api/admin/performance/daily-report?${p.toString()}`, { cache: 'no-store' }),
-        authFetch('/api/admin/performance/daily-report?period=MONTHLY', { cache: 'no-store' }),
-      ]);
-      const json = await safeJsonResponse(res);
-      const monthJson = await safeJsonResponse(monthRes);
-      if (res.ok && json) setReportData(json as PerformanceDashboardResponse);
-      if (monthRes.ok && monthJson) setMonthlyRefData(monthJson as PerformanceDashboardResponse);
-    } catch {
-      // non-fatal
-    } finally {
-      setLoadingReport(false);
-    }
-  }, [reportPeriod, reportDateFrom, reportDateTo]);
-
-  useEffect(() => {
-    if (section === 'reports') {
-      loadReport();
-    }
-  }, [section, loadReport]);
+  // (Standalone reports loader removed)
 
   // Active trades (from algoEngine)
   const activePositions: AlgoTradeOrder[] = useMemo(() => {
@@ -512,29 +482,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     }
   };
 
-  const handleDownloadCsv = async (endpoint: string, filename: string) => {
-    setExportingReport(true);
-    try {
-      const res = await authFetch(endpoint);
-      if (!res.ok) throw new Error('Failed to download report.');
-      const csv = await res.text();
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      onNotify('success', `Downloaded ${filename}.`);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Report download failed.');
-    } finally {
-      setExportingReport(false);
-    }
-  };
-
   const handleVerifyStaticIp = async () => {
     setVerifyingIp(true);
     try {
@@ -697,56 +644,6 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
           onNotify('error', errMsg);
         } finally {
           setSwitchingGlobalMode(false);
-        }
-      },
-    });
-  };
-
-  const handleSaveSystemSettings = (e: React.FormEvent) => {
-    e.preventDefault();
-    const enforcedRR = Math.max(2, Number(cfgRiskReward) || 2);
-    onConfirm({
-      title: 'Save System Trading Settings?',
-      message: `Apply Auto Trading ${cfgAutoEnabled ? 'ON' : 'OFF'}, Scanner ${cfgScannerEnabled ? 'ON' : 'OFF'}, Max ${cfgMaxTrades} trades/day, Risk ${formatInrCompact(cfgRiskPerTrade)}/trade, and Daily Loss Limit ${formatInrCompact(cfgDailyLossLimit)}.`,
-      confirmLabel: 'Confirm & Save Settings',
-      tone: 'primary',
-      onConfirm: async () => {
-        setSavingSettings(true);
-        try {
-          const res = await authFetch('/api/admin/fo/config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              isAutoEnabled: cfgAutoEnabled,
-              scannerEnabled: cfgScannerEnabled,
-              instruments: {
-                NIFTY: cfgNifty,
-                BANKNIFTY: cfgBankNifty,
-                FO_STOCKS: cfgFoStocks,
-                COMMODITY: cfgCommodity,
-              },
-              riskRewardRatio: enforcedRR,
-              fixedLots: cfg?.fixedLots || 1,
-              riskAmountPerTradeInr: cfgRiskPerTrade,
-              stopLossPct: cfgSlPct,
-              targetPct: Number((cfgSlPct * enforcedRR).toFixed(2)),
-              dailyLossLimitInr: cfgDailyLossLimit,
-              maxNormalTrades: cfgMaxTrades,
-              maxRecoveryTrades: cfgNoRecovery ? 0 : 2,
-              maxOpenPositions: cfgMaxOpen,
-              noRecoveryAveraging: cfgNoRecovery,
-              squareOffTime: cfgSquareOffTime,
-              trailingSlEnabled: cfgTrailingSl,
-            }),
-          });
-          const json = await safeJsonResponse(res);
-          if (!res.ok || !json?.success) throw new Error(json?.error || 'Failed to save settings.');
-          if (json.overview) onFoOverviewUpdated(json.overview);
-          onNotify('success', 'System settings updated successfully.');
-        } catch (err: any) {
-          onNotify('error', err?.message || 'Unable to save system settings.');
-        } finally {
-          setSavingSettings(false);
         }
       },
     });
@@ -1157,9 +1054,93 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }
 
   // =========================================================================
-  // 6. QUALIFIED STOCKS / OPTIONS
+  // 6. QUALIFIED STOCKS / OPTIONS (Moved inside Settings -> Strategy Modules)
   // =========================================================================
-  if (section === 'qualified') {
+  const isShowingQualifiedInSettings =
+    section === 'settings' &&
+    settingsSubTab === 'strategies' &&
+    strategySubTab === 'qualified';
+
+  // Helper: Settings sub-tab navigation bar (shown at top of Settings page)
+  const renderSettingsSubTabs = () => {
+    const items: Array<{
+      id: SettingsSubTab;
+      label: string;
+      icon: React.ComponentType<{ size?: number; className?: string }>;
+    }> = [
+      { id: 'rules-control', label: 'Trading Rules & Global', icon: ShieldCheck },
+      { id: 'strategies', label: 'Strategy Modules', icon: Target },
+      { id: 'api-status', label: 'API Connection Status', icon: Network },
+      { id: 'static-ip', label: 'Static Outbound IP', icon: Globe },
+      { id: 'daily-target', label: 'Daily Target Calculator', icon: SlidersHorizontal },
+    ];
+    return (
+      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-2 flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="Settings Sections">
+        {items.map((item) => {
+          const Icon = item.icon;
+          const active = settingsSubTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setSettingsSubTab(item.id)}
+              className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap border cursor-pointer transition-colors ${
+                active
+                  ? 'bg-orange-500/18 border-orange-500/45 text-orange-200'
+                  : 'border-transparent text-slate-400 hover:text-white hover:bg-slate-800/60'
+              }`}
+            >
+              <Icon size={14} className={active ? 'text-orange-400' : 'text-slate-500'} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderStrategySubTabs = () => {
+    const items: Array<{
+      id: StrategySubTab;
+      label: string;
+      icon: React.ComponentType<{ size?: number; className?: string }>;
+    }> = [
+      { id: 'precision-engine', label: 'Precision Rules Engine', icon: Target },
+      { id: 'qualified', label: 'Qualified Stocks / Options', icon: Radar },
+      { id: 'directional-momentum', label: 'Directional Momentum', icon: Compass },
+      { id: 'high-volume-options', label: 'High Vol Options & Trail SL', icon: Activity },
+      { id: 'sensex-options', label: 'SENSEX Options (BSE)', icon: Zap },
+    ];
+    return (
+      <div className="bg-[#080E1B] border border-slate-800 rounded-xl p-1.5 flex items-center gap-1 overflow-x-auto" role="tablist" aria-label="Strategy Modules">
+        {items.map((item) => {
+          const Icon = item.icon;
+          const active = strategySubTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setStrategySubTab(item.id)}
+              className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap border cursor-pointer transition-colors ${
+                active
+                  ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
+                  : 'border-transparent text-slate-400 hover:text-white hover:bg-slate-800/50'
+              }`}
+            >
+              <Icon size={13} className={active ? 'text-sky-400' : 'text-slate-500'} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  if (isShowingQualifiedInSettings) {
     const formatExecStatus = (sig: FOSignal): { label: string; colorClass: string } => {
       switch (sig.orderExecutionStatus) {
         case 'OPEN':
@@ -1178,10 +1159,12 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     };
 
     return (
-      <div className="space-y-5 pb-fade-in">
+      <div className="space-y-4 pb-fade-in">
+        {renderSettingsSubTabs()}
+        {renderStrategySubTabs()}
         <ControlledBySettingsBanner
           moduleName="Qualified Stocks / Options"
-          summaryText="ATM F&O scanner, lot sizing, and auto-execution rules synced from Settings Console"
+          summaryText="ATM F&O scanner, lot sizing, and auto-execution rules synced from Settings"
         />
         {/* Fast-Moving ATM F&O Options Momentum Scanner Table */}
         <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
@@ -1705,9 +1688,9 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }
 
   // =========================================================================
-  // 8. API CONNECTION STATUS (NEVER DISPLAYS API SECRETS OR ACCESS TOKENS)
+  // 8. API CONNECTION STATUS (Moved inside Settings)
   // =========================================================================
-  if (section === 'api-status') {
+  if (section === 'settings' && settingsSubTab === 'api-status') {
     const conn = foOverview?.angelConnectivityStatus;
     const apiHealth = foOverview?.apiHealth;
     const ipStatus = conn?.staticIpVerificationStatus || 'PENDING';
@@ -1719,7 +1702,8 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     );
 
     return (
-      <div className="space-y-5 pb-fade-in">
+      <div className="space-y-4 pb-fade-in">
+        {renderSettingsSubTabs()}
         {/* Core Status Summary Row */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
@@ -2034,354 +2018,60 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   }
 
   // =========================================================================
-  // 9. REPORTS & PERFORMANCE
+  // 9. SETTINGS — UNIFIED RULES, API & CONFIGURATIONS WORKSPACE
   // =========================================================================
-  if (section === 'reports') {
-    const subSum = subData?.summary;
-    const periodSum = reportData?.periodSummary;
-    const todaySum = reportData?.todaySummary;
-    const monthSum = monthlyRefData?.periodSummary;
-    const breakdown = reportData?.dailyBreakdown || [];
-
-    const perfExportParams = new URLSearchParams();
-    perfExportParams.set('period', reportPeriod);
-    if (reportDateFrom) perfExportParams.set('dateFrom', reportDateFrom);
-    if (reportDateTo) perfExportParams.set('dateTo', reportDateTo);
-
+  if (settingsSubTab === 'strategies') {
     return (
-      <div className="space-y-5 pb-fade-in">
-        {/* KPI Summary Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-400">Total Subscribers</span>
-              <IconBadge icon={Users} tone="blue" size="xs" />
-            </div>
-            <div className="mt-1.5 text-xl font-bold font-mono tabular-nums text-white">
-              {subSum?.totalApprovedEmails ?? 0}
-            </div>
-            <div className="text-[11px] text-emerald-400 font-medium mt-0.5">
-              {subSum?.activeSubscriptionsCount ?? 0} active plans
-            </div>
-          </div>
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-400">Total Trades ({reportPeriod})</span>
-              <IconBadge icon={Activity} tone="navy" size="xs" />
-            </div>
-            <div className="mt-1.5 text-xl font-bold font-mono tabular-nums text-white">
-              {periodSum?.totalTrades ?? 0}
-            </div>
-            <div className="text-[11px] font-mono tabular-nums mt-0.5">
-              <span className="text-emerald-400">{periodSum?.winningTrades ?? 0} won</span>
-              <span className="text-slate-600 mx-1">·</span>
-              <span className="text-rose-400">{periodSum?.losingTrades ?? 0} failed/loss</span>
-            </div>
-          </div>
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-400">Daily Profit / Loss</span>
-              <IconBadge
-                icon={IndianRupee}
-                tone={(todaySum?.netPnl ?? 0) >= 0 ? 'green' : 'red'}
-                size="xs"
-              />
-            </div>
-            <div
-              className={`mt-1.5 text-xl font-bold font-mono tabular-nums ${
-                (todaySum?.netPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {formatInr(todaySum?.netPnl ?? 0, true)}
-            </div>
-            <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-              {todaySum?.totalTrades ?? 0} trade(s) today
-            </div>
-          </div>
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-400">Monthly Performance</span>
-              <IconBadge
-                icon={ChartNoAxesCombined}
-                tone={(monthSum?.netPnl ?? 0) >= 0 ? 'green' : 'red'}
-                size="xs"
-              />
-            </div>
-            <div
-              className={`mt-1.5 text-xl font-bold font-mono tabular-nums ${
-                (monthSum?.netPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {formatInr(monthSum?.netPnl ?? 0, true)}
-            </div>
-            <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-              Win rate {(monthSum?.winRatePct ?? 0).toFixed(1)}% · {monthSum?.totalTrades ?? 0} trades
-            </div>
-          </div>
-        </div>
-
-        {/* Filters & Downloads */}
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1 p-1 bg-[#070D19] border border-slate-800 rounded-lg">
-                {(['DAILY', 'WEEKLY', 'MONTHLY', 'ALL'] as const).map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setReportPeriod(p)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                      reportPeriod === p
-                        ? 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
-                        : 'text-slate-400 hover:text-white border border-transparent'
-                    }`}
-                  >
-                    {p === 'DAILY'
-                      ? 'Today'
-                      : p === 'WEEKLY'
-                      ? '7 Days'
-                      : p === 'MONTHLY'
-                      ? '30 Days'
-                      : 'All Time'}
-                  </button>
-                ))}
-              </div>
-              <input
-                type="date"
-                value={reportDateFrom}
-                onChange={(e) => setReportDateFrom(e.target.value)}
-                aria-label="Report start date"
-                className="h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-              />
-              <span className="text-xs text-slate-500">to</span>
-              <input
-                type="date"
-                value={reportDateTo}
-                onChange={(e) => setReportDateTo(e.target.value)}
-                aria-label="Report end date"
-                className="h-9 px-2.5 rounded-lg border border-slate-700 bg-[#070D19] text-xs font-mono text-white focus:outline-none focus:border-orange-500"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={exportingReport}
-                onClick={() =>
-                  handleDownloadCsv(
-                    `/api/admin/performance/export?${perfExportParams.toString()}`,
-                    `profit_bull_performance_${reportPeriod.toLowerCase()}.csv`
-                  )
-                }
-                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-              >
-                <Download size={13} />
-                <span>Performance CSV</span>
-              </button>
-              <button
-                type="button"
-                disabled={exportingReport}
-                onClick={() =>
-                  handleDownloadCsv(
-                    '/api/admin/subscriptions/export',
-                    `profit_bull_subscribers_${new Date().toISOString().slice(0, 10)}.csv`
-                  )
-                }
-                className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-              >
-                <Download size={13} />
-                <span>Subscribers CSV</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                  <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-4 text-right">Total Trades</th>
-                  <th className="py-2.5 px-4 text-right">Successful</th>
-                  <th className="py-2.5 px-4 text-right">Failed / Loss</th>
-                  <th className="py-2.5 px-4 text-right">Win Rate</th>
-                  <th className="py-2.5 px-4 text-right">Net P&amp;L</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {loadingReport && breakdown.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
-                      Loading performance report...
-                    </td>
-                  </tr>
-                ) : breakdown.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
-                      No trades recorded in this date range.
-                    </td>
-                  </tr>
-                ) : (
-                  breakdown.map((day) => (
-                    <tr key={day.date} className="hover:bg-[#0F182B]/60 transition-colors">
-                      <td className="py-2.5 px-4 font-mono tabular-nums font-medium text-white">
-                        {day.date}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">
-                        {day.totalTrades}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-400">
-                        {day.winningTrades}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-rose-400">
-                        {day.losingTrades}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">
-                        {day.winRatePct.toFixed(1)}%
-                      </td>
-                      <td
-                        className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
-                          day.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
-                        {formatInr(day.netPnl, true)}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // 10. NOTIFICATIONS
-  // =========================================================================
-  if (section === 'notifications') {
-    const alerts = foOverview?.unresolvedAlerts || [];
-    const notifications = subData?.notifications || [];
-    const auditLogs = subData?.auditLogs || [];
-
-    return (
-      <div className="space-y-5 pb-fade-in">
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <IconBadge icon={Bell} tone={alerts.length > 0 ? 'orange' : 'navy'} size="md" className="mt-0.5" />
-              <div>
-                <h2 className="font-display text-base font-bold text-white">
-                  Active System &amp; Risk Alerts ({alerts.length})
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Broker connectivity notices, static IP warnings, and open position alerts.
-                </p>
-              </div>
-            </div>
-          </div>
-          {alerts.length === 0 ? (
-            <div className="px-5 py-6 text-xs text-slate-400 flex items-center gap-2">
-              <CheckCircle2 size={15} className="text-emerald-400" />
-              <span>All clear — no unresolved alerts.</span>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-800/70">
-              {alerts.map((al) => (
-                <div
-                  key={al.id}
-                  className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                >
-                  <div>
-                    <div className="font-semibold text-rose-400">
-                      {al.symbol} · {al.severity}
-                    </div>
-                    <div className="text-slate-300 mt-0.5">{al.message}</div>
-                    <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                      {formatDateTimeShort(al.createdAt)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busyActionId === al.id}
-                    onClick={() => handleResolveAlert(al.id)}
-                    className="px-3 py-1.5 rounded-md border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium whitespace-nowrap cursor-pointer transition-colors"
-                  >
-                    Resolve
-                  </button>
-                </div>
-              ))}
-            </div>
+      <div className="space-y-4 pb-fade-in">
+        {renderSettingsSubTabs()}
+        {renderStrategySubTabs()}
+        <Suspense fallback={<SettingsModuleFallback />}>
+          {strategySubTab === 'precision-engine' && (
+            <PrecisionTradingPanel
+              isAdmin
+              onNotify={onNotify}
+              onOpenMasterControl={() => setSettingsSubTab('rules-control')}
+            />
           )}
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90">
-              <h3 className="font-display text-sm font-bold text-white">
-                Subscriber Notifications ({notifications.length})
-              </h3>
-            </div>
-            <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto">
-              {notifications.length === 0 ? (
-                <div className="p-5 text-xs text-slate-400">No subscriber notifications sent yet.</div>
-              ) : (
-                notifications.slice(0, 20).map((n) => (
-                  <div key={n.id} className="px-5 py-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-white">{n.subject}</span>
-                      <span className="font-mono text-[11px] text-slate-500">
-                        {formatDateTimeShort(n.sentAt)}
-                      </span>
-                    </div>
-                    <div className="text-slate-400 mt-0.5 line-clamp-2">{n.body}</div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90">
-              <h3 className="font-display text-sm font-bold text-white">
-                Recent Admin Activity ({auditLogs.length})
-              </h3>
-            </div>
-            <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto">
-              {auditLogs.length === 0 ? (
-                <div className="p-5 text-xs text-slate-400">No recent admin audit events.</div>
-              ) : (
-                auditLogs.slice(0, 20).map((log) => (
-                  <div key={log.id} className="px-5 py-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-white">
-                        {log.action.replace(/_/g, ' ')}
-                      </span>
-                      <span className="font-mono text-[11px] text-slate-500">
-                        {formatDateTimeShort(log.createdAt)}
-                      </span>
-                    </div>
-                    <div className="text-slate-400 mt-0.5">
-                      {log.actorEmail}
-                      {log.targetEmail ? ` → ${log.targetEmail}` : ''}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+          {strategySubTab === 'directional-momentum' && (
+            <DirectionalMomentumPanel isAdmin onNotify={onNotify} />
+          )}
+          {strategySubTab === 'high-volume-options' && (
+            <HighVolumeOptionsPanel isAdmin onNotify={onNotify} />
+          )}
+          {strategySubTab === 'sensex-options' && (
+            <AdminSensexControlsPanel onNotify={onNotify} />
+          )}
+        </Suspense>
       </div>
     );
   }
 
-  // =========================================================================
-  // 11. SYSTEM SETTINGS — SINGLE CONSOLIDATED MASTER TRADING CONTROL PANEL
-  // =========================================================================
+  if (settingsSubTab === 'static-ip') {
+    return (
+      <div className="space-y-4 pb-fade-in">
+        {renderSettingsSubTabs()}
+        <Suspense fallback={<SettingsModuleFallback />}>
+          <AdminStaticIpManagementPanel onNotify={onNotify} />
+        </Suspense>
+      </div>
+    );
+  }
+
+  if (settingsSubTab === 'daily-target') {
+    return (
+      <div className="space-y-4 pb-fade-in">
+        {renderSettingsSubTabs()}
+        <AdminStrategyControlPanel onNotify={onNotify} />
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-5 pb-fade-in">
-      <AdminStrategyControlPanel onNotify={onNotify} />
+    <div className="space-y-4 pb-fade-in">
+      {renderSettingsSubTabs()}
       <MasterTradingControlPanel
+        initialTab="trading-rules-control"
         globalModeStatus={globalModeStatus}
         activeGlobalMode={activeGlobalMode}
         switchingGlobalMode={switchingGlobalMode}

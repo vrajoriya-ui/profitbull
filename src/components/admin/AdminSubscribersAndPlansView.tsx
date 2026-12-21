@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   CircleUser,
@@ -38,7 +38,8 @@ import {
 } from './AdminProfitLockOverrideModal';
 
 interface AdminSubscribersAndPlansViewProps {
-  section: 'subscribers' | 'approvals' | 'plans';
+  section: 'subscribers' | 'plans';
+  initialSubTab?: 'directory' | 'approvals';
   data: AdminDashboardData | null;
   loading: boolean;
   onDataUpdated: (next: AdminDashboardData) => void;
@@ -49,6 +50,7 @@ interface AdminSubscribersAndPlansViewProps {
 
 export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansViewProps> = ({
   section,
+  initialSubTab = 'directory',
   data,
   loading,
   onDataUpdated,
@@ -56,6 +58,11 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   onConfirm,
   onViewSubscriberTrades,
 }) => {
+  const [subTab, setSubTab] = useState<'directory' | 'approvals'>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'PENDING' | 'EXPIRED' | 'DEACTIVATED'>('ALL');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -436,11 +443,358 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   };
 
   // =========================================================================
-  // 2. SUBSCRIBER MANAGEMENT
+  // 2. SUBSCRIBER MANAGEMENT (Directory + Merged Subscription Approval)
   // =========================================================================
   if (section === 'subscribers') {
+    const allRequests = data?.subscriptionRequests || [];
+    const pendingRequests = allRequests.filter((r) => r.status === 'PENDING');
+    const historyRequests = allRequests.filter((r) => r.status !== 'PENDING');
+
+    const renderSubTabHeader = () => (
+      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5" role="tablist" aria-label="Subscriber Management views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'directory'}
+            onClick={() => setSubTab('directory')}
+            className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
+              subTab === 'directory'
+                ? 'bg-orange-500/20 text-orange-200 border border-orange-500/45'
+                : 'text-slate-400 hover:text-white border border-transparent hover:bg-slate-800/60'
+            }`}
+          >
+            <CircleUser size={14} />
+            <span>Subscribers Directory</span>
+            <span className="font-mono tabular-nums text-[11px] opacity-80">
+              ({data?.approvedEmails?.length || 0})
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'approvals'}
+            onClick={() => setSubTab('approvals')}
+            className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
+              subTab === 'approvals'
+                ? 'bg-orange-500/20 text-orange-200 border border-orange-500/45'
+                : 'text-slate-400 hover:text-white border border-transparent hover:bg-slate-800/60'
+            }`}
+          >
+            <ClipboardCheck size={14} />
+            <span>Subscription Approval</span>
+            <span
+              className={`font-mono tabular-nums text-[11px] font-bold px-1.5 py-0.5 rounded-md ${
+                pendingRequests.length > 0
+                  ? 'bg-orange-500 text-slate-950'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {pendingRequests.length}
+            </span>
+          </button>
+        </div>
+        <div className="text-[11px] text-slate-400 px-2 hidden sm:block">
+          Active plans: <strong className="font-mono text-emerald-400">{data?.summary.activeSubscriptionsCount ?? 0}</strong>
+          {' · '}
+          Pending: <strong className="font-mono text-orange-400">{pendingRequests.length}</strong>
+        </div>
+      </div>
+    );
+
+    if (subTab === 'approvals') {
+      return (
+        <div className="space-y-4 pb-fade-in">
+          {renderSubTabHeader()}
+          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-start gap-3">
+              <IconBadge
+                icon={ClipboardCheck}
+                tone={pendingRequests.length > 0 ? 'orange' : 'green'}
+                size="md"
+                className="mt-0.5"
+              />
+              <div>
+                <h2 className="font-display text-base font-bold text-white">
+                  Pending Subscription Requests ({pendingRequests.length})
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Choose a 1-month or 3-month plan and approve or reject incoming subscriber requests.
+                </p>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
+                    <th className="py-2.5 px-4">Mobile &amp; Name</th>
+                    <th className="py-2.5 px-4">Requested At</th>
+                    <th className="py-2.5 px-4">Assign Plan</th>
+                    <th className="py-2.5 px-4 text-right">Decision</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {pendingRequests.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-10 text-center text-slate-400">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 size={15} className="text-emerald-400" />
+                          <span>All caught up — no pending approval requests.</span>
+                        </span>
+                      </td>
+                    </tr>
+                  ) : (
+                    pendingRequests.map((req) => {
+                      const chosenPlan = reqPlanMap[req.id] || req.selectedPlanCode || 'MONTHLY';
+                      return (
+                        <tr key={req.id} className="hover:bg-[#0F182B]/60 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="font-mono font-semibold text-white">
+                              {req.mobileNumber}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {req.subscriberName || req.email || 'New Subscriber'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 font-mono text-slate-300">
+                            {formatDateTimeShort(req.requestedAt)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <select
+                              value={chosenPlan}
+                              onChange={(e) =>
+                                setReqPlanMap((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.value as SubscriptionPlanCode,
+                                }))
+                              }
+                              className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
+                            >
+                              <option value="MONTHLY">1-Month Plan</option>
+                              <option value="QUARTERLY">3-Month Plan</option>
+                            </select>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busyId === `approve-${req.id}`}
+                                onClick={() => handleApproveRequest(req)}
+                                className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <CheckCircle2 size={12} />
+                                <span>Approve</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === `reject-${req.id}`}
+                                onClick={() => handleRejectRequest(req)}
+                                className="px-3 py-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <XCircle size={12} />
+                                <span>Reject</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {historyRequests.length > 0 && (
+            <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90">
+                <h3 className="text-sm font-bold text-white">
+                  Recent Approval Decisions ({historyRequests.length})
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
+                      <th className="py-2 px-4">Mobile</th>
+                      <th className="py-2 px-4">Plan</th>
+                      <th className="py-2 px-4">Decision</th>
+                      <th className="py-2 px-4">Validity</th>
+                      <th className="py-2 px-4 text-right">Password</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {historyRequests.slice(0, 15).map((req) => {
+                      const matchedApproved =
+                        req.status === 'APPROVED'
+                          ? (data?.approvedEmails || []).find(
+                              (rec) =>
+                                (rec.mobileNumber &&
+                                  req.mobileNumber &&
+                                  rec.mobileNumber.replace(/\D/g, '').slice(-10) ===
+                                    req.mobileNumber.replace(/\D/g, '').slice(-10)) ||
+                                (req.email &&
+                                  rec.email.toLowerCase() === req.email.toLowerCase())
+                            ) || null
+                          : null;
+                      return (
+                        <tr key={req.id} className="hover:bg-[#0F182B]/50 transition-colors">
+                          <td className="py-2.5 px-4 font-mono text-white">{req.mobileNumber}</td>
+                          <td className="py-2.5 px-4 text-slate-300">{req.selectedPlanName || '—'}</td>
+                          <td className="py-2.5 px-4">
+                            <span
+                              className={`font-semibold ${
+                                req.status === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {req.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-slate-400">
+                            {req.expiryDate ? `Until ${formatDateShort(req.expiryDate)}` : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            {matchedApproved ? (
+                              <button
+                                type="button"
+                                onClick={() => openPasswordModal(matchedApproved)}
+                                className={`px-2.5 py-1 rounded border font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                  matchedApproved.hasPassword
+                                    ? 'border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300'
+                                    : 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
+                                }`}
+                              >
+                                <KeyRound size={12} />
+                                <span>
+                                  {matchedApproved.hasPassword ? 'Reset Password' : 'Set Password'}
+                                </span>
+                              </button>
+                            ) : (
+                              <span className="text-slate-600">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {passwordModalTarget && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+              <div className="w-full max-w-md bg-[#0B1221] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden">
+                <div className="px-5 py-4 bg-[#0F182B] border-b border-slate-800 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <IconBadge icon={KeyRound} tone="orange" size="sm" />
+                    <div>
+                      <h3 className="font-display text-sm font-bold text-white">
+                        {passwordModalTarget.hasPassword
+                          ? 'Reset Subscriber Password'
+                          : 'Set Subscriber Password'}
+                      </h3>
+                      <p className="text-[11px] text-slate-400 font-mono">
+                        {passwordModalTarget.fullName
+                          ? `${passwordModalTarget.fullName} · `
+                          : ''}
+                        {passwordModalTarget.mobileNumber || passwordModalTarget.email}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closePasswordModal}
+                    aria-label="Close modal"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <form onSubmit={handleSaveSubscriberPassword} className="p-5 space-y-4">
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Passwords are stored securely as salted cryptographic hashes in Firestore.
+                  </p>
+                  {passwordModalError && (
+                    <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
+                      {passwordModalError}
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      New Password <span className="text-rose-400">*</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showModalPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={modalPassword}
+                        onChange={(e) => {
+                          setModalPassword(e.target.value);
+                          if (passwordModalError) setPasswordModalError(null);
+                        }}
+                        placeholder="Minimum 6 characters"
+                        className="w-full h-10 pl-3 pr-10 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowModalPassword((v) => !v)}
+                        aria-label={showModalPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        {showModalPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Confirm Password <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type={showModalPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={modalPasswordConfirm}
+                      onChange={(e) => {
+                        setModalPasswordConfirm(e.target.value);
+                        if (passwordModalError) setPasswordModalError(null);
+                      }}
+                      placeholder="Re-enter password"
+                      className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={closePasswordModal}
+                      disabled={savingPassword}
+                      className="h-9 px-4 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingPassword}
+                      className="h-9 px-4 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <KeyRound size={13} />
+                      <span>{savingPassword ? 'Saving...' : 'Save Password'}</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="space-y-4 pb-fade-in">
+        {renderSubTabHeader()}
         <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
           <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -882,307 +1236,6 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
     );
   }
 
-  // =========================================================================
-  // 3. SUBSCRIPTION APPROVAL
-  // =========================================================================
-  if (section === 'approvals') {
-    const allRequests = data?.subscriptionRequests || [];
-    const pendingRequests = allRequests.filter((r) => r.status === 'PENDING');
-    const historyRequests = allRequests.filter((r) => r.status !== 'PENDING');
-
-    return (
-      <div className="space-y-5 pb-fade-in">
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex items-start gap-3">
-            <IconBadge
-              icon={ClipboardCheck}
-              tone={pendingRequests.length > 0 ? 'orange' : 'green'}
-              size="md"
-              className="mt-0.5"
-            />
-            <div>
-              <h2 className="font-display text-base font-bold text-white">
-                Pending Subscription Requests ({pendingRequests.length})
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Choose a 1-month or 3-month plan and approve or reject incoming subscriber requests.
-              </p>
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                  <th className="py-2.5 px-4">Mobile &amp; Name</th>
-                  <th className="py-2.5 px-4">Requested At</th>
-                  <th className="py-2.5 px-4">Assign Plan</th>
-                  <th className="py-2.5 px-4 text-right">Decision</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {pendingRequests.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="py-10 text-center text-slate-400">
-                      <span className="inline-flex items-center gap-1.5">
-                        <CheckCircle2 size={15} className="text-emerald-400" />
-                        <span>All caught up — no pending approval requests.</span>
-                      </span>
-                    </td>
-                  </tr>
-                ) : (
-                  pendingRequests.map((req) => {
-                    const chosenPlan = reqPlanMap[req.id] || req.selectedPlanCode || 'MONTHLY';
-                    return (
-                      <tr key={req.id} className="hover:bg-[#0F182B]/60 transition-colors">
-                        <td className="py-3 px-4">
-                          <div className="font-mono font-semibold text-white">
-                            {req.mobileNumber}
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            {req.subscriberName || req.email || 'New Subscriber'}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 font-mono text-slate-300">
-                          {formatDateTimeShort(req.requestedAt)}
-                        </td>
-                        <td className="py-3 px-4">
-                          <select
-                            value={chosenPlan}
-                            onChange={(e) =>
-                              setReqPlanMap((prev) => ({
-                                ...prev,
-                                [req.id]: e.target.value as SubscriptionPlanCode,
-                              }))
-                            }
-                            className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#070D19] text-xs text-white focus:outline-none focus:border-orange-500"
-                          >
-                            <option value="MONTHLY">1-Month Plan</option>
-                            <option value="QUARTERLY">3-Month Plan</option>
-                          </select>
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={busyId === `approve-${req.id}`}
-                              onClick={() => handleApproveRequest(req)}
-                              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                            >
-                              <CheckCircle2 size={12} />
-                              <span>Approve</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyId === `reject-${req.id}`}
-                              onClick={() => handleRejectRequest(req)}
-                              className="px-3 py-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                            >
-                              <XCircle size={12} />
-                              <span>Reject</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {historyRequests.length > 0 && (
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#0F182B]/70 border-b border-slate-800/90">
-              <h3 className="text-sm font-bold text-white">
-                Recent Approval Decisions ({historyRequests.length})
-              </h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                    <th className="py-2 px-4">Mobile</th>
-                    <th className="py-2 px-4">Plan</th>
-                    <th className="py-2 px-4">Decision</th>
-                    <th className="py-2 px-4">Validity</th>
-                    <th className="py-2 px-4 text-right">Password</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {historyRequests.slice(0, 15).map((req) => {
-                    const matchedApproved =
-                      req.status === 'APPROVED'
-                        ? (data?.approvedEmails || []).find(
-                            (rec) =>
-                              (rec.mobileNumber &&
-                                req.mobileNumber &&
-                                rec.mobileNumber.replace(/\D/g, '').slice(-10) ===
-                                  req.mobileNumber.replace(/\D/g, '').slice(-10)) ||
-                              (req.email &&
-                                rec.email.toLowerCase() === req.email.toLowerCase())
-                          ) || null
-                        : null;
-                    return (
-                      <tr key={req.id} className="hover:bg-[#0F182B]/50 transition-colors">
-                        <td className="py-2.5 px-4 font-mono text-white">{req.mobileNumber}</td>
-                        <td className="py-2.5 px-4 text-slate-300">{req.selectedPlanName || '—'}</td>
-                        <td className="py-2.5 px-4">
-                          <span
-                            className={`font-semibold ${
-                              req.status === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {req.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-4 font-mono text-slate-400">
-                          {req.expiryDate ? `Until ${formatDateShort(req.expiryDate)}` : '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          {matchedApproved ? (
-                            <button
-                              type="button"
-                              onClick={() => openPasswordModal(matchedApproved)}
-                              className={`px-2.5 py-1 rounded border font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                                matchedApproved.hasPassword
-                                  ? 'border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300'
-                                  : 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
-                              }`}
-                            >
-                              <KeyRound size={12} />
-                              <span>
-                                {matchedApproved.hasPassword ? 'Reset Password' : 'Set Password'}
-                              </span>
-                            </button>
-                          ) : (
-                            <span className="text-slate-600">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {passwordModalTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-            <div className="w-full max-w-md bg-[#0B1221] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden">
-              <div className="px-5 py-4 bg-[#0F182B] border-b border-slate-800 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <IconBadge icon={KeyRound} tone="orange" size="sm" />
-                  <div>
-                    <h3 className="font-display text-sm font-bold text-white">
-                      {passwordModalTarget.hasPassword
-                        ? 'Reset Subscriber Password'
-                        : 'Set Subscriber Password'}
-                    </h3>
-                    <p className="text-[11px] text-slate-400 font-mono">
-                      {passwordModalTarget.fullName
-                        ? `${passwordModalTarget.fullName} · `
-                        : ''}
-                      {passwordModalTarget.mobileNumber || passwordModalTarget.email}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={closePasswordModal}
-                  aria-label="Close modal"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-              <form onSubmit={handleSaveSubscriberPassword} className="p-5 space-y-4">
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Passwords are stored securely as salted cryptographic hashes in Firestore. The
-                  subscriber must enter this password along with their registered Email or Mobile
-                  Number to log in.
-                </p>
-
-                {passwordModalError && (
-                  <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
-                    {passwordModalError}
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    New Password <span className="text-rose-400">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showModalPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      autoComplete="new-password"
-                      value={modalPassword}
-                      onChange={(e) => {
-                        setModalPassword(e.target.value);
-                        if (passwordModalError) setPasswordModalError(null);
-                      }}
-                      placeholder="Minimum 6 characters"
-                      className="w-full h-10 pl-3 pr-10 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowModalPassword((v) => !v)}
-                      aria-label={showModalPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                    >
-                      {showModalPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Confirm Password <span className="text-rose-400">*</span>
-                  </label>
-                  <input
-                    type={showModalPassword ? 'text' : 'password'}
-                    required
-                    minLength={6}
-                    autoComplete="new-password"
-                    value={modalPasswordConfirm}
-                    onChange={(e) => {
-                      setModalPasswordConfirm(e.target.value);
-                      if (passwordModalError) setPasswordModalError(null);
-                    }}
-                    placeholder="Re-enter password"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-700 bg-[#070D19] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-                  <button
-                    type="button"
-                    onClick={closePasswordModal}
-                    disabled={savingPassword}
-                    className="h-9 px-4 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingPassword}
-                    className="h-9 px-4 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <KeyRound size={13} />
-                    <span>{savingPassword ? 'Saving...' : 'Save Password'}</span>
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
 
   // =========================================================================
   // 4. SUBSCRIPTION PLANS

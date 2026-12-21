@@ -2,22 +2,11 @@ import React from 'react';
 import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
 
 export type AdminNavSection =
-  | 'dashboard'
   | 'autonomous-trading'
   | 'subscribers'
-  | 'approvals'
   | 'plans'
   | 'live-trading'
-  | 'precision-engine'
-  | 'qualified'
-  | 'directional-momentum'
-  | 'high-volume-options'
-  | 'sensex-options'
   | 'trade-history'
-  | 'api-status'
-  | 'static-ip'
-  | 'reports'
-  | 'notifications'
   | 'settings';
 
 export interface ConfirmDialogState {
