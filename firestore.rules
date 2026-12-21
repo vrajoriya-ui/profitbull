@@ -1311,5 +1311,11 @@ service cloud.firestore {
         isAdmin();
       allow delete: if false;
     }
+
+    // TradingView Webhook Audit Logs (server Admin SDK writes only; admin read-only)
+    match /webhook_logs/{logId} {
+      allow get, list: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }

@@ -2346,6 +2346,45 @@ class SensexOptionsEngine {
     return rows.map((r) => this.mapTradeRow(r));
   }
 
+  public hasOpenDirectionalPosition(optionType: 'CE' | 'PE', subscriberId?: string): boolean {
+    const openTrades = this.getOpenTrades(subscriberId);
+    return openTrades.some((t) => String(t.optionType || '').toUpperCase() === optionType);
+  }
+
+  public async getBestWebhookCandidate(
+    optionType: 'CE' | 'PE'
+  ): Promise<{ tradingsymbol: string; signalId: string } | null> {
+    if (this.optionChain.length === 0) {
+      await this.refreshMarketData(true);
+    }
+    const primary =
+      optionType === 'CE'
+        ? this.scannerState.buyCeSignals[0]
+        : this.scannerState.buyPeSignals[0];
+    if (primary) {
+      return { tradingsymbol: primary.tradingsymbol, signalId: primary.signalId };
+    }
+    const fallbackMatches = this.scannerState.noTradeSignals
+      .filter((s) => s.optionType === optionType && s.verifiedFromScripMaster)
+      .sort((a, b) => {
+        const aAtm = a.moneyness === 'ATM' ? 1 : 0;
+        const bAtm = b.moneyness === 'ATM' ? 1 : 0;
+        if (bAtm !== aAtm) return bAtm - aAtm;
+        return (b.volume + b.openInterest) - (a.volume + a.openInterest);
+      });
+    if (fallbackMatches.length > 0) {
+      return {
+        tradingsymbol: fallbackMatches[0].tradingsymbol,
+        signalId: fallbackMatches[0].signalId,
+      };
+    }
+    const anyDir = this.scannerState.noTradeSignals.find((s) => s.optionType === optionType);
+    if (anyDir) {
+      return { tradingsymbol: anyDir.tradingsymbol, signalId: anyDir.signalId };
+    }
+    return null;
+  }
+
   private getTodayTrades(subscriberId: string, tradeDate: string): SensexTradeRecord[] {
     this.ensureTables();
     const db = getDb();

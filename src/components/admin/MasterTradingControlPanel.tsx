@@ -61,6 +61,7 @@ import {
   formatDateTimeShort,
   formatInr,
 } from './AdminConsoleShared';
+import { TradingViewWebhookCard } from './TradingViewWebhookCard';
 
 export type MasterControlTab = 'trading-rules-control' | 'rules' | 'broker' | 'manual' | 'system';
 
@@ -1974,6 +1975,9 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </div>
                     </div>
                   </div>
+
+                  {/* TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX) */}
+                  <TradingViewWebhookCard onNotify={onNotify} />
 
                   {/* Bottom Master Controls (Mobile Thumb Friendly) */}
                   <div className="rounded-xl bg-[#0B1221] border border-orange-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

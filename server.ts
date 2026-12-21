@@ -54,6 +54,14 @@ import {
   saveSubscriberProxy,
   verifySubscriberProxyIp,
 } from './server/subscriberProxyService.ts';
+import {
+  TRADINGVIEW_CHART_URL,
+  getRecentWebhookLogs,
+  getTradingViewWebhookConfig,
+  processTradingViewWebhookAlert,
+  setTradingViewLiveExecution,
+  verifyTradingViewSecret,
+} from './server/tradingViewWebhookService.ts';
 import type { Request, Response, NextFunction } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -352,6 +360,33 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Autonomous scheduler tick failed.',
+      });
+    }
+  });
+
+  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
+  // Validated strictly via timing-safe comparison against process.env.TV_WEBHOOK_SECRET (fail-closed).
+  app.post('/api/webhooks/tradingview', adminRateLimiter, async (req, res) => {
+    try {
+      const payload = req.body && typeof req.body === 'object' ? req.body : {};
+      const providedSecret =
+        (payload as any).secret ?? req.headers['x-webhook-secret'] ?? '';
+      const authCheck = verifyTradingViewSecret(providedSecret);
+      if (!authCheck.ok) {
+        return res.status(authCheck.statusCode).json({
+          success: false,
+          errorCode: authCheck.errorCode,
+          error: authCheck.error,
+        });
+      }
+
+      const result = await processTradingViewWebhookAlert(payload);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(result.httpStatus).json(result.response);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'TradingView webhook processing error.',
       });
     }
   });
@@ -6145,6 +6180,67 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Failed to load SENSEX admin settings.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Admin Console TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
+  // ============================================================================
+  app.get('/api/admin/tradingview/status', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const [config, logs] = await Promise.all([
+        getTradingViewWebhookConfig(),
+        getRecentWebhookLogs(5),
+      ]);
+      const baseUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const inferredProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+      const inferredHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+      const resolvedBase = baseUrl || (inferredHost ? `${inferredProto}://${inferredHost}` : '');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        liveExecutionEnabled: config.liveExecutionEnabled,
+        secretConfigured: Boolean(String(process.env.TV_WEBHOOK_SECRET || '').trim()),
+        firestoreSynced: config.firestoreSynced,
+        updatedAt: config.updatedAt,
+        webhookUrl: `${resolvedBase}/api/webhooks/tradingview`,
+        chartUrl: TRADINGVIEW_CHART_URL,
+        logs,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load TradingView webhook status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/tradingview/config', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+      const nextEnabled = Boolean(req.body?.liveExecutionEnabled);
+      const updated = await setTradingViewLiveExecution(nextEnabled, admin.email);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        liveExecutionEnabled: updated.liveExecutionEnabled,
+        firestoreSynced: updated.firestoreSynced,
+        updatedAt: updated.updatedAt,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update TradingView webhook setting.',
       });
     }
   });
