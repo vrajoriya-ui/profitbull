@@ -1954,8 +1954,23 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         </div>
                       </div>
 
-                      <div className="rounded-lg border border-dashed border-slate-800 bg-[#080E1B]/60 px-3.5 py-2.5 text-[11px] text-slate-400">
-                        Future trading rules added to Profit Bull will appear here under <strong className="text-slate-200">Option B — New Rules</strong> with their own ON/OFF switches.
+                      <div className="rounded-lg border border-dashed border-slate-800 bg-[#080E1B]/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span>
+                          New: <strong className="text-slate-200">9:15–9:20 AM First 5-Min Candle Breakout</strong> rulebook, Pine/Python pseudocode, and P&amp;L sandbox are ready for review.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            window.dispatchEvent(
+                              new CustomEvent('profitbull:open-settings-console', {
+                                detail: { subTab: 'strategies', strategyTab: 'first-5m-orb' },
+                              })
+                            )
+                          }
+                          className="text-orange-400 hover:text-orange-300 font-semibold whitespace-nowrap cursor-pointer"
+                        >
+                          Open Sandbox →
+                        </button>
                       </div>
                     </div>
                   </div>

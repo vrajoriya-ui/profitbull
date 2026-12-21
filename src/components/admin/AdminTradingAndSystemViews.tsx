@@ -4,6 +4,7 @@ import {
   BriefcaseBusiness,
   ChartCandlestick,
   CheckCircle2,
+  Clock,
   Compass,
   Download,
   Globe,
@@ -70,6 +71,9 @@ const AdminSensexControlsPanel = lazy(() =>
 const AdminStaticIpManagementPanel = lazy(() =>
   import('./AdminStaticIpManagementPanel').then((m) => ({ default: m.AdminStaticIpManagementPanel }))
 );
+const First5mOrbStrategyPanel = lazy(() =>
+  import('./First5mOrbStrategyPanel').then((m) => ({ default: m.First5mOrbStrategyPanel }))
+);
 
 export type SettingsSubTab =
   | 'rules-control'
@@ -83,7 +87,8 @@ export type StrategySubTab =
   | 'qualified'
   | 'directional-momentum'
   | 'high-volume-options'
-  | 'sensex-options';
+  | 'sensex-options'
+  | 'first-5m-orb';
 
 const SettingsModuleFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
@@ -1112,6 +1117,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       { id: 'directional-momentum', label: 'Directional Momentum', icon: Compass },
       { id: 'high-volume-options', label: 'High Vol Options & Trail SL', icon: Activity },
       { id: 'sensex-options', label: 'SENSEX Options (BSE)', icon: Zap },
+      { id: 'first-5m-orb', label: '9:15 First 5m Breakout', icon: Clock },
     ];
     return (
       <div className="bg-[#080E1B] border border-slate-800 rounded-xl p-1.5 flex items-center gap-1 overflow-x-auto" role="tablist" aria-label="Strategy Modules">
@@ -2041,6 +2047,13 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
           )}
           {strategySubTab === 'sensex-options' && (
             <AdminSensexControlsPanel onNotify={onNotify} />
+          )}
+          {strategySubTab === 'first-5m-orb' && (
+            <First5mOrbStrategyPanel
+              scannerState={scannerState}
+              onNotify={onNotify}
+              onOpenRulesControl={() => setSettingsSubTab('rules-control')}
+            />
           )}
         </Suspense>
       </div>
