@@ -961,6 +961,16 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     await persistConfig(draft);
   };
 
+  const handleInstantMasterAutoToggle = async (nextEnabled: boolean) => {
+    if (!draft || saving) return;
+    const nextDraft: SystemTradingConfig = {
+      ...draft,
+      auto_trading_enabled: nextEnabled,
+    };
+    setDraft(nextDraft);
+    await persistConfig(nextDraft);
+  };
+
   const handleResetUnsaved = () => {
     if (savedConfig) {
       setDraft(savedConfig);
@@ -1236,26 +1246,27 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       {draft && (
         <div className="px-5 py-3 bg-[#091020] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-4">
-            {/* Master Auto-Execute Mode */}
+            {/* Master Auto-Execute Mode (Real-Time Sync Across All Subscribers) */}
             <div className="flex items-center gap-2.5">
               <Zap
                 size={14}
                 className={draft.auto_trading_enabled ? 'text-emerald-400' : 'text-slate-500'}
               />
               <div className="text-xs">
-                <span className="font-semibold text-white">Auto-Execute Mode</span>
+                <span className="font-semibold text-white">Master Auto-Trading</span>
                 <span
                   className={`ml-1.5 font-mono text-[11px] font-semibold ${
-                    draft.auto_trading_enabled ? 'text-emerald-400' : 'text-slate-400'
+                    draft.auto_trading_enabled ? 'text-emerald-400' : 'text-amber-300'
                   }`}
                 >
-                  {draft.auto_trading_enabled ? 'ON' : 'OFF'}
+                  {draft.auto_trading_enabled ? 'ON (All Subscribers)' : 'OFF (Admin Locked)'}
                 </span>
               </div>
               <ToggleSwitch
                 checked={draft.auto_trading_enabled}
-                onChange={(v) => updateField('auto_trading_enabled', v)}
-                label="Master Auto-Execute Mode"
+                disabled={saving}
+                onChange={(v) => handleInstantMasterAutoToggle(v)}
+                label="Master Auto-Trading Mode (All Subscribers)"
               />
             </div>
 

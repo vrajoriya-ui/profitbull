@@ -1245,7 +1245,7 @@ async function startServer() {
       if (result.success && session.role !== 'ADMIN') {
         const subId = resolveAccountSubscriberId(session);
         foTradingEngine.updateStrategyConfig(
-          { executionMode: 'BROKER_LIVE', isAutoEnabled: true },
+          { executionMode: tradingModeService.getFoExecutionMode() },
           session.email,
           subId
         );
@@ -1488,12 +1488,20 @@ async function startServer() {
       })),
     ];
 
+    const globalConfig = foTradingEngine.getStrategyConfig();
     const subConfig = foTradingEngine.getStrategyConfig(session.subscriberId);
     const subBrokerStatus = subscriptionService.getBrokerStatusForSubscriber(session.email);
+    const effectiveSubAutoEnabled = Boolean(
+      globalConfig.isAutoEnabled &&
+        !globalConfig.emergencyStopActive &&
+        subConfig.isAutoEnabled &&
+        !subConfig.emergencyStopActive &&
+        foTradingEngine.isSubscriberAutoTradingAllowedByAdmin(session.subscriberId, session.email)
+    );
 
     return {
       ...baseAlgo,
-      isEnabled: subConfig.isAutoEnabled,
+      isEnabled: effectiveSubAutoEnabled,
       executionMode: tradingModeService.getFoExecutionMode(),
       availableCapital: availableCap,
       usedMargin: subProjection.usedMargin,
@@ -2088,34 +2096,39 @@ async function startServer() {
     }
   });
 
-  // Algo Trading Control Endpoints
-  app.post('/api/algo/toggle', (req, res) => {
+  // Algo Trading Control Endpoints (Strictly Admin-Controlled)
+  app.post('/api/algo/toggle', async (req, res) => {
     try {
       const session = (req as any).authSession;
-      const enabled = Boolean(req.body?.enabled);
-      const ipConn = angelBrokerService.getConnectivityStatus();
-      if (session?.role === 'ADMIN') {
-        algoEngine.setAlgoEnabled(enabled);
-        foTradingEngine.updateStrategyConfig({ isAutoEnabled: enabled }, session.email);
-        return res.json({
-          success: true,
-          isEnabled: enabled,
-          warning:
-            enabled && ipConn.liveOrdersBlocked && algoEngine.getState().executionMode === 'BROKER_LIVE'
-              ? `Auto-Trading armed, but live orders are held until Static IP verification passes (Actual: ${ipConn.actualOutgoingIp || 'checking'} vs Registered: ${ipConn.registeredStaticIp}).`
-              : undefined,
-          state: algoEngine.getState(),
+      if (!session || session.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'AUTO_TRADING_ADMIN_ONLY',
+          error: 'Auto-trading is managed by Admin only.',
         });
       }
-      const updatedCfg = foTradingEngine.updateStrategyConfig(
-        { isAutoEnabled: enabled },
-        session?.email || 'subscriber',
-        session?.subscriberId
-      );
+      const enabled = Boolean(req.body?.enabled);
+      const ipConn = angelBrokerService.getConnectivityStatus();
+      algoEngine.setAlgoEnabled(enabled);
+      foTradingEngine.updateStrategyConfig({ isAutoEnabled: enabled }, session.email);
+      await systemTradingConfigService
+        .saveAndApplyAllPersistent({ auto_trading_enabled: enabled }, session.email)
+        .catch(() => {});
+      subscriptionService
+        .syncAllSubscriberExecutionStatesToFirestore({
+          globalAutoTradingEnabled: enabled,
+          executionMode: tradingModeService.getMode(),
+          actorEmail: session.email,
+        })
+        .catch(() => {});
       return res.json({
         success: true,
-        isEnabled: updatedCfg.isAutoEnabled,
-        state: buildScopedAlgoState(algoEngine.getState(), session),
+        isEnabled: enabled,
+        warning:
+          enabled && ipConn.liveOrdersBlocked && algoEngine.getState().executionMode === 'BROKER_LIVE'
+            ? `Auto-Trading armed, but live orders are held until Static IP verification passes (Actual: ${ipConn.actualOutgoingIp || 'checking'} vs Registered: ${ipConn.registeredStaticIp}).`
+            : undefined,
+        state: algoEngine.getState(),
       });
     } catch (err: any) {
       return res.status(err?.statusCode || 400).json({
@@ -2364,11 +2377,7 @@ async function startServer() {
         });
         if (testRes.success) {
           const subId = resolveAccountSubscriberId(session);
-          foTradingEngine.updateStrategyConfig(
-            { isAutoEnabled: true },
-            session.email,
-            subId
-          );
+          // Never auto-enable subscriber auto-trading on broker connect; Admin controls auto-trading exclusively.
           foTradingEngine
             .reconcileBrokerOrderBook(subId, {
               role: 'SUBSCRIBER',
@@ -4193,6 +4202,59 @@ async function startServer() {
     }
   });
 
+  // Admin-only per-subscriber Auto-Trading ON/OFF control synced to Firestore in real time
+  app.post('/api/admin/subscribers/:id/auto-trading', requireAdmin, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      if (typeof req.body?.enabled !== 'boolean') {
+        return res.status(400).json({
+          success: false,
+          errorCode: 'INVALID_AUTO_TRADING_FLAG',
+          error: 'Boolean "enabled" flag is required.',
+        });
+      }
+      const enabled = Boolean(req.body.enabled);
+      const globalConfig = foTradingEngine.getStrategyConfig();
+      const globalMode = tradingModeService.getMode();
+
+      const result = await subscriptionService.setSubscriberAutoTradingByAdmin({
+        actorEmail: session.email,
+        approvedId: req.params.id,
+        enabled,
+        globalAutoTradingEnabled: Boolean(globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive),
+        executionMode: globalMode,
+        ipAddress: req.ip,
+      });
+
+      if (result.subscriberId) {
+        foTradingEngine.updateStrategyConfig(
+          { isAutoEnabled: enabled },
+          session.email,
+          result.subscriberId
+        );
+      }
+
+      res.json({
+        success: true,
+        record: result.record,
+        subscriberId: result.subscriberId,
+        autoTradingEnabled: enabled,
+        globalAutoTradingEnabled: Boolean(globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive),
+        executionMode: globalMode,
+        firestoreSynced: result.firestoreSynced,
+        dashboard: subscriptionService.getAdminDashboardData(),
+      });
+    } catch (err: any) {
+      const statusCode =
+        typeof err?.statusCode === 'number' ? err.statusCode : 400;
+      res.status(statusCode).json({
+        success: false,
+        errorCode: err?.errorCode || 'SUBSCRIBER_AUTO_TRADING_UPDATE_FAILED',
+        error: err?.message || 'Failed to update subscriber auto-trading permission.',
+      });
+    }
+  });
+
   app.patch('/api/admin/approved-emails/:id', async (req, res) => {
     try {
       const session = (req as any).authSession;
@@ -4743,6 +4805,13 @@ async function startServer() {
           },
           admin.email
         );
+        subscriptionService
+          .syncAllSubscriberExecutionStatesToFirestore({
+            globalAutoTradingEnabled: Boolean(config.isAutoEnabled && !config.emergencyStopActive),
+            executionMode: tradingModeService.getMode(),
+            actorEmail: admin.email,
+          })
+          .catch(() => {});
       }
       subscriptionService.logAudit({
         actorEmail: admin.email,
@@ -6857,6 +6926,13 @@ async function startServer() {
       });
 
       const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+      subscriptionService
+        .syncAllSubscriberExecutionStatesToFirestore({
+          globalAutoTradingEnabled: Boolean(updatedConfig.auto_trading_enabled),
+          executionMode: tradingModeService.getMode(),
+          actorEmail: admin.email,
+        })
+        .catch(() => {});
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,

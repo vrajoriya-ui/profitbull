@@ -607,9 +607,16 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
           <button
             type="button"
             onClick={handleAutoExecuteTop2HighVolume}
+            title={
+              !isAdminSession && foDashboard.autoTradingDiagnostic?.effectiveAutoEnabled === false
+                ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                : undefined
+            }
             disabled={
               isAutoExecutingTop2 ||
               session.tradingLocked ||
+              (!isAdminSession &&
+                foDashboard.autoTradingDiagnostic?.effectiveAutoEnabled === false) ||
               uniqueOpenPositions.length >= maxActiveTrades ||
               apiHealth?.status === 'DISCONNECTED'
             }
@@ -627,9 +634,16 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
           <button
             type="button"
             onClick={handleAutoExecuteNext}
+            title={
+              !isAdminSession && foDashboard.autoTradingDiagnostic?.effectiveAutoEnabled === false
+                ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                : undefined
+            }
             disabled={
               isAutoExecuting ||
               session.tradingLocked ||
+              (!isAdminSession &&
+                foDashboard.autoTradingDiagnostic?.effectiveAutoEnabled === false) ||
               session.remainingTrades <= 0 ||
               uniqueOpenPositions.length >= maxActiveTrades ||
               apiHealth?.status === 'DISCONNECTED'

@@ -394,6 +394,9 @@ export interface AutoTradingDiagnosticField {
 export interface AutoTradingDiagnosticReport {
   checkedAt: string;
   isConfirmedAutoTradingActive: boolean;
+  adminGlobalAutoEnabled?: boolean;
+  subscriberAutoEnabled?: boolean;
+  effectiveAutoEnabled?: boolean;
   brokerSessionVerified: boolean;
   executionMode: 'PAPER_TRADING' | 'BROKER_LIVE';
   verdict: 'AUTO TRADING ACTIVE' | 'SIGNAL ONLY — NOT EXECUTING LIVE' | 'PAPER TRADING MODE' | 'BROKER NOT AUTHENTICATED';
@@ -570,6 +573,9 @@ export interface ApprovedEmailRecord {
   sessionInfo?: SubscriberSessionSummary | null;
   hasPassword?: boolean;
   passwordUpdatedAt?: string | null;
+  autoTradingEnabled?: boolean;
+  autoTradingUpdatedAt?: string | null;
+  autoTradingUpdatedBy?: string | null;
 }
 
 export type SubscriptionRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';

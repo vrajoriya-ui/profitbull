@@ -586,6 +586,9 @@ service cloud.firestore {
         'proxy_updated_at',
         'passwordHash',
         'passwordUpdatedAt',
+        'autoTradingEnabled',
+        'autoTradingUpdatedAt',
+        'autoTradingUpdatedBy',
         'createdAt',
         'updatedAt',
         'firestoreUpdatedAt'
@@ -624,6 +627,9 @@ service cloud.firestore {
         'proxy_updated_at',
         'passwordHash',
         'passwordUpdatedAt',
+        'autoTradingEnabled',
+        'autoTradingUpdatedAt',
+        'autoTradingUpdatedBy',
         'updatedAt',
         'firestoreUpdatedAt'
       ];
@@ -669,7 +675,10 @@ service cloud.firestore {
         (!('proxy_verified_ip' in data) || isOptionalString(data.proxy_verified_ip, 64)) &&
         (!('proxy_updated_at' in data) || data.proxy_updated_at == null || data.proxy_updated_at is timestamp || (data.proxy_updated_at is string && data.proxy_updated_at.size() <= 64)) &&
         (!('passwordHash' in data) || isOptionalString(data.passwordHash, 512)) &&
-        (!('passwordUpdatedAt' in data) || data.passwordUpdatedAt == null || data.passwordUpdatedAt is timestamp || (data.passwordUpdatedAt is string && data.passwordUpdatedAt.size() <= 64));
+        (!('passwordUpdatedAt' in data) || data.passwordUpdatedAt == null || data.passwordUpdatedAt is timestamp || (data.passwordUpdatedAt is string && data.passwordUpdatedAt.size() <= 64)) &&
+        (!('autoTradingEnabled' in data) || data.autoTradingEnabled is bool) &&
+        (!('autoTradingUpdatedAt' in data) || data.autoTradingUpdatedAt == null || data.autoTradingUpdatedAt is timestamp || (data.autoTradingUpdatedAt is string && data.autoTradingUpdatedAt.size() <= 64)) &&
+        (!('autoTradingUpdatedBy' in data) || isOptionalString(data.autoTradingUpdatedBy, 160));
     }
 
     function isValidSubscriber(data, subscriberId) {
@@ -735,6 +744,54 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(mutableSubscriberKeys()) &&
         isAdmin();
       allow delete: if isValidId(subscriberId) && isAdmin();
+    }
+
+    function isValidSubscriberExecutionState(data, subscriberId) {
+      return data.keys().hasAll([
+          'subscriberId',
+          'autoTradingEnabled',
+          'globalAutoTradingEnabled',
+          'executionMode',
+          'updatedBy',
+          'updatedAt',
+          'firestoreUpdatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriberId',
+          'autoTradingEnabled',
+          'globalAutoTradingEnabled',
+          'executionMode',
+          'updatedBy',
+          'updatedAt',
+          'firestoreUpdatedAt'
+        ]) &&
+        isValidId(data.subscriberId) &&
+        data.subscriberId == subscriberId &&
+        data.autoTradingEnabled is bool &&
+        data.globalAutoTradingEnabled is bool &&
+        data.executionMode is string &&
+        (data.executionMode == 'PAPER' || data.executionMode == 'LIVE') &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64 &&
+        data.firestoreUpdatedAt is timestamp;
+    }
+
+    // Non-PII Per-Subscriber Execution State (Read-Only by opaque ID for real-time subscriber dashboard sync; Admin-only writes)
+    match /subscriber_execution_state/{subscriberId} {
+      allow get: if isValidId(subscriberId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriberExecutionState(incoming(), subscriberId) &&
+        incoming().firestoreUpdatedAt == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriberExecutionState(incoming(), subscriberId) &&
+        incoming().subscriberId == existing().subscriberId &&
+        incoming().firestoreUpdatedAt == request.time &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidId(subscriberId) && isAdmin();
     }
 
     function isValidTradeDate(d) {

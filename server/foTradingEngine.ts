@@ -5560,20 +5560,25 @@ class FOTradingEngine {
       });
     }
 
-    // 2. Active Subscribers with their own verified Angel One SmartAPI sessions (strict per-account isolation + fail-closed Static IP check)
-    const activeSubs = staticIpVerified
-      ? (db
-          .prepare(
-            `SELECT u.id, u.email, u.full_name, u.phone
-             FROM Users u
-             INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(u.email)
-             LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(u.email) AND adm.is_active = 1
-             WHERE adm.id IS NULL AND b.connection_status = 'CONNECTED'`
-          )
-          .all() as Array<{ id: string; email: string; full_name?: string; phone?: string }>)
-      : [];
+    // 2. Active Subscribers with their own verified Angel One SmartAPI sessions
+    //    (strict Admin-only global + per-subscriber auto-trading permission + fail-closed Static IP check)
+    const activeSubs =
+      staticIpVerified && globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive
+        ? (db
+            .prepare(
+              `SELECT u.id, u.email, u.full_name, u.phone
+               FROM Users u
+               INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(u.email)
+               LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(u.email) AND adm.is_active = 1
+               WHERE adm.id IS NULL AND b.connection_status = 'CONNECTED'`
+            )
+            .all() as Array<{ id: string; email: string; full_name?: string; phone?: string }>)
+        : [];
     for (const sub of activeSubs) {
       if (!sub.email) continue;
+      if (!this.isSubscriberAutoTradingAllowedByAdmin(sub.id, sub.email)) {
+        continue;
+      }
       if (!angelBrokerService.hasVerifiedSubscriberSession(sub.email)) {
         // Trigger non-blocking session restore so connected subscribers resume automatically after restart
         angelBrokerService.ensureSubscriberSessionLive(sub.email).catch(() => {});
@@ -7480,8 +7485,33 @@ class FOTradingEngine {
     signal: FOSignal;
   }> {
     assertStrategyModuleEnabled('qualified_stocks_options');
+    const brokerCtx = this.buildBrokerContextForAccount({
+      subscriberId: params.subscriberId,
+      subscriberEmail: params.subscriberEmail,
+    });
+    const globalConfig = this.getStrategyConfig();
+    const config = this.getStrategyConfig(brokerCtx.role === 'ADMIN' ? undefined : params.subscriberId);
+    if (brokerCtx.role === 'SUBSCRIBER') {
+      const subAllowed = this.isSubscriberAutoTradingAllowedByAdmin(
+        params.subscriberId,
+        params.subscriberEmail
+      );
+      if (
+        !globalConfig.isAutoEnabled ||
+        globalConfig.emergencyStopActive ||
+        !config.isAutoEnabled ||
+        config.emergencyStopActive ||
+        !subAllowed
+      ) {
+        const err: any = new Error(
+          'AUTO-TRADING OFF (Admin Controlled). Auto-trading is managed by Admin only.'
+        );
+        err.statusCode = 403;
+        err.errorCode = 'AUTO_TRADING_DISABLED_BY_ADMIN';
+        throw err;
+      }
+    }
     const ist = getCurrentISTParts();
-    const config = this.getStrategyConfig(params.subscriberId);
     const quoteLtpMap = this.buildStockQuoteLtpMap(params.scannerState, params.universeLtpMap);
     const currentSession = this.recalculateSessionState(params.subscriberId, ist.dateStr, quoteLtpMap);
 
@@ -7639,14 +7669,29 @@ class FOTradingEngine {
     }
 
     const ist = getCurrentISTParts();
+    const globalConfig = this.getStrategyConfig();
     const config = this.getStrategyConfig(brokerCtx.role === 'ADMIN' ? undefined : params.subscriberId);
-    if (config.emergencyStopActive) {
+    if (globalConfig.emergencyStopActive || config.emergencyStopActive) {
       const err: any = new Error(
         'Emergency STOP ALL TRADING is active. Clear the emergency stop in Admin Controls before placing orders.'
       );
       err.statusCode = 423;
       err.errorCode = 'EMERGENCY_STOP_ACTIVE';
       throw err;
+    }
+    if (brokerCtx.role === 'SUBSCRIBER') {
+      const subAllowed = this.isSubscriberAutoTradingAllowedByAdmin(
+        params.subscriberId,
+        params.subscriberEmail
+      );
+      if (!globalConfig.isAutoEnabled || !config.isAutoEnabled || !subAllowed) {
+        const err: any = new Error(
+          'AUTO-TRADING OFF (Admin Controlled). Auto-trading is managed by Admin only.'
+        );
+        err.statusCode = 403;
+        err.errorCode = 'AUTO_TRADING_DISABLED_BY_ADMIN';
+        throw err;
+      }
     }
     if (!config.scannerEnabled) {
       const err: any = new Error(
@@ -7781,9 +7826,61 @@ class FOTradingEngine {
   }
 
   /**
+   * Checks Admin-controlled per-subscriber auto-trading permission from Approved_Emails.
+   * Defaults to true if no explicit opt-out row is present; returns false if disabled or blocked.
+   */
+  public isSubscriberAutoTradingAllowedByAdmin(
+    subscriberId?: string | null,
+    subscriberEmail?: string | null
+  ): boolean {
+    try {
+      const db = getDb();
+      let email = subscriberEmail ? String(subscriberEmail).trim().toLowerCase() : '';
+      if (!email && subscriberId) {
+        const uRow = db
+          .prepare('SELECT email FROM Users WHERE id = ? LIMIT 1')
+          .get(subscriberId) as { email?: string } | undefined;
+        if (uRow?.email) email = String(uRow.email).trim().toLowerCase();
+      }
+      if (!email && subscriberId) {
+        const aById = db
+          .prepare('SELECT status, is_active, auto_trading_enabled FROM Approved_Emails WHERE id = ? LIMIT 1')
+          .get(subscriberId) as
+          | { status?: string; is_active?: number; auto_trading_enabled?: number | null }
+          | undefined;
+        if (aById) {
+          if (aById.status === 'BLOCKED' || aById.status === 'REJECTED' || aById.is_active === 0) {
+            return false;
+          }
+          return aById.auto_trading_enabled === undefined || aById.auto_trading_enabled === null
+            ? true
+            : Boolean(aById.auto_trading_enabled);
+        }
+      }
+      if (!email) return false;
+      const aRow = db
+        .prepare(
+          'SELECT status, is_active, auto_trading_enabled FROM Approved_Emails WHERE LOWER(email) = LOWER(?) LIMIT 1'
+        )
+        .get(email) as
+        | { status?: string; is_active?: number; auto_trading_enabled?: number | null }
+        | undefined;
+      if (!aRow) return true;
+      if (aRow.status === 'BLOCKED' || aRow.status === 'REJECTED' || aRow.is_active === 0) {
+        return false;
+      }
+      return aRow.auto_trading_enabled === undefined || aRow.auto_trading_enabled === null
+        ? true
+        : Boolean(aRow.auto_trading_enabled);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Builds the strict 11-field AUTO TRADING DIAGNOSTIC report.
    * Never reports `isConfirmedAutoTradingActive = true` unless real Angel One SmartAPI JWT authentication,
-   * live mode, auto-execution, and verified broker pipeline are all confirmed.
+   * live mode, Admin-controlled auto-execution, and verified broker pipeline are all confirmed.
    * Read-only: NEVER places any test or live order.
    */
   public buildAutoTradingDiagnosticSync(
@@ -7792,7 +7889,20 @@ class FOTradingEngine {
     ctx?: AngelBrokerSessionContext
   ): AutoTradingDiagnosticReport {
     const state = scannerState || this.lastScannerState;
+    const globalConfig = this.getStrategyConfig();
     const config = this.getStrategyConfig(ctx?.role === 'SUBSCRIBER' ? subscriberId : undefined);
+    const adminGlobalAutoEnabled = Boolean(
+      globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive
+    );
+    const subscriberAutoEnabled =
+      ctx?.role === 'SUBSCRIBER'
+        ? Boolean(
+            config.isAutoEnabled &&
+              !config.emergencyStopActive &&
+              this.isSubscriberAutoTradingAllowedByAdmin(subscriberId, ctx?.subscriberEmail)
+          )
+        : adminGlobalAutoEnabled;
+    const effectiveAutoEnabled = adminGlobalAutoEnabled && subscriberAutoEnabled;
     const sessionCtx = angelBrokerService.getSessionContextSummary(ctx);
     const brokerSessionVerified = sessionCtx.verified;
     const telemetry = angelBrokerService.getExecutionTelemetry(ctx);
@@ -7816,8 +7926,10 @@ class FOTradingEngine {
     if (config.executionMode !== 'BROKER_LIVE') {
       manualBlockers.push('F&O Execution Mode is set to PAPER_TRADING (switch to BROKER_LIVE to send real orders).');
     }
-    if (!config.isAutoEnabled) {
-      manualBlockers.push('F&O Auto-Execution toggle is OFF (enable Auto-Trading to allow unattended execution).');
+    if (!adminGlobalAutoEnabled) {
+      manualBlockers.push('Auto-trading is OFF globally in Admin Settings (managed by Admin only).');
+    } else if (!subscriberAutoEnabled) {
+      manualBlockers.push('Auto-trading is OFF for this subscriber account (managed by Admin only).');
     }
     if (apiHealth.status === 'DISCONNECTED') {
       manualBlockers.push(`Market/Broker API health blocked new trades: ${apiHealth.reason}`);
@@ -7885,7 +7997,7 @@ class FOTradingEngine {
         !connStatus.liveOrdersBlocked &&
         !dailyProfitTargetLocked &&
         config.executionMode === 'BROKER_LIVE' &&
-        config.isAutoEnabled &&
+        effectiveAutoEnabled &&
         !apiHealth.newTradesBlocked &&
         isScannerLive
     );
@@ -7902,6 +8014,8 @@ class FOTradingEngine {
       ? hasRealVerifiedOrder
         ? `Real Angel One SmartAPI JWT session verified (${sessionCtx.clientCode}) and live order ${telemetry.lastOrderId} confirmed in Order Book (${telemetry.lastOrderBookCheck.status}).`
         : `Real Angel One SmartAPI JWT session verified (${sessionCtx.clientCode}), auto-execution armed in BROKER_LIVE mode, awaiting next qualifying live market signal.`
+      : !effectiveAutoEnabled
+      ? 'Auto-trading is OFF (Admin Controlled). Auto-trading is managed by Admin only.'
       : !brokerSessionVerified
       ? 'Signal generation is active, but automatic live trading on Angel One is NOT active because no real SmartAPI JWT session is authenticated.'
       : config.executionMode === 'PAPER_TRADING'
@@ -7913,6 +8027,9 @@ class FOTradingEngine {
     return {
       checkedAt: new Date().toISOString(),
       isConfirmedAutoTradingActive,
+      adminGlobalAutoEnabled,
+      subscriberAutoEnabled,
+      effectiveAutoEnabled,
       brokerSessionVerified,
       executionMode: config.executionMode,
       verdict,

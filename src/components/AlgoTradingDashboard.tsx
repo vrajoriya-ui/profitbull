@@ -667,20 +667,46 @@ export const AlgoTradingDashboard: React.FC<AlgoTradingDashboardProps> = ({
               <span>Trailing SL: {trailingStopLossEnabled ? 'On' : 'Off'}</span>
             </button>
 
-            {/* Arm / Pause Switch */}
-            <button
-              type="button"
-              onClick={handleToggleBot}
-              disabled={isToggling}
-              className={`min-h-[40px] flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                algoState.isEnabled
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-              }`}
-            >
-              {algoState.isEnabled ? <Pause size={14} /> : <Play size={14} />}
-              {algoState.isEnabled ? 'Pause Bot' : 'Arm Bot'}
-            </button>
+            {/* Arm / Pause Switch (Admin Only — Subscribers See Read-Only Status) */}
+            {isAdminSession ? (
+              <button
+                type="button"
+                onClick={handleToggleBot}
+                disabled={isToggling}
+                className={`min-h-[40px] flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  algoState.isEnabled
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                }`}
+              >
+                {algoState.isEnabled ? <Pause size={14} /> : <Play size={14} />}
+                {algoState.isEnabled ? 'Pause Bot' : 'Arm Bot'}
+              </button>
+            ) : (
+              <div
+                title="Auto-trading is managed by Admin only."
+                className="flex flex-col items-end gap-0.5"
+              >
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold select-none ${
+                    algoState.isEnabled
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+                  }`}
+                >
+                  <Lock size={12} />
+                  <span>
+                    {algoState.isEnabled
+                      ? 'AUTO-TRADING ON'
+                      : 'AUTO-TRADING OFF (Admin Controlled)'}
+                  </span>
+                </span>
+                <span className="text-[10px] text-slate-500 inline-flex items-center gap-1">
+                  <Lock size={9} />
+                  <span>Auto-trading is managed by Admin only.</span>
+                </span>
+              </div>
+            )}
 
             {/* Emergency Exit All */}
             {algoState.activePositions.length > 0 && (

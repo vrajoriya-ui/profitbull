@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocFromServer,
   getFirestore,
+  onSnapshot,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -28,6 +29,7 @@ export const firebaseAuth = getAuth(firebaseApp);
 export const GLOBAL_SETTINGS_COLLECTION = 'app_config';
 export const GLOBAL_SETTINGS_DOC_ID = 'global_admin_settings';
 export const GLOBAL_SETTINGS_PATH = `${GLOBAL_SETTINGS_COLLECTION}/${GLOBAL_SETTINGS_DOC_ID}`;
+export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
 
 export enum OperationType {
   CREATE = 'create',
@@ -665,5 +667,134 @@ export async function saveGlobalAdminSettingsToFirestore(
       existingSnap && existingSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
       GLOBAL_SETTINGS_PATH
     );
+  }
+}
+
+export interface GlobalAutoTradingRealtimeSnapshot {
+  autoTradingEnabled: boolean;
+  globalTradingMode: GlobalTradingMode;
+  updatedAt: string | null;
+}
+
+export interface SubscriberExecutionRealtimeSnapshot {
+  subscriberId: string;
+  autoTradingEnabled: boolean;
+  globalAutoTradingEnabled: boolean;
+  executionMode: GlobalTradingMode;
+  updatedBy: string;
+  updatedAt: string | null;
+}
+
+/**
+ * Real-time Firestore listener on `app_config/global_admin_settings` for Admin global Auto-Trading state.
+ * Fires immediately on every Admin Settings toggle without requiring a page reload.
+ */
+export function subscribeGlobalAutoTradingState(
+  onUpdate: (snapshot: GlobalAutoTradingRealtimeSnapshot | null) => void
+): () => void {
+  const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const data = snap.data() as Record<string, any>;
+      onUpdate({
+        autoTradingEnabled: Boolean(data?.auto_trading_enabled ?? false),
+        globalTradingMode: data?.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        updatedAt: toIsoTimestamp(data?.updatedAt),
+      });
+    },
+    () => {
+      // Fail-closed: leave existing server-backed state intact on transient listener errors
+    }
+  );
+}
+
+/**
+ * Real-time Firestore listener on `subscriber_execution_state/{subscriberId}` for Admin-controlled
+ * per-subscriber Auto-Trading permission. Read-only for subscribers; writes are Admin-only in rules.
+ */
+export function subscribeSubscriberExecutionState(
+  subscriberId: string | null | undefined,
+  onUpdate: (snapshot: SubscriberExecutionRealtimeSnapshot | null) => void
+): () => void {
+  const cleanId = String(subscriberId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 128);
+  if (!cleanId) {
+    onUpdate(null);
+    return () => {};
+  }
+  const ref = doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, cleanId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const data = snap.data() as Record<string, any>;
+      onUpdate({
+        subscriberId: cleanId,
+        autoTradingEnabled: Boolean(data?.autoTradingEnabled ?? true),
+        globalAutoTradingEnabled: Boolean(data?.globalAutoTradingEnabled ?? true),
+        executionMode: data?.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        updatedBy: String(data?.updatedBy || 'admin'),
+        updatedAt: typeof data?.updatedAt === 'string' ? data.updatedAt : toIsoTimestamp(data?.firestoreUpdatedAt),
+      });
+    },
+    () => {
+      // Non-fatal: fallback to server-provided diagnostic state
+    }
+  );
+}
+
+/**
+ * Admin-only client Firestore write for `subscriber_execution_state/{subscriberId}` so
+ * per-subscriber toggles push immediately to connected subscriber dashboards when Admin
+ * is signed in with verified Google Auth.
+ */
+export async function writeSubscriberExecutionStateFromAdmin(params: {
+  subscriberIds: string[];
+  autoTradingEnabled: boolean;
+  globalAutoTradingEnabled: boolean;
+  executionMode: GlobalTradingMode;
+  updatedBy: string;
+}): Promise<boolean> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified) {
+    return false;
+  }
+  const nowIso = new Date().toISOString();
+  const uniqueIds = Array.from(
+    new Set(
+      params.subscriberIds
+        .map((id) => String(id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128))
+        .filter(Boolean)
+    )
+  );
+  if (uniqueIds.length === 0) return false;
+
+  try {
+    await user.getIdToken(true);
+    for (const id of uniqueIds) {
+      const ref = doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, id);
+      await setDoc(ref, {
+        subscriberId: id,
+        autoTradingEnabled: Boolean(params.autoTradingEnabled),
+        globalAutoTradingEnabled: Boolean(params.globalAutoTradingEnabled),
+        executionMode: params.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        updatedBy: String(params.updatedBy || user.email || 'admin').slice(0, 160),
+        updatedAt: nowIso,
+        firestoreUpdatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }

@@ -22,6 +22,7 @@ export const APP_CONFIG_COLLECTION = 'app_config';
 export const GLOBAL_ADMIN_SETTINGS_DOC_ID = 'global_admin_settings';
 export const ADMIN_CONSOLE_STATE_DOC_ID = 'admin_console_state';
 export const SUBSCRIBERS_COLLECTION = 'subscribers';
+export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
 
 const MAX_SUBSCRIBERS_QUERY_LIMIT = 1000;
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -143,7 +144,19 @@ export interface FirestoreSubscriberDoc {
   transactionId: string | null;
   passwordHash?: string | null;
   passwordUpdatedAt?: string | null;
+  autoTradingEnabled?: boolean;
+  autoTradingUpdatedAt?: string | null;
+  autoTradingUpdatedBy?: string | null;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface FirestoreSubscriberExecutionStateDoc {
+  subscriberId: string;
+  autoTradingEnabled: boolean;
+  globalAutoTradingEnabled: boolean;
+  executionMode: GlobalTradingMode;
+  updatedBy: string;
   updatedAt: string;
 }
 
@@ -750,6 +763,10 @@ export async function listSubscribersFromFirestore(): Promise<FirestoreSubscribe
             ? d.passwordHash.trim()
             : null,
         passwordUpdatedAt: toIsoString(d.passwordUpdatedAt, null),
+        autoTradingEnabled:
+          typeof d.autoTradingEnabled === 'boolean' ? d.autoTradingEnabled : true,
+        autoTradingUpdatedAt: toIsoString(d.autoTradingUpdatedAt, null),
+        autoTradingUpdatedBy: d.autoTradingUpdatedBy ? String(d.autoTradingUpdatedBy) : null,
         createdAt: toIsoString(d.createdAt, nowIso) || nowIso,
         updatedAt: toIsoString(d.updatedAt, nowIso) || nowIso,
       });
@@ -805,6 +822,12 @@ export async function upsertSubscriberInFirestore(
       notes: record.notes ? String(record.notes).slice(0, 500) : null,
       amountPaid: Number.isFinite(Number(record.amountPaid)) ? Number(record.amountPaid) : 0,
       transactionId: record.transactionId ? String(record.transactionId).slice(0, 160) : null,
+      autoTradingEnabled:
+        typeof record.autoTradingEnabled === 'boolean' ? record.autoTradingEnabled : true,
+      autoTradingUpdatedAt: record.autoTradingUpdatedAt || null,
+      autoTradingUpdatedBy: record.autoTradingUpdatedBy
+        ? String(record.autoTradingUpdatedBy).slice(0, 160)
+        : null,
       createdAt: record.createdAt || new Date().toISOString(),
       updatedAt: record.updatedAt || new Date().toISOString(),
     };
@@ -909,6 +932,38 @@ export async function deleteSubscriberFromFirestore(id: string): Promise<void> {
   try {
     const db = getAdminFirestore();
     await db.collection(SUBSCRIBERS_COLLECTION).doc(docId).delete();
+  } catch (err) {
+    throw classifyFirestoreError(err, 'write', path);
+  }
+}
+
+/**
+ * Writes a non-PII execution state document for a subscriber into
+ * `subscriber_execution_state/{subscriberId}` so subscriber dashboards receive
+ * real-time Admin-controlled auto-trading updates via Firestore onSnapshot.
+ */
+export async function upsertSubscriberExecutionStateInFirestore(
+  record: FirestoreSubscriberExecutionStateDoc
+): Promise<void> {
+  const docId = sanitizeDocId(record.subscriberId);
+  const path = `${SUBSCRIBER_EXECUTION_STATE_COLLECTION}/${docId}`;
+  try {
+    const db = getAdminFirestore();
+    await db
+      .collection(SUBSCRIBER_EXECUTION_STATE_COLLECTION)
+      .doc(docId)
+      .set(
+        {
+          subscriberId: docId,
+          autoTradingEnabled: Boolean(record.autoTradingEnabled),
+          globalAutoTradingEnabled: Boolean(record.globalAutoTradingEnabled),
+          executionMode: record.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+          updatedBy: String(record.updatedBy || 'admin').slice(0, 160),
+          updatedAt: record.updatedAt || new Date().toISOString(),
+          firestoreUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
   } catch (err) {
     throw classifyFirestoreError(err, 'write', path);
   }

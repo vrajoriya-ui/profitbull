@@ -11,6 +11,7 @@ import {
   IndianRupee,
   LayoutDashboard,
   Link2,
+  Lock,
   LogOut,
   Pencil,
   Radar,
@@ -43,6 +44,12 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
 import { TradingModeBadge } from './TradingModeBadge';
+import {
+  subscribeGlobalAutoTradingState,
+  subscribeSubscriberExecutionState,
+  type GlobalAutoTradingRealtimeSnapshot,
+  type SubscriberExecutionRealtimeSnapshot,
+} from '../services/firebaseConfigService';
 
 const SubscriptionPage = lazy(() =>
   import('./SubscriptionPage').then((m) => ({ default: m.SubscriptionPage }))
@@ -442,20 +449,66 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     }
   };
 
+  // Real-time Firestore subscriptions for Admin-controlled Auto-Trading state (zero refresh required)
+  const [realtimeGlobalAuto, setRealtimeGlobalAuto] =
+    useState<GlobalAutoTradingRealtimeSnapshot | null>(null);
+  const [realtimeSubExecution, setRealtimeSubExecution] =
+    useState<SubscriberExecutionRealtimeSnapshot | null>(null);
+
+  useEffect(() => {
+    const unsubGlobal = subscribeGlobalAutoTradingState((snap) => {
+      setRealtimeGlobalAuto(snap);
+    });
+    const unsubSub = subscribeSubscriberExecutionState(authSession?.subscriberId, (snap) => {
+      setRealtimeSubExecution(snap);
+    });
+    return () => {
+      unsubGlobal();
+      unsubSub();
+    };
+  }, [authSession?.subscriberId]);
+
   const marketLive = scannerState?.marketStatus === 'OPEN';
-  const tradingLocked = Boolean(foSession?.tradingLocked || isEmergencyStop || isScannerOff);
   const remainingTrades = foSession?.remainingTrades ?? 0;
 
-  const isAutoLiveActive = Boolean(
-    !isProfitTargetAchieved && foDashboard?.autoTradingDiagnostic?.isConfirmedAutoTradingActive
+  const diag = foDashboard?.autoTradingDiagnostic;
+  const effectiveGlobalAutoEnabled =
+    realtimeGlobalAuto !== null
+      ? realtimeGlobalAuto.autoTradingEnabled
+      : Boolean(diag?.adminGlobalAutoEnabled ?? foConfig?.isAutoEnabled ?? false);
+  const effectiveSubscriberAutoEnabled =
+    realtimeSubExecution !== null
+      ? realtimeSubExecution.autoTradingEnabled
+      : Boolean(diag?.subscriberAutoEnabled ?? foConfig?.isAutoEnabled ?? true);
+
+  const isAdminAutoTradingOn = Boolean(
+    !isEmergencyStop && effectiveGlobalAutoEnabled && effectiveSubscriberAutoEnabled
   );
-  const autoStatusLabel = isEmergencyStop
-    ? 'Stopped'
-    : isProfitTargetAchieved
-    ? 'Target Hit'
-    : isAutoLiveActive
-    ? 'Auto Active'
-    : 'Manual';
+
+  // Existing fail-closed safeguards: Broker API, Static IP, or market data failure keeps live auto-orders paused even when Admin enables Auto-Trading
+  const failClosedPauseReason = useMemo(() => {
+    if (!isAdminAutoTradingOn) return null;
+    if (isProfitTargetAchieved) return 'Daily profit target achieved';
+    if (smartApiStatus !== 'CONNECTED') return 'Broker API not connected';
+    if (foDashboard?.apiHealth?.newTradesBlocked) {
+      return foDashboard.apiHealth.reason || 'Static IP / Broker safeguard active';
+    }
+    if (scannerState?.dataSource && scannerState.dataSource.status !== 'CONNECTED') {
+      return 'Market data feed disconnected';
+    }
+    return null;
+  }, [
+    isAdminAutoTradingOn,
+    isProfitTargetAchieved,
+    smartApiStatus,
+    foDashboard?.apiHealth?.newTradesBlocked,
+    foDashboard?.apiHealth?.reason,
+    scannerState?.dataSource,
+  ]);
+
+  const tradingLocked = Boolean(
+    foSession?.tradingLocked || isEmergencyStop || isScannerOff || !isAdminAutoTradingOn
+  );
 
   const planLabel = activeSubscriber
     ? `${activeSubscriber.planCode === 'QUARTERLY' ? 'Quarterly' : 'Monthly'} · ${activeSubscriber.daysRemaining}d left`
@@ -1179,20 +1232,46 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             </span>
             <span aria-hidden="true" className="text-slate-700">·</span>
             <span
-              className={`inline-flex items-center gap-1.5 ${
-                isAutoLiveActive ? 'text-emerald-400 font-medium' : 'text-slate-300'
+              title={
+                isAdminAutoTradingOn
+                  ? failClosedPauseReason
+                    ? `Enabled by Admin, currently paused by fail-closed safeguard: ${failClosedPauseReason}. Auto-trading is managed by Admin only.`
+                    : 'Auto-trading is enabled by Admin. Auto-trading is managed by Admin only.'
+                  : 'Auto-trading is disabled by Admin. Auto-trading is managed by Admin only.'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold tracking-wide select-none ${
+                isAdminAutoTradingOn
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
               }`}
             >
-              <Bot
-                size={14}
-                strokeWidth={PB_ICON_STROKE}
-                className={isAutoLiveActive ? 'text-emerald-400' : 'text-slate-400'}
-              />
-              <span>{autoStatusLabel}</span>
+              <Lock size={11} strokeWidth={2.2} className="shrink-0 opacity-85" />
+              <span>
+                {isAdminAutoTradingOn
+                  ? 'AUTO-TRADING ON'
+                  : 'AUTO-TRADING OFF (Admin Controlled)'}
+              </span>
+            </span>
+            {isAdminAutoTradingOn && failClosedPauseReason && (
+              <span
+                title={`Fail-closed safeguard active: ${failClosedPauseReason}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-[10px] font-medium text-amber-300"
+              >
+                <ShieldAlert size={11} strokeWidth={2} className="shrink-0" />
+                <span>Paused ({failClosedPauseReason})</span>
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+              <Lock size={10} strokeWidth={2} className="shrink-0" />
+              <span>Auto-trading is managed by Admin only.</span>
             </span>
             <span aria-hidden="true" className="text-slate-700">·</span>
             <TradingModeBadge
-              mode={scannerState?.globalTradingMode || foConfig?.executionMode}
+              mode={
+                realtimeGlobalAuto?.globalTradingMode ||
+                scannerState?.globalTradingMode ||
+                foConfig?.executionMode
+              }
               compact
             />
           </div>
@@ -1331,9 +1410,15 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                     <button
                       type="button"
                       onClick={handleAutoExecuteTop2}
+                      title={
+                        !isAdminAutoTradingOn
+                          ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                          : undefined
+                      }
                       disabled={
                         autoExecutingTop2 ||
                         tradingLocked ||
+                        !isAdminAutoTradingOn ||
                         activePositions.length >= maxActiveTrades ||
                         allQualifiedOptionsCount === 0
                       }
@@ -1962,13 +2047,19 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                   <button
                     type="button"
                     onClick={handleAutoExecuteTop2}
+                    title={
+                      !isAdminAutoTradingOn
+                        ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                        : undefined
+                    }
                     disabled={
                       autoExecutingTop2 ||
                       tradingLocked ||
+                      !isAdminAutoTradingOn ||
                       activePositions.length >= maxActiveTrades ||
                       qualifiedOptions.length === 0
                     }
-                    className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-40 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
+                    className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
                   >
                     <Zap size={13} strokeWidth={2} />
                     <span>{autoExecutingTop2 ? 'Running...' : 'Execute Top 2'}</span>

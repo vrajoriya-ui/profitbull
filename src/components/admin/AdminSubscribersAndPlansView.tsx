@@ -28,10 +28,12 @@ import {
 import { authFetch, safeJsonResponse } from '../../utils/authClient';
 import {
   ConfirmDialogState,
+  ToggleSwitch,
   formatDateShort,
   formatDateTimeShort,
   formatInrCompact,
 } from './AdminConsoleShared';
+import { writeSubscriberExecutionStateFromAdmin } from '../../services/firebaseConfigService';
 import {
   AdminProfitLockOverrideModal,
   AdminProfitLockTargetSubscriber,
@@ -297,6 +299,47 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
         }
       },
     });
+  };
+
+  const handleToggleSubscriberAutoTrading = async (rec: ApprovedEmailRecord, nextEnabled: boolean) => {
+    const label = rec.fullName || rec.mobileNumber || rec.email;
+    setBusyId(`autotrade-${rec.id}`);
+    try {
+      const res = await authFetch(
+        `/api/admin/subscribers/${encodeURIComponent(rec.id)}/auto-trading`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        }
+      );
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Could not update subscriber auto-trading permission.');
+      }
+
+      // Also push directly from Admin client SDK when verified Google Auth is active for instant Firestore onSnapshot sync
+      const targetIds = [json.subscriberId, rec.subscriberId, rec.id].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+      await writeSubscriberExecutionStateFromAdmin({
+        subscriberIds: targetIds,
+        autoTradingEnabled: nextEnabled,
+        globalAutoTradingEnabled: Boolean(json.globalAutoTradingEnabled ?? true),
+        executionMode: json.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        updatedBy: 'admin',
+      }).catch(() => {});
+
+      if (json.dashboard) onDataUpdated(json.dashboard);
+      onNotify(
+        'success',
+        `Auto-Trading ${nextEnabled ? 'ENABLED' : 'DISABLED'} for ${label} (synced in real time).`
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Failed to update auto-trading permission.');
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleAssignPlan = (rec: ApprovedEmailRecord, planCode: SubscriptionPlanCode) => {
@@ -934,6 +977,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                 <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
                   <th className="py-2.5 px-4">Subscriber</th>
                   <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-4">Auto-Trade</th>
                   <th className="py-2.5 px-4">Plan &amp; Expiry</th>
                   <th className="py-2.5 px-4">Assign Plan</th>
                   <th className="py-2.5 px-4 text-right">Actions</th>
@@ -942,13 +986,13 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
               <tbody className="divide-y divide-slate-800/70">
                 {loading && filteredSubscribers.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-10 text-center text-slate-400">
+                    <td colSpan={6} className="py-10 text-center text-slate-400">
                       Loading subscribers...
                     </td>
                   </tr>
                 ) : filteredSubscribers.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-10 text-center text-slate-400">
+                    <td colSpan={6} className="py-10 text-center text-slate-400">
                       No matching subscribers found.
                     </td>
                   </tr>
@@ -998,6 +1042,31 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                           >
                             {rec.hasPassword ? 'Password Set' : 'No Password'}
                           </div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {(() => {
+                            const subAutoOn = rec.autoTradingEnabled !== false && state !== 'DEACTIVATED';
+                            const isBusy = busyId === `autotrade-${rec.id}`;
+                            return (
+                              <div className="inline-flex items-center gap-2">
+                                <ToggleSwitch
+                                  checked={subAutoOn}
+                                  disabled={isBusy || state === 'DEACTIVATED'}
+                                  onChange={(nextVal) => handleToggleSubscriberAutoTrading(rec, nextVal)}
+                                  label={`Auto-Trading for ${label}`}
+                                />
+                                <span
+                                  className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                    subAutoOn
+                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                      : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+                                  }`}
+                                >
+                                  {isBusy ? '...' : subAutoOn ? 'ON' : 'OFF'}
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-4">
                           {sub ? (

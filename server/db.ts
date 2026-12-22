@@ -53,6 +53,9 @@ function ensureSubscriberPasswordColumns(db: DatabaseSync): void {
   const alterStatements = [
     `ALTER TABLE Approved_Emails ADD COLUMN password_hash TEXT;`,
     `ALTER TABLE Approved_Emails ADD COLUMN password_updated_at TEXT;`,
+    `ALTER TABLE Approved_Emails ADD COLUMN auto_trading_enabled INTEGER NOT NULL DEFAULT 1;`,
+    `ALTER TABLE Approved_Emails ADD COLUMN auto_trading_updated_at TEXT;`,
+    `ALTER TABLE Approved_Emails ADD COLUMN auto_trading_updated_by TEXT;`,
   ];
   for (const stmt of alterStatements) {
     try {

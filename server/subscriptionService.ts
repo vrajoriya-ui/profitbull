@@ -23,6 +23,7 @@ import {
   readAdminConsoleStateFromFirestore,
   readSubscriberPasswordHashFromFirestore,
   setSubscriberPasswordHashInFirestore,
+  upsertSubscriberExecutionStateInFirestore,
   upsertSubscriberInFirestore,
   type FirestoreSubscriberDoc,
 } from './firebaseAdminFirestore';
@@ -1076,6 +1077,12 @@ class SubscriptionService {
       notes: row.notes || null,
       hasPassword: Boolean(row.password_hash && String(row.password_hash).trim().length > 0),
       passwordUpdatedAt: row.password_updated_at || null,
+      autoTradingEnabled:
+        row.auto_trading_enabled === undefined || row.auto_trading_enabled === null
+          ? true
+          : Boolean(row.auto_trading_enabled),
+      autoTradingUpdatedAt: row.auto_trading_updated_at || null,
+      autoTradingUpdatedBy: row.auto_trading_updated_by || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1886,6 +1893,179 @@ class SubscriptionService {
       .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
       .get(row.id) as any;
     return this.mapApprovedRow(updated);
+  }
+
+  /**
+   * Admin-only update of a subscriber's Auto-Trading permission.
+   * Persists to SQLite Approved_Emails, resolves subscriberId, and syncs both
+   * `subscribers/{approvedId}` and `subscriber_execution_state/{subscriberId}` in Firestore.
+   */
+  public async setSubscriberAutoTradingByAdmin(params: {
+    actorEmail: string;
+    approvedId: string;
+    enabled: boolean;
+    globalAutoTradingEnabled: boolean;
+    executionMode: 'PAPER' | 'LIVE';
+    ipAddress?: string;
+  }): Promise<{
+    record: ApprovedEmailRecord;
+    subscriberId: string | null;
+    firestoreSynced: boolean;
+    firestoreError?: string;
+  }> {
+    const db = getDb();
+    const targetId = String(params.approvedId || '').trim();
+    const row = db
+      .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
+      .get(targetId) as any;
+
+    if (!row) {
+      const err: any = new Error('Subscriber record not found.');
+      err.statusCode = 404;
+      err.errorCode = 'SUBSCRIBER_NOT_FOUND';
+      throw err;
+    }
+
+    if (normalizeEmail(row.email) === DEFAULT_ADMIN_EMAIL || this.isAdminEmail(row.email)) {
+      const err: any = new Error(
+        'Admin account auto-trading is controlled via Global Settings, not subscriber rows.'
+      );
+      err.statusCode = 403;
+      err.errorCode = 'ADMIN_PROTECTED';
+      throw err;
+    }
+
+    const nowIso = new Date().toISOString();
+    const enabledInt = params.enabled ? 1 : 0;
+
+    db.prepare(
+      `UPDATE Approved_Emails
+       SET auto_trading_enabled = ?,
+           auto_trading_updated_at = ?,
+           auto_trading_updated_by = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(enabledInt, nowIso, params.actorEmail, nowIso, row.id);
+
+    const userRow = db
+      .prepare(
+        `SELECT id FROM Users
+         WHERE LOWER(email) = LOWER(?) OR (phone IS NOT NULL AND phone = ?)
+         LIMIT 1`
+      )
+      .get(row.email, row.mobile_number || '__NONE__') as { id?: string } | undefined;
+    const resolvedSubscriberId = userRow?.id || null;
+
+    let firestoreSynced = false;
+    let firestoreError: string | undefined;
+    try {
+      const docPayload = this.buildFirestoreSubscriberDoc(row.id);
+      if (docPayload) {
+        await upsertSubscriberInFirestore({
+          ...docPayload,
+          autoTradingEnabled: Boolean(params.enabled),
+          autoTradingUpdatedAt: nowIso,
+          autoTradingUpdatedBy: params.actorEmail,
+          updatedAt: nowIso,
+        });
+      }
+      const targetDocIds = Array.from(
+        new Set([resolvedSubscriberId, row.id].filter((v): v is string => Boolean(v && v.trim())))
+      );
+      for (const docId of targetDocIds) {
+        await upsertSubscriberExecutionStateInFirestore({
+          subscriberId: docId,
+          autoTradingEnabled: Boolean(params.enabled),
+          globalAutoTradingEnabled: Boolean(params.globalAutoTradingEnabled),
+          executionMode: params.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+          updatedBy: params.actorEmail,
+          updatedAt: nowIso,
+        });
+      }
+      firestoreSynced = true;
+    } catch (err: any) {
+      firestoreError = err?.message || 'Firestore sync deferred';
+    }
+
+    this.logAudit({
+      actorEmail: params.actorEmail,
+      actorRole: 'ADMIN',
+      action: 'ADMIN_SET_SUBSCRIBER_AUTO_TRADING',
+      targetEmail: row.email,
+      entityType: 'Approved_Emails',
+      entityId: row.id,
+      details: {
+        subscriberId: resolvedSubscriberId,
+        autoTradingEnabled: Boolean(params.enabled),
+        globalAutoTradingEnabled: Boolean(params.globalAutoTradingEnabled),
+        firestoreSynced,
+      },
+      ipAddress: params.ipAddress,
+    });
+
+    const updated = db
+      .prepare('SELECT * FROM Approved_Emails WHERE id = ? LIMIT 1')
+      .get(row.id) as any;
+
+    return {
+      record: {
+        ...this.mapApprovedRow(updated),
+        subscriberId: resolvedSubscriberId,
+      },
+      subscriberId: resolvedSubscriberId,
+      firestoreSynced,
+      firestoreError,
+    };
+  }
+
+  /**
+   * Synchronizes every subscriber's non-PII execution state document in Firestore
+   * (`subscriber_execution_state/{subscriberId}`) when Admin updates global settings.
+   */
+  public async syncAllSubscriberExecutionStatesToFirestore(params: {
+    globalAutoTradingEnabled: boolean;
+    executionMode: 'PAPER' | 'LIVE';
+    actorEmail: string;
+  }): Promise<number> {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT a.id, a.email, a.mobile_number, a.auto_trading_enabled, u.id AS user_id
+         FROM Approved_Emails a
+         LEFT JOIN Users u ON LOWER(u.email) = LOWER(a.email)
+         WHERE LOWER(a.email) != LOWER(?)`
+      )
+      .all(DEFAULT_ADMIN_EMAIL) as Array<{
+      id: string;
+      email: string;
+      mobile_number?: string | null;
+      auto_trading_enabled?: number | null;
+      user_id?: string | null;
+    }>;
+
+    const nowIso = new Date().toISOString();
+    let count = 0;
+    for (const r of rows) {
+      const subAllowed =
+        r.auto_trading_enabled === undefined || r.auto_trading_enabled === null
+          ? true
+          : Boolean(r.auto_trading_enabled);
+      const docIds = Array.from(
+        new Set([r.user_id, r.id].filter((v): v is string => Boolean(v && v.trim())))
+      );
+      for (const docId of docIds) {
+        await upsertSubscriberExecutionStateInFirestore({
+          subscriberId: docId,
+          autoTradingEnabled: subAllowed,
+          globalAutoTradingEnabled: Boolean(params.globalAutoTradingEnabled),
+          executionMode: params.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+          updatedBy: params.actorEmail,
+          updatedAt: nowIso,
+        });
+        count += 1;
+      }
+    }
+    return count;
   }
 
   // Admin Passcode Login (Role-based access for Admin_Users)
@@ -7170,6 +7350,12 @@ class SubscriptionService {
       transactionId: latestSub?.transaction_id || null,
       ...(row.password_hash ? { passwordHash: String(row.password_hash) } : {}),
       ...(row.password_updated_at ? { passwordUpdatedAt: String(row.password_updated_at) } : {}),
+      autoTradingEnabled:
+        row.auto_trading_enabled === undefined || row.auto_trading_enabled === null
+          ? true
+          : Boolean(row.auto_trading_enabled),
+      autoTradingUpdatedAt: row.auto_trading_updated_at ? String(row.auto_trading_updated_at) : null,
+      autoTradingUpdatedBy: row.auto_trading_updated_by ? String(row.auto_trading_updated_by) : null,
       createdAt: approved.createdAt,
       updatedAt: approved.updatedAt || new Date().toISOString(),
     };
@@ -7273,8 +7459,8 @@ class SubscriptionService {
 
       db.prepare(
         `INSERT INTO Approved_Emails
-         (id, email, mobile_number, full_name, status, is_active, approved_at, added_by, notes, password_hash, password_updated_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, email, mobile_number, full_name, status, is_active, approved_at, added_by, notes, password_hash, password_updated_at, auto_trading_enabled, auto_trading_updated_at, auto_trading_updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            email = excluded.email,
            mobile_number = excluded.mobile_number,
@@ -7286,6 +7472,9 @@ class SubscriptionService {
            notes = excluded.notes,
            password_hash = excluded.password_hash,
            password_updated_at = excluded.password_updated_at,
+           auto_trading_enabled = excluded.auto_trading_enabled,
+           auto_trading_updated_at = excluded.auto_trading_updated_at,
+           auto_trading_updated_by = excluded.auto_trading_updated_by,
            updated_at = excluded.updated_at`
       ).run(
         sub.id,
@@ -7299,6 +7488,9 @@ class SubscriptionService {
         sub.notes || null,
         sub.passwordHash || null,
         sub.passwordUpdatedAt || null,
+        sub.autoTradingEnabled === false ? 0 : 1,
+        sub.autoTradingUpdatedAt || null,
+        sub.autoTradingUpdatedBy || null,
         sub.createdAt || nowIso,
         sub.updatedAt || nowIso
       );
