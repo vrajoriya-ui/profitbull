@@ -5164,6 +5164,21 @@ async function startServer() {
         typeof body.updated_at === 'string' ? body.updated_at : null
       );
 
+      // Propagate Target & Respective Lots Calculation immediately to all engines & active daily sessions
+      const calculatedLots = applied.auto_computed.calculated_lots;
+      try {
+        systemTradingConfigService.syncAllEngines(
+          systemTradingConfigService.getConfig(),
+          admin.email || 'Admin'
+        );
+        const db = getDb();
+        db.prepare(
+          `UPDATE Daily_Trading_Sessions SET locked_lots = ?, updated_at = ?`
+        ).run(calculatedLots, new Date().toISOString());
+      } catch (syncErr: any) {
+        console.warn('[AdminTradingStrategy] Engine lot sync warning:', syncErr?.message || syncErr);
+      }
+
       subscriptionService.logAudit({
         actorEmail: admin.email || 'Admin',
         actorRole: 'ADMIN',
@@ -7823,6 +7838,16 @@ async function startServer() {
     console.log(`[Boot] Hydrated ${syncedSubscribers} subscriber(s) from Firestore.`);
   } catch (err: any) {
     console.error('[Boot] Firestore subscribers startup hydration failed:', err?.message || err);
+  }
+
+  try {
+    await adminTradingStrategyStore.hydrateFromFirestore();
+    systemTradingConfigService.syncAllEngines(
+      systemTradingConfigService.getConfig(),
+      'system-boot'
+    );
+  } catch (err: any) {
+    console.warn('[Boot] Admin trading strategy Firestore hydration fallback:', err?.message || err);
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {

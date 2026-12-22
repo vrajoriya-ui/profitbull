@@ -340,23 +340,37 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
         swing_lookback_candles: clampNum(foConfluenceRaw.swing_lookback_candles, 3, 20, 8, true),
       },
       rule_sets: ruleSetsRaw
-        ? {
-            old_rules_enabled: Boolean(ruleSetsRaw.old_rules_enabled ?? true),
-            new_rules_enabled: Boolean(ruleSetsRaw.new_rules_enabled ?? (foConfluenceRaw.enabled ?? true)),
-            active_rule_set:
-              ruleSetsRaw.old_rules_enabled === false && ruleSetsRaw.new_rules_enabled === false
-                ? 'NONE'
-                : ruleSetsRaw.old_rules_enabled === false
-                ? 'NEW_RULES'
-                : ruleSetsRaw.new_rules_enabled === false
-                ? 'OLD_RULES'
-                : 'BOTH',
-            new_rules_items: {
-              fo_price_action_confluence: Boolean(
-                ruleSetItemsRaw.fo_price_action_confluence ?? foConfluenceRaw.enabled ?? true
-              ),
-            },
-          }
+        ? (() => {
+            const foItem = Boolean(
+              ruleSetItemsRaw.fo_price_action_confluence ?? foConfluenceRaw.enabled ?? true
+            );
+            const first5mItem = Boolean(ruleSetItemsRaw.first_5m_orb ?? true);
+            const tvItem = Boolean(ruleSetItemsRaw.tradingview_jay_ganesh_v3 ?? false);
+            const anyOld =
+              Boolean(modRaw.precision_rules_engine ?? true) ||
+              Boolean(modRaw.qualified_stocks_options ?? true) ||
+              Boolean(modRaw.directional_momentum ?? true) ||
+              Boolean(modRaw.high_vol_options_trail_sl ?? true) ||
+              Boolean(modRaw.sensex_options_scalping ?? true);
+            const anyNew = foItem || first5mItem || tvItem;
+            return {
+              old_rules_enabled: anyOld,
+              new_rules_enabled: anyNew,
+              active_rule_set:
+                anyOld && anyNew
+                  ? ('BOTH' as const)
+                  : anyOld
+                  ? ('OLD_RULES' as const)
+                  : anyNew
+                  ? ('NEW_RULES' as const)
+                  : ('NONE' as const),
+              new_rules_items: {
+                fo_price_action_confluence: foItem,
+                first_5m_orb: first5mItem,
+                tradingview_jay_ganesh_v3: tvItem,
+              },
+            };
+          })()
         : undefined,
       require_candle_close_confirmation: Boolean(data.require_candle_close_confirmation ?? true),
       require_vwap_alignment: Boolean(data.require_vwap_alignment ?? true),
@@ -563,28 +577,36 @@ export async function saveGlobalAdminSettingsToFirestore(
       swing_lookback_candles: clampNum(config.fo_entry_confluence?.swing_lookback_candles, 3, 20, 8, true),
     },
     rule_sets: (() => {
-      const oldEnabled = Boolean(config.rule_sets?.old_rules_enabled ?? true);
-      const newEnabled = Boolean(
-        config.rule_sets?.new_rules_enabled ?? (config.fo_entry_confluence?.enabled ?? true)
+      const foItem = Boolean(
+        config.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+          config.fo_entry_confluence?.enabled ??
+          true
       );
+      const first5mItem = Boolean(config.rule_sets?.new_rules_items?.first_5m_orb ?? true);
+      const tvItem = Boolean(config.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false);
+      const anyOld =
+        Boolean(config.strategy_modules?.precision_rules_engine ?? true) ||
+        Boolean(config.strategy_modules?.qualified_stocks_options ?? true) ||
+        Boolean(config.strategy_modules?.directional_momentum ?? true) ||
+        Boolean(config.strategy_modules?.high_vol_options_trail_sl ?? true) ||
+        Boolean(config.strategy_modules?.sensex_options_scalping ?? true);
+      const anyNew = foItem || first5mItem || tvItem;
       const activeMode =
-        oldEnabled && newEnabled
+        anyOld && anyNew
           ? ('BOTH' as const)
-          : oldEnabled
+          : anyOld
           ? ('OLD_RULES' as const)
-          : newEnabled
+          : anyNew
           ? ('NEW_RULES' as const)
           : ('NONE' as const);
       return {
-        old_rules_enabled: oldEnabled,
-        new_rules_enabled: newEnabled,
+        old_rules_enabled: anyOld,
+        new_rules_enabled: anyNew,
         active_rule_set: activeMode,
         new_rules_items: {
-          fo_price_action_confluence: Boolean(
-            config.rule_sets?.new_rules_items?.fo_price_action_confluence ??
-              config.fo_entry_confluence?.enabled ??
-              true
-          ),
+          fo_price_action_confluence: foItem,
+          first_5m_orb: first5mItem,
+          tradingview_jay_ganesh_v3: tvItem,
         },
       };
     })(),

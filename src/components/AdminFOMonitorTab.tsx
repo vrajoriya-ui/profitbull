@@ -1471,14 +1471,12 @@ export const AdminFOMonitorTab: React.FC = () => {
             />
           </div>
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">Base Lot Cap</label>
+            <label className="block text-[11px] text-slate-400 mb-1">Trade Lots (Target Calc)</label>
             <input
-              type="number"
-              min="1"
-              max="50"
-              value={fixedLots}
-              onChange={(e) => setFixedLots(Math.max(1, Number(e.target.value) || 1))}
-              className="w-full h-9 px-2.5 rounded-lg bg-[#060b16] border border-slate-700 font-mono text-white"
+              type="text"
+              readOnly
+              value={`${fixedLots} ${fixedLots === 1 ? 'Lot' : 'Lots'} (Auto)`}
+              className="w-full h-9 px-2.5 rounded-lg bg-slate-900/70 border border-slate-800 font-mono text-emerald-400"
             />
           </div>
           <div>

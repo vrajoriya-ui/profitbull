@@ -6,6 +6,7 @@ import { highVolumeOptionsEngine } from './highVolumeOptionsEngine.js';
 import { directionalMomentumEngine } from './directionalMomentumEngine.js';
 import { algoEngine } from './algoEngine.js';
 import { subscriptionService } from './subscriptionService.js';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore.js';
 
 interface ManualTradeLimitsRow {
   id: string;
@@ -69,23 +70,24 @@ class ManualTradeLimitsService {
     const dirCfg = directionalMomentumEngine.getConfig();
     const algoLimits = algoEngine.getManualTradeLimits();
 
+    const targetCalculatedLots = adminTradingStrategyStore.getCalculatedLots();
     return {
       dailyTradeLimit: row.daily_trade_limit,
-      tradeQuantityLots: row.trade_quantity_lots,
+      tradeQuantityLots: targetCalculatedLots,
       applyToAllRules: row.apply_to_all_rules === 1,
       updatedBy: row.updated_by,
       updatedAt: row.updated_at,
       syncedEngines: {
         foStrategyMaxNormalTrades: foCfg.maxNormalTrades,
-        foStrategyFixedLots: foCfg.fixedLots,
+        foStrategyFixedLots: targetCalculatedLots,
         sensexMaxDailyTrades: sensexCfg.maxDailyTrades,
-        sensexLotQuantity: sensexCfg.lotQuantity,
+        sensexLotQuantity: targetCalculatedLots,
         highVolumeMaxDailyTrades: hvCfg.maxDailyTrades,
-        highVolumeDefaultLots: hvCfg.defaultLots,
+        highVolumeDefaultLots: targetCalculatedLots,
         directionalMaxDailyTrades: dirCfg.maxDailyTrades,
-        directionalDefaultLots: dirCfg.defaultLots,
+        directionalDefaultLots: targetCalculatedLots,
         algoDailyTradeLimit: algoLimits.dailyTradeLimit,
-        algoConfiguredLots: algoLimits.tradeQuantityLots,
+        algoConfiguredLots: targetCalculatedLots,
       },
     };
   }
@@ -97,7 +99,8 @@ class ManualTradeLimitsService {
   public syncAllEngines(actorEmail = 'SYSTEM_BOOT'): ManualTradeLimitsConfig {
     const row = this.readRow();
     const safeLimit = Math.max(1, Math.min(50, Math.floor(row.daily_trade_limit)));
-    const safeLots = Math.max(1, Math.min(50, Math.floor(row.trade_quantity_lots)));
+    // Trade lots always come strictly from Target & Respective Lots Calculation
+    const safeLots = adminTradingStrategyStore.getCalculatedLots();
 
     // 1. F&O Options & Stock F&O Strategy Engine (+ today's active Daily_Trading_Sessions)
     foTradingEngine.applyManualTradeLimits({
@@ -154,15 +157,11 @@ class ManualTradeLimitsService {
   }): ManualTradeLimitsConfig {
     this.ensureSchema();
     const rawLimit = Number(params.dailyTradeLimit);
-    const rawLots = Number(params.tradeQuantityLots);
+    // Trade quantity lots are strictly governed by Target & Respective Lots Calculation
+    const targetLots = adminTradingStrategyStore.getCalculatedLots();
 
     if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
       const err: any = new Error('Daily trade limit must be a whole number between 1 and 50.');
-      err.statusCode = 400;
-      throw err;
-    }
-    if (!Number.isInteger(rawLots) || rawLots < 1 || rawLots > 50) {
-      const err: any = new Error('Trade quantity (lots) must be a whole number between 1 and 50.');
       err.statusCode = 400;
       throw err;
     }
@@ -182,7 +181,7 @@ class ManualTradeLimitsService {
          apply_to_all_rules = 1,
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`
-    ).run(rawLimit, rawLots, cleanActor, nowIso);
+    ).run(rawLimit, targetLots, cleanActor, nowIso);
 
     const synced = this.syncAllEngines(cleanActor);
 
@@ -198,7 +197,7 @@ class ManualTradeLimitsService {
           previousDailyTradeLimit: previous.daily_trade_limit,
           newDailyTradeLimit: rawLimit,
           previousTradeQuantityLots: previous.trade_quantity_lots,
-          newTradeQuantityLots: rawLots,
+          newTradeQuantityLots: targetLots,
           syncedEngines: synced.syncedEngines,
         },
         ipAddress: params.ipAddress,

@@ -2735,11 +2735,6 @@ export interface PrecisionTradePosition {
   exitPrice: number | null;
   exitReason: string | null;
   isSimulation?: boolean;
-  tranche_stage?: 1 | 2 | 3;
-  active_lots?: number;
-  reserve_lots?: number;
-  weighted_avg_price?: number;
-  tranche_completed_keys?: string[];
   protectiveSlOrderId?: string | null;
 }
 
@@ -2933,6 +2928,8 @@ export interface RuleSetsConfig {
   active_rule_set: ActiveRuleSetMode;
   new_rules_items: {
     fo_price_action_confluence: boolean;
+    first_5m_orb?: boolean;
+    tradingview_jay_ganesh_v3?: boolean;
   };
 }
 

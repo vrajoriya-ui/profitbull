@@ -35,6 +35,8 @@ import {
   DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
   sanitizeFoEntryConfluenceConfig,
 } from './foEntryConfluenceRules';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
+import { syncTradingViewRuleToggleFromGlobalConfig } from './tradingViewWebhookService';
 
 // ============================================================================
 // DEFAULT FINE-TUNED PROFIT EFFICIENCY SYSTEM TRADING CONFIG
@@ -357,12 +359,38 @@ class SystemTradingConfigService {
       patch.fo_entry_confluence,
       baseFoConfluence
     );
-    const baseRuleSets: RuleSetsConfig = sanitizeRuleSets(base.rule_sets, {
-      ...DEFAULT_RULE_SETS,
-      new_rules_enabled: baseFoConfluence.enabled,
-      new_rules_items: { fo_price_action_confluence: baseFoConfluence.enabled },
-    });
-    const mergedRuleSets: RuleSetsConfig = sanitizeRuleSets(patch.rule_sets, baseRuleSets);
+    const baseRuleSets: RuleSetsConfig = sanitizeRuleSets(
+      base.rule_sets,
+      {
+        ...DEFAULT_RULE_SETS,
+        new_rules_items: {
+          ...DEFAULT_RULE_SETS.new_rules_items,
+          fo_price_action_confluence: baseFoConfluence.enabled,
+        },
+      },
+      mergedModules
+    );
+    const mergedRuleSets: RuleSetsConfig = sanitizeRuleSets(
+      patch.rule_sets,
+      baseRuleSets,
+      mergedModules
+    );
+    // Keep fo_entry_confluence.enabled cleanly aligned with its independent toggle
+    if (
+      patch.rule_sets?.new_rules_items?.fo_price_action_confluence !== undefined &&
+      patch.fo_entry_confluence?.enabled === undefined
+    ) {
+      mergedFoConfluence.enabled = Boolean(
+        patch.rule_sets.new_rules_items.fo_price_action_confluence
+      );
+    } else if (
+      patch.fo_entry_confluence?.enabled !== undefined &&
+      patch.rule_sets?.new_rules_items?.fo_price_action_confluence === undefined
+    ) {
+      mergedRuleSets.new_rules_items.fo_price_action_confluence = Boolean(
+        patch.fo_entry_confluence.enabled
+      );
+    }
     const deltaMin = clampNum(patch.target_delta_min, 0.25, 0.75, base.target_delta_min);
     const rawDeltaMax = clampNum(patch.target_delta_max, 0.3, 0.9, base.target_delta_max);
     const deltaMax = Math.max(deltaMin + 0.05, rawDeltaMax);
@@ -790,33 +818,38 @@ class SystemTradingConfigService {
       cfg.fo_entry_confluence,
       DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG
     );
-    const ruleSets: RuleSetsConfig = sanitizeRuleSets(cfg.rule_sets, {
-      ...DEFAULT_RULE_SETS,
-      new_rules_enabled: rawFoConfluence.enabled,
-      new_rules_items: { fo_price_action_confluence: rawFoConfluence.enabled },
-    });
+    const ruleSets: RuleSetsConfig = sanitizeRuleSets(
+      cfg.rule_sets,
+      {
+        ...DEFAULT_RULE_SETS,
+        new_rules_items: {
+          ...DEFAULT_RULE_SETS.new_rules_items,
+          fo_price_action_confluence: rawFoConfluence.enabled,
+        },
+      },
+      rawModules
+    );
     setStrategyModulesState(rawModules);
     setRuleSetsState(ruleSets);
 
-    // Apply master Option A (Old Rules) gate without erasing saved per-module preferences
-    const modules: StrategyModulesConfig = ruleSets.old_rules_enabled
-      ? rawModules
-      : {
-          precision_rules_engine: false,
-          qualified_stocks_options: false,
-          directional_momentum: false,
-          high_vol_options_trail_sl: false,
-          sensex_options_scalping: false,
-        };
+    // DECOUPLED INDEPENDENT RULES:
+    // Every existing rule and every new rule evaluates strictly by its OWN toggle.
+    // Turning any rule OFF cleanly bypasses it without blocking or chaining any other rule.
+    const modules: StrategyModulesConfig = { ...rawModules };
 
-    // Apply master Option B (New Rules) gate to F&O 3-pillar confluence entry rule
     const foConfluence: FoEntryConfluenceConfig = {
       ...rawFoConfluence,
-      enabled:
-        ruleSets.new_rules_enabled &&
-        ruleSets.new_rules_items.fo_price_action_confluence &&
-        rawFoConfluence.enabled,
+      enabled: Boolean(ruleSets.new_rules_items.fo_price_action_confluence),
     };
+
+    try {
+      syncTradingViewRuleToggleFromGlobalConfig(
+        Boolean(ruleSets.new_rules_items.tradingview_jay_ganesh_v3),
+        actorEmail
+      );
+    } catch {
+      // Non-fatal
+    }
 
     const sensexScalp: SensexScalpingSettingsConfig = {
       ...DEFAULT_SENSEX_SCALPING_CONFIG,
@@ -829,6 +862,8 @@ class SystemTradingConfigService {
         cfg.max_risk_per_trade_inr
       )
     );
+    // SINGLE SOURCE OF TRUTH FOR TRADE LOTS: Target & Respective Lots Calculation
+    const targetCalculatedLots = adminTradingStrategyStore.getCalculatedLots();
 
     const effectiveCfg: SystemTradingConfig = {
       ...cfg,
@@ -840,6 +875,8 @@ class SystemTradingConfigService {
       daily_profit_target_inr: effectiveDailyTargetInr,
       max_concurrent_trades: effectiveMaxConcurrent,
       max_open_positions: effectiveMaxConcurrent,
+      custom_lot_size_override: null,
+      quantity_multiplier: 1,
     };
 
     // 1. Sync Upgraded Precision Engine
@@ -862,18 +899,13 @@ class SystemTradingConfigService {
     // 2. Sync F&O Trading Engine (Qualified Stocks / Options)
     const qualifiedAutoEnabled = effectiveAutoEnabled && modules.qualified_stocks_options;
     try {
-      const effectiveFixedLots =
-        cfg.custom_lot_size_override !== null && cfg.custom_lot_size_override >= 1
-          ? Math.max(1, Math.round(cfg.custom_lot_size_override * (cfg.quantity_multiplier || 1)))
-          : Math.max(1, Math.round(cfg.quantity_multiplier || 1));
-
       foTradingEngine.updateStrategyConfig(
         {
           isAutoEnabled: qualifiedAutoEnabled,
           scannerEnabled: cfg.scanner_enabled,
           trailingSlEnabled: cfg.trailing_sl_enabled,
           riskRewardRatio: Math.max(2.0, cfg.min_risk_reward_ratio || 2.0),
-          fixedLots: effectiveFixedLots,
+          fixedLots: targetCalculatedLots,
           riskAmountPerTradeInr: effectiveRiskPerTradeInr,
           dailyLossLimitInr: cfg.daily_max_loss_inr,
           dailyProfitTargetInr: effectiveDailyTargetInr,
@@ -922,6 +954,7 @@ class SystemTradingConfigService {
         {
           enabled: sensexModuleEnabled,
           autoTradingEnabled: sensexAutoEnabled,
+          lotQuantity: targetCalculatedLots,
           riskPerTradeInr: effectiveRiskPerTradeInr,
           trailingStopLossEnabled: cfg.trailing_sl_enabled,
           maxDailyLossInr: cfg.daily_max_loss_inr,
@@ -956,6 +989,7 @@ class SystemTradingConfigService {
         {
           enabled: hvModuleEnabled,
           autoExecuteEnabled: effectiveAutoEnabled && hvModuleEnabled,
+          defaultLots: targetCalculatedLots,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,
@@ -978,6 +1012,7 @@ class SystemTradingConfigService {
         {
           enabled: dmModuleEnabled,
           autoExecuteEnabled: effectiveAutoEnabled && dmModuleEnabled,
+          defaultLots: targetCalculatedLots,
           maxOpenPositions: effectiveMaxConcurrent,
           maxDailyTrades: cfg.max_trades_per_day,
           maxSpreadPercent: cfg.max_bid_ask_spread_pct,

@@ -7,6 +7,7 @@ import {
 } from '../src/types/scanner';
 import { angelBrokerService } from './angelBrokerService.ts';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService.ts';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore.ts';
 import { isStrategyModuleEnabled } from './strategyModuleGate.ts';
 import {
   calculateATMStrike,
@@ -815,11 +816,8 @@ export class AlgoTradingEngine {
 
         const costPerLot = lotSize * estimatedPremium;
         if (!Number.isFinite(costPerLot) || costPerLot <= 0) continue;
-        const drawdownLotsCall = drawdownEval.active ? drawdownEval.enforcedLots : null;
-        const numberOfLots =
-          drawdownLotsCall !== null
-            ? drawdownLotsCall
-            : Math.max(1, Math.min(this.tradeQuantityLots, Math.max(1, Math.floor(this.capitalPerTrade / costPerLot))));
+        // Single Source of Truth for Trade Lots: Target & Respective Lots Calculation
+        const numberOfLots = adminTradingStrategyStore.getCalculatedLots();
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
 
@@ -888,11 +886,8 @@ export class AlgoTradingEngine {
 
         const costPerLot = lotSize * estimatedPremium;
         if (!Number.isFinite(costPerLot) || costPerLot <= 0) continue;
-        const drawdownLotsPut = drawdownEval.active ? drawdownEval.enforcedLots : null;
-        const numberOfLots =
-          drawdownLotsPut !== null
-            ? drawdownLotsPut
-            : Math.max(1, Math.min(this.tradeQuantityLots, Math.max(1, Math.floor(this.capitalPerTrade / costPerLot))));
+        // Single Source of Truth for Trade Lots: Target & Respective Lots Calculation
+        const numberOfLots = adminTradingStrategyStore.getCalculatedLots();
         const qty = numberOfLots * lotSize;
         const marginRequired = Number((qty * estimatedPremium).toFixed(2));
 

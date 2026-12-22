@@ -34,6 +34,7 @@ import crypto from 'crypto';
 import { getDb } from './db';
 import { liveMarketFetcher, type LiveCandle } from './liveMarketFetcher';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   calculateATMStrike,
   estimateATMOptionPremium,
@@ -1830,8 +1831,14 @@ class Nifty50SectorOptionsEngine {
         ? Number((underlyingEntry + 2 * riskR).toFixed(2))
         : Number((underlyingEntry - 2 * riskR).toFixed(2));
 
-    // Strictly enforce minimum 2 lots & even count for 50/50 partial booking
-    const lotsMeta = enforceEvenMinTwoLots(params.requestedLots ?? config.requestedLots);
+    // Single Source of Truth for Trade Lots: Target & Respective Lots Calculation
+    const totalLots = adminTradingStrategyStore.getCalculatedLots();
+    const partialExitLots = totalLots >= 2 ? Math.floor(totalLots / 2) : totalLots;
+    const lotsMeta = {
+      totalLots,
+      partialExitLots,
+      remainingLotsAfterPartial: totalLots - partialExitLots,
+    };
     const lotSize = candidate.lotSize;
     const totalQty = lotsMeta.totalLots * lotSize;
 

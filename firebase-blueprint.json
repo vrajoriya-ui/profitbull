@@ -34,7 +34,7 @@
         "strategy_modules": { "type": "object", "description": "Centralized ON/OFF switches for precision_rules_engine, qualified_stocks_options, directional_momentum, high_vol_options_trail_sl, and sensex_options_scalping" },
         "sensex_scalping": { "type": "object", "description": "Centralized SENSEX BFO scalping parameters: sl_mode, fixed_sl_points, limit_buffer_points, max_spread_points, post_sl_cooldown_min, scalping_timeframe, adx_min_threshold, volume_multiplier_min, partial_exit_enabled" },
         "fo_entry_confluence": { "type": "object", "description": "F&O Options-only Price Action + Volume + Momentum confluence entry thresholds (NIFTY, BANKNIFTY, SENSEX, NSE F&O stocks; excludes MCX and all exit/TSL rules)" },
-        "rule_sets": { "type": "object", "description": "Trading Rules Control toggle state separating Option A (Old Rules) and Option B (New Rules) with active_rule_set mode" },
+        "rule_sets": { "type": "object", "description": "Independent Trading Rules Control toggle state for existing rules and new rules (fo_price_action_confluence, first_5m_orb, tradingview_jay_ganesh_v3)" },
         "strike_selection_mode": { "type": "string", "enum": ["ATM_OR_1_ITM"], "maxLength": 32 },
         "target_delta_min": { "type": "number" },
         "target_delta_max": { "type": "number" },

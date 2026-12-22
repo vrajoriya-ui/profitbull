@@ -23,24 +23,33 @@ export const AdminDrawdownTradeSettingsCard: React.FC<AdminDrawdownTradeSettings
 
   const [isEnabled, setIsEnabled] = useState<boolean>(false);
   const [drawdownTradeCount, setDrawdownTradeCount] = useState<string>('5');
-  const [drawdownLotSize, setDrawdownLotSize] = useState<string>('1');
+  const [targetCalculatedLots, setTargetCalculatedLots] = useState<number>(1);
 
   const applyServerSettings = useCallback((next: DrawdownTradeSettingsStatus) => {
     setSettings(next);
     setIsEnabled(Boolean(next.is_enabled));
     setDrawdownTradeCount(String(Math.max(1, Math.min(50, Math.floor(Number(next.drawdown_trade_count) || 5)))));
-    setDrawdownLotSize(String(Math.max(1, Math.min(50, Math.floor(Number(next.drawdown_lot_size) || 1)))));
   }, []);
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await authFetch('/api/admin/drawdown-trade-settings', { cache: 'no-store' });
+      const [res, stratRes] = await Promise.all([
+        authFetch('/api/admin/drawdown-trade-settings', { cache: 'no-store' }),
+        authFetch('/api/admin/trading-strategy', { cache: 'no-store' }).catch(() => null),
+      ]);
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success || !json?.settings) {
         throw new Error(json?.error || 'Unable to load Drawdown Trade Settings.');
       }
       applyServerSettings(json.settings as DrawdownTradeSettingsStatus);
+      if (stratRes && stratRes.ok) {
+        const stratJson = await safeJsonResponse(stratRes).catch(() => null);
+        const calcLots = Number(stratJson?.strategy?.auto_computed?.calculated_lots);
+        if (Number.isFinite(calcLots) && calcLots >= 1) {
+          setTargetCalculatedLots(Math.floor(calcLots));
+        }
+      }
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to load Drawdown Trade Settings.');
     } finally {
@@ -50,18 +59,20 @@ export const AdminDrawdownTradeSettingsCard: React.FC<AdminDrawdownTradeSettings
 
   useEffect(() => {
     loadSettings();
+    const onStrategyUpdate = () => {
+      void loadSettings();
+    };
+    window.addEventListener('profitbull:trading-strategy-updated', onStrategyUpdate);
+    return () => {
+      window.removeEventListener('profitbull:trading-strategy-updated', onStrategyUpdate);
+    };
   }, [loadSettings]);
 
   const handleSave = async () => {
     const parsedTradeCount = Number(drawdownTradeCount);
-    const parsedLotSize = Number(drawdownLotSize);
 
     if (!Number.isInteger(parsedTradeCount) || parsedTradeCount < 1 || parsedTradeCount > 50) {
       onNotify('error', 'Trade Count in Drawdown must be a whole number between 1 and 50.');
-      return;
-    }
-    if (!Number.isInteger(parsedLotSize) || parsedLotSize < 1 || parsedLotSize > 50) {
-      onNotify('error', 'Lot Size in Drawdown must be a whole number between 1 and 50.');
       return;
     }
 
@@ -73,7 +84,7 @@ export const AdminDrawdownTradeSettingsCard: React.FC<AdminDrawdownTradeSettings
         body: JSON.stringify({
           is_enabled: isEnabled,
           drawdown_trade_count: parsedTradeCount,
-          drawdown_lot_size: parsedLotSize,
+          drawdown_lot_size: targetCalculatedLots,
         }),
       });
       const json = await safeJsonResponse(res);
@@ -121,7 +132,7 @@ export const AdminDrawdownTradeSettingsCard: React.FC<AdminDrawdownTradeSettings
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Set trade count and trade lot size limits for trading during drawdown periods.
+              Set maximum trade count during drawdown periods. Lot sizing remains strictly controlled by Target &amp; Respective Lots Calculation.
             </p>
           </div>
         </div>
@@ -179,27 +190,14 @@ export const AdminDrawdownTradeSettingsCard: React.FC<AdminDrawdownTradeSettings
         </div>
 
         <div>
-          <label
-            htmlFor="pb-drawdown-lot-size"
-            className="block text-xs font-medium text-slate-300 mb-1.5"
-          >
-            Lot Size in Drawdown
-          </label>
-          <div className="relative flex items-center">
-            <input
-              id="pb-drawdown-lot-size"
-              type="number"
-              min={1}
-              max={50}
-              step={1}
-              disabled={busy}
-              value={drawdownLotSize}
-              onChange={(e) => setDrawdownLotSize(e.target.value)}
-              className="w-full h-10 pl-3 pr-14 rounded-lg border border-slate-700 bg-[#070D19] text-sm font-mono font-semibold tabular-nums text-white focus:outline-none focus:border-emerald-500 disabled:opacity-50"
-            />
-            <span className="pointer-events-none absolute right-3 text-xs font-medium text-slate-400">
-              lots
+          <span className="block text-xs font-medium text-slate-300 mb-1.5">
+            Trade Lot Size (Target Calc Controlled)
+          </span>
+          <div className="h-10 px-3 rounded-lg border border-slate-800 bg-[#070D19] flex items-center justify-between text-xs">
+            <span className="font-mono font-bold text-emerald-300 tabular-nums">
+              {targetCalculatedLots} {targetCalculatedLots === 1 ? 'lot' : 'lots'}
             </span>
+            <span className="text-[11px] text-slate-400">Read-Only</span>
           </div>
         </div>
       </div>

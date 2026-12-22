@@ -13,6 +13,7 @@ import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   assertStrategyModuleEnabled,
   isStrategyModuleEnabled,
+  isTradingViewJayGaneshRuleEnabled,
 } from './strategyModuleGate';
 import {
   computeInitialStrikeTrailingSl,
@@ -2464,10 +2465,25 @@ class SensexOptionsEngine {
       lots?: number;
       orderType?: SensexOrderType;
       allowFallbackInPaper?: boolean;
+      source?: 'SCANNER' | 'MANUAL' | 'TRADINGVIEW_WEBHOOK';
     }
   ): Promise<SensexTradeRecord> {
     this.ensureTables();
-    if (!isStrategyModuleEnabled('sensex_options_scalping') || !this.config.enabled) {
+    if (params.source === 'TRADINGVIEW_WEBHOOK') {
+      if (!isTradingViewJayGaneshRuleEnabled()) {
+        this.logAudit({
+          actorEmail: actor.email,
+          subscriberId: actor.subscriberId,
+          eventType: 'ORDER_BLOCKED_MODULE_OFF',
+          executionMode: this.config.executionMode,
+          tradingsymbol: params.tradingsymbol || 'SENSEX',
+          status: 'BLOCKED',
+          reasonTag: 'SKIPPED_DISABLED',
+          detail: 'TradingView Webhook — Jay-Ganesh Multisignal V3 rule is disabled in Settings Console.',
+        });
+        throw new Error('TradingView Webhook — Jay-Ganesh Multisignal V3 rule is disabled in Settings Console.');
+      }
+    } else if (!isStrategyModuleEnabled('sensex_options_scalping') || !this.config.enabled) {
       this.logAudit({
         actorEmail: actor.email,
         subscriberId: actor.subscriberId,
@@ -2755,14 +2771,8 @@ class SensexOptionsEngine {
 
     const spotAtr14 = this.spotQuote.indicators?.atr14;
     let activeLotSize = matchedSignal.lotSize;
-    const sizing = this.computeRiskPositionSizing(matchedSignal.currentPremium, activeLotSize, spotAtr14);
-    const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
-    let chosenLots =
-      drawdownLots !== null
-        ? drawdownLots
-        : typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
-        ? Math.min(50, Math.floor(params.lots))
-        : sizing.suggestedLots;
+    // Single Source of Truth for Trade Lots: Target & Respective Lots Calculation
+    let chosenLots = adminTradingStrategyStore.getCalculatedLots();
     let quantity = chosenLots * activeLotSize;
 
     const protectiveBuy = computeSensexProtectiveLimitPrice(
@@ -3597,7 +3607,7 @@ class SensexOptionsEngine {
       side,
       ltp,
       lotSize,
-      lots: Math.max(1, Math.floor(params?.lots || this.config.lotQuantity || 1)),
+      lots: adminTradingStrategyStore.getCalculatedLots(),
       bufferPoints: params?.bufferPoints ?? this.config.limitBufferPoints ?? 1.5,
       producttype: 'INTRADAY',
     });
@@ -3691,9 +3701,7 @@ class SensexOptionsEngine {
       const initialSl = roundToTick(entryPremium * (1 - slPct), 0.05);
       const slPts = Math.max(1, entryPremium - initialSl);
       const target = roundToTick(entryPremium + slPts * rr, 0.05);
-      const lots = this.config.useRiskBasedLots
-        ? Math.max(1, Math.min(this.config.lotQuantity, Math.floor(riskPerTradeInr / (slPts * lotSize))))
-        : Math.max(1, this.config.lotQuantity);
+      const lots = adminTradingStrategyStore.getCalculatedLots();
       const quantity = lots * lotSize;
 
       let activeSl = initialSl;

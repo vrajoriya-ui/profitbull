@@ -119,6 +119,8 @@ const DEFAULT_RULE_SETS: RuleSetsConfig = {
   active_rule_set: 'BOTH',
   new_rules_items: {
     fo_price_action_confluence: true,
+    first_5m_orb: true,
+    tradingview_jay_ganesh_v3: false,
   },
 };
 
@@ -258,6 +260,12 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [manualSymbol, setManualSymbol] = useState<'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'SENSEX'>('NIFTY');
   const [manualOptionType, setManualOptionType] = useState<'CE' | 'PE'>('CE');
   const [manualLots, setManualLots] = useState<string>('1');
+  const [targetStrategyLots, setTargetStrategyLots] = useState<number>(1);
+  const [targetStrategyMeta, setTargetStrategyMeta] = useState<{
+    instrument: string;
+    dailyTargetInr: number;
+    lotSize: number;
+  } | null>(null);
   const [manualEntryPrice, setManualEntryPrice] = useState<string>('');
   const [manualTargetPrice, setManualTargetPrice] = useState<string>('');
   const [manualStopLossPrice, setManualStopLossPrice] = useState<string>('');
@@ -428,31 +436,48 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           ...DEFAULT_FO_ENTRY_CONFLUENCE,
           ...(effectiveConfig.fo_entry_confluence || {}),
         };
-        const oldOn = Boolean(effectiveConfig.rule_sets?.old_rules_enabled ?? true);
-        const newOn = Boolean(
-          effectiveConfig.rule_sets?.new_rules_enabled ?? mergedFoConfluence.enabled
+        const mergedModules: StrategyModulesConfig = {
+          ...DEFAULT_STRATEGY_MODULES,
+          ...(effectiveConfig.strategy_modules || {}),
+        };
+        const foItemVal = Boolean(
+          effectiveConfig.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+            mergedFoConfluence.enabled
         );
+        const first5mVal = Boolean(
+          effectiveConfig.rule_sets?.new_rules_items?.first_5m_orb ?? true
+        );
+        const tvVal = Boolean(
+          effectiveConfig.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+        );
+        const anyOldOn = Object.values(mergedModules).some(Boolean);
+        const anyNewOn = foItemVal || first5mVal || tvVal;
         const normalizedConfig: SystemTradingConfig = {
           ...effectiveConfig,
-          strategy_modules: {
-            ...DEFAULT_STRATEGY_MODULES,
-            ...(effectiveConfig.strategy_modules || {}),
-          },
+          strategy_modules: mergedModules,
           sensex_scalping: {
             ...DEFAULT_SENSEX_SCALPING,
             ...(effectiveConfig.sensex_scalping || {}),
           },
-          fo_entry_confluence: mergedFoConfluence,
+          fo_entry_confluence: {
+            ...mergedFoConfluence,
+            enabled: foItemVal,
+          },
           rule_sets: {
-            old_rules_enabled: oldOn,
-            new_rules_enabled: newOn,
+            old_rules_enabled: anyOldOn,
+            new_rules_enabled: anyNewOn,
             active_rule_set:
-              oldOn && newOn ? 'BOTH' : oldOn ? 'OLD_RULES' : newOn ? 'NEW_RULES' : 'NONE',
+              anyOldOn && anyNewOn
+                ? 'BOTH'
+                : anyOldOn
+                ? 'OLD_RULES'
+                : anyNewOn
+                ? 'NEW_RULES'
+                : 'NONE',
             new_rules_items: {
-              fo_price_action_confluence: Boolean(
-                effectiveConfig.rule_sets?.new_rules_items?.fo_price_action_confluence ??
-                  mergedFoConfluence.enabled
-              ),
+              fo_price_action_confluence: foItemVal,
+              first_5m_orb: first5mVal,
+              tradingview_jay_ganesh_v3: tvVal,
             },
           },
         };
@@ -461,12 +486,6 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         setDraft(normalizedConfig);
         if (json.configReadiness) {
           setConfigReadiness(json.configReadiness);
-        }
-        if (
-          effectiveConfig.custom_lot_size_override &&
-          effectiveConfig.custom_lot_size_override > 0
-        ) {
-          setManualLots(String(effectiveConfig.custom_lot_size_override));
         }
         if (json.globalTradingModeStatus) {
           setInternalModeStatus(json.globalTradingModeStatus);
@@ -541,18 +560,49 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     }
   }, []);
 
+  const loadTargetStrategyLots = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/admin/trading-strategy', { cache: 'no-store' });
+      const json = await safeJsonResponse(res);
+      const strat = json?.strategy;
+      const calcLots = Math.max(1, Math.floor(Number(strat?.auto_computed?.calculated_lots || 1)));
+      setTargetStrategyLots(calcLots);
+      setManualLots(String(calcLots));
+      if (strat?.admin_inputs) {
+        setTargetStrategyMeta({
+          instrument: String(strat.admin_inputs.instrument || 'NIFTY'),
+          dailyTargetInr: Number(strat.admin_inputs.daily_profit_target || 5000),
+          lotSize: Number(strat.admin_inputs.lot_size || 75),
+        });
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     loadConfig(false);
     loadEmergencyStopStatus();
-  }, [loadConfig, loadEmergencyStopStatus]);
+    loadTargetStrategyLots();
+  }, [loadConfig, loadEmergencyStopStatus, loadTargetStrategyLots]);
+
+  useEffect(() => {
+    const onStrategyUpdated = () => {
+      void loadTargetStrategyLots();
+    };
+    window.addEventListener('profitbull:trading-strategy-updated', onStrategyUpdated);
+    return () =>
+      window.removeEventListener('profitbull:trading-strategy-updated', onStrategyUpdated);
+  }, [loadTargetStrategyLots]);
 
   useEffect(() => {
     if (activeTab === 'rules') {
       loadRuleLogs();
     } else if (activeTab === 'manual') {
       loadActivePositions();
+      loadTargetStrategyLots();
     }
-  }, [activeTab, loadRuleLogs, loadActivePositions]);
+  }, [activeTab, loadRuleLogs, loadActivePositions, loadTargetStrategyLots]);
 
   useEffect(() => {
     if (!isModal) return;
@@ -594,19 +644,112 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLocalSuccess(null);
   };
 
+  const buildDerivedRuleSets = (
+    modules: StrategyModulesConfig,
+    newItems: Required<RuleSetsConfig['new_rules_items']>
+  ): RuleSetsConfig => {
+    const anyOld = Object.values(modules).some(Boolean);
+    const anyNew = Object.values(newItems).some(Boolean);
+    return {
+      old_rules_enabled: anyOld,
+      new_rules_enabled: anyNew,
+      active_rule_set:
+        anyOld && anyNew ? 'BOTH' : anyOld ? 'OLD_RULES' : anyNew ? 'NEW_RULES' : 'NONE',
+      new_rules_items: { ...newItems },
+    };
+  };
+
   const updateStrategyModule = (moduleKey: StrategyModuleKey, value: boolean) => {
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            strategy_modules: {
-              ...DEFAULT_STRATEGY_MODULES,
-              ...(prev.strategy_modules || {}),
-              [moduleKey]: value,
-            },
-          }
-        : prev
-    );
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextModules: StrategyModulesConfig = {
+        ...DEFAULT_STRATEGY_MODULES,
+        ...(prev.strategy_modules || {}),
+        [moduleKey]: value,
+      };
+      const curNewItems: Required<RuleSetsConfig['new_rules_items']> = {
+        fo_price_action_confluence: Boolean(
+          prev.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+            prev.fo_entry_confluence?.enabled ??
+            true
+        ),
+        first_5m_orb: Boolean(prev.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+        tradingview_jay_ganesh_v3: Boolean(
+          prev.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+        ),
+      };
+      return {
+        ...prev,
+        strategy_modules: nextModules,
+        rule_sets: buildDerivedRuleSets(nextModules, curNewItems),
+      };
+    });
+    setLocalSuccess(null);
+  };
+
+  const updateNewRuleItem = (
+    ruleKey: 'fo_price_action_confluence' | 'first_5m_orb' | 'tradingview_jay_ganesh_v3',
+    value: boolean
+  ) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const curModules: StrategyModulesConfig = {
+        ...DEFAULT_STRATEGY_MODULES,
+        ...(prev.strategy_modules || {}),
+      };
+      const nextNewItems: Required<RuleSetsConfig['new_rules_items']> = {
+        fo_price_action_confluence: Boolean(
+          prev.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+            prev.fo_entry_confluence?.enabled ??
+            true
+        ),
+        first_5m_orb: Boolean(prev.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+        tradingview_jay_ganesh_v3: Boolean(
+          prev.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+        ),
+        [ruleKey]: value,
+      };
+      return {
+        ...prev,
+        rule_sets: buildDerivedRuleSets(curModules, nextNewItems),
+        fo_entry_confluence: {
+          ...DEFAULT_FO_ENTRY_CONFLUENCE,
+          ...(prev.fo_entry_confluence || {}),
+          enabled: nextNewItems.fo_price_action_confluence,
+        },
+      };
+    });
+    setLocalSuccess(null);
+  };
+
+  const applyIndependentRulePreset = (preset: 'OLD_ONLY' | 'NEW_ONLY' | 'ALL_ON' | 'ALL_OFF') => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const setOld = preset === 'OLD_ONLY' || preset === 'ALL_ON';
+      const setNew = preset === 'NEW_ONLY' || preset === 'ALL_ON';
+      const nextModules: StrategyModulesConfig = {
+        precision_rules_engine: setOld,
+        qualified_stocks_options: setOld,
+        directional_momentum: setOld,
+        high_vol_options_trail_sl: setOld,
+        sensex_options_scalping: setOld,
+      };
+      const nextNewItems: Required<RuleSetsConfig['new_rules_items']> = {
+        fo_price_action_confluence: setNew,
+        first_5m_orb: setNew,
+        tradingview_jay_ganesh_v3: setNew,
+      };
+      return {
+        ...prev,
+        strategy_modules: nextModules,
+        rule_sets: buildDerivedRuleSets(nextModules, nextNewItems),
+        fo_entry_confluence: {
+          ...DEFAULT_FO_ENTRY_CONFLUENCE,
+          ...(prev.fo_entry_confluence || {}),
+          enabled: nextNewItems.fo_price_action_confluence,
+        },
+      };
+    });
     setLocalSuccess(null);
   };
 
@@ -633,70 +776,18 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     key: K,
     value: FoEntryConfluenceConfig[K]
   ) => {
+    if (key === 'enabled') {
+      updateNewRuleItem('fo_price_action_confluence', Boolean(value));
+      return;
+    }
     setDraft((prev) => {
       if (!prev) return prev;
-      const nextFo = {
-        ...DEFAULT_FO_ENTRY_CONFLUENCE,
-        ...(prev.fo_entry_confluence || {}),
-        [key]: value,
-      };
-      const curRs = prev.rule_sets ?? DEFAULT_RULE_SETS;
-      const nextRs: RuleSetsConfig =
-        key === 'enabled'
-          ? {
-              ...curRs,
-              new_rules_enabled: Boolean(value),
-              active_rule_set:
-                curRs.old_rules_enabled && Boolean(value)
-                  ? 'BOTH'
-                  : curRs.old_rules_enabled
-                  ? 'OLD_RULES'
-                  : Boolean(value)
-                  ? 'NEW_RULES'
-                  : 'NONE',
-              new_rules_items: {
-                ...curRs.new_rules_items,
-                fo_price_action_confluence: Boolean(value),
-              },
-            }
-          : curRs;
       return {
         ...prev,
-        fo_entry_confluence: nextFo,
-        rule_sets: nextRs,
-      };
-    });
-    setLocalSuccess(null);
-  };
-
-  const updateRuleSets = (nextOldEnabled: boolean, nextNewEnabled: boolean, nextFoItem?: boolean) => {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const curItems = prev.rule_sets?.new_rules_items ?? DEFAULT_RULE_SETS.new_rules_items;
-      const foItemVal =
-        typeof nextFoItem === 'boolean' ? nextFoItem : curItems.fo_price_action_confluence;
-      const activeMode =
-        nextOldEnabled && nextNewEnabled
-          ? 'BOTH'
-          : nextOldEnabled
-          ? 'OLD_RULES'
-          : nextNewEnabled
-          ? 'NEW_RULES'
-          : 'NONE';
-      return {
-        ...prev,
-        rule_sets: {
-          old_rules_enabled: nextOldEnabled,
-          new_rules_enabled: nextNewEnabled,
-          active_rule_set: activeMode,
-          new_rules_items: {
-            fo_price_action_confluence: foItemVal,
-          },
-        },
         fo_entry_confluence: {
           ...DEFAULT_FO_ENTRY_CONFLUENCE,
           ...(prev.fo_entry_confluence || {}),
-          enabled: nextNewEnabled && foItemVal,
+          [key]: value,
         },
       };
     });
@@ -1691,143 +1782,96 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             )}
 
             {/* ============================================================
-                DEDICATED TAB: TRADING RULES CONTROL (Old Rules vs New Rules)
+                DEDICATED TAB: TRADING RULES CONTROL (Independent ON / OFF Switches)
             ============================================================ */}
             {activeTab === 'trading-rules-control' && (() => {
-              const oldEnabled = draft.rule_sets?.old_rules_enabled ?? true;
-              const newEnabled = draft.rule_sets?.new_rules_enabled ?? (draft.fo_entry_confluence?.enabled ?? true);
-              const foRuleItemEnabled =
+              const foRuleItemEnabled = Boolean(
                 draft.rule_sets?.new_rules_items?.fo_price_action_confluence ??
-                draft.fo_entry_confluence?.enabled ??
-                true;
-              const activeRuleSet = oldEnabled && newEnabled
-                ? 'BOTH'
-                : oldEnabled
-                ? 'OLD_RULES'
-                : newEnabled
-                ? 'NEW_RULES'
-                : 'NONE';
+                  draft.fo_entry_confluence?.enabled ??
+                  true
+              );
+              const first5mOrbEnabled = Boolean(
+                draft.rule_sets?.new_rules_items?.first_5m_orb ?? true
+              );
+              const tradingViewJayGaneshEnabled = Boolean(
+                draft.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+              );
               const activeOldModulesCount = STRATEGY_MODULE_ITEMS.filter(
                 (item) =>
                   (draft.strategy_modules?.[item.key] ?? DEFAULT_STRATEGY_MODULES[item.key]) === true
               ).length;
+              const activeNewRulesCount = [
+                foRuleItemEnabled,
+                first5mOrbEnabled,
+                tradingViewJayGaneshEnabled,
+              ].filter(Boolean).length;
+              const totalEnabledRules = activeOldModulesCount + activeNewRulesCount;
 
               return (
                 <div className="space-y-5">
-                  {/* Quick Mode Switch Bar */}
+                  {/* Independent Rule Engine Header + Quick Presets */}
                   <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                     <div>
                       <h3 className="text-sm font-bold text-white flex items-center gap-2">
                         <ShieldCheck size={16} className="text-orange-400 shrink-0" />
-                        <span>Trading Rules Control — Quick Mode Switch</span>
+                        <span>Trading Rules Control — Independent Rule Switches</span>
+                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 tabular-nums">
+                          {totalEnabledRules}/8 ON
+                        </span>
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Switch execution between Existing / Old Rules and New Rules from one place. Active badges update immediately.
+                        Every rule runs independently with its own ON / OFF switch. Turning any rule OFF cleanly bypasses it without blocking or breaking any other enabled rule.
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick Rule Engine Switch">
+                    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick Rule Presets">
                       <button
                         type="button"
-                        onClick={() => updateRuleSets(true, false)}
-                        className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold border inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          activeRuleSet === 'OLD_RULES'
-                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
-                            : 'bg-[#0B1221] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
-                        }`}
+                        onClick={() => applyIndependentRulePreset('OLD_ONLY')}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 cursor-pointer transition-colors"
                       >
-                        <span>Old Rules</span>
-                        <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                            oldEnabled && !newEnabled
-                              ? 'bg-emerald-500/25 text-emerald-300'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {oldEnabled && !newEnabled ? 'Active' : 'Inactive'}
-                        </span>
+                        Existing Only
                       </button>
-
                       <button
                         type="button"
-                        onClick={() => updateRuleSets(false, true, true)}
-                        className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold border inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          activeRuleSet === 'NEW_RULES'
-                            ? 'bg-sky-500/15 border-sky-500/50 text-sky-200'
-                            : 'bg-[#0B1221] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
-                        }`}
+                        onClick={() => applyIndependentRulePreset('NEW_ONLY')}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer transition-colors"
                       >
-                        <span>New Rules</span>
-                        <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                            newEnabled && !oldEnabled
-                              ? 'bg-sky-500/25 text-sky-300'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {newEnabled && !oldEnabled ? 'Active' : 'Inactive'}
-                        </span>
+                        New Rules Only
                       </button>
-
                       <button
                         type="button"
-                        onClick={() => updateRuleSets(true, true, true)}
-                        className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold border inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          activeRuleSet === 'BOTH'
-                            ? 'bg-orange-500/15 border-orange-500/50 text-orange-200'
-                            : 'bg-[#0B1221] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
-                        }`}
+                        onClick={() => applyIndependentRulePreset('ALL_ON')}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-orange-500/50 hover:text-orange-200 cursor-pointer transition-colors"
                       >
-                        <span>Both Active</span>
-                        <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                            activeRuleSet === 'BOTH'
-                              ? 'bg-orange-500/25 text-orange-300'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {activeRuleSet === 'BOTH' ? 'Active' : 'Inactive'}
-                        </span>
+                        Enable All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyIndependentRulePreset('ALL_OFF')}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-400 hover:border-rose-500/40 hover:text-rose-300 cursor-pointer transition-colors"
+                      >
+                        Turn All OFF
                       </button>
                     </div>
                   </div>
 
-                  {/* Option A — Existing / Old Rules */}
-                  <div
-                    className={`rounded-xl border overflow-hidden transition-colors ${
-                      oldEnabled
-                        ? 'bg-[#070D19] border-emerald-500/40'
-                        : 'bg-[#070D19]/70 border-slate-800'
-                    }`}
-                  >
+                  {/* Section A — Existing Trading Rules (Each Independent ON / OFF) */}
+                  <div className="rounded-xl border border-slate-800 bg-[#070D19] overflow-hidden">
                     <div className="px-4 py-3.5 bg-[#0B1221] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="text-xs sm:text-sm font-bold text-white">
-                            Option A — Existing / Old Rules
+                            Existing Trading Rules
                           </h4>
-                          <span
-                            className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded uppercase tracking-wide ${
-                              oldEnabled
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
-                                : 'bg-slate-800 text-slate-400 border border-slate-700'
-                            }`}
-                          >
-                            {oldEnabled ? 'Active' : 'Inactive'}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                            · {oldEnabled ? `${activeOldModulesCount}/${STRATEGY_MODULE_ITEMS.length} modules enabled` : 'Master OFF — all old rules paused'}
+                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 tabular-nums">
+                            {activeOldModulesCount}/{STRATEGY_MODULE_ITEMS.length} ON
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-0.5">
-                          Control all 5 current Profit Bull strategy modules individually. Shared SL, TSL, capital, and lot rules are managed once in Global / Shared Rules.
+                          Toggle any strategy independently. Trade lots are controlled exclusively by Target &amp; Respective Lots Calculation ({targetStrategyLots} {targetStrategyLots === 1 ? 'lot' : 'lots'}).
                         </p>
                       </div>
-                      <ToggleSwitch
-                        checked={oldEnabled}
-                        onChange={(v) => updateRuleSets(v, newEnabled)}
-                        label="Master Toggle Existing / Old Rules"
-                      />
                     </div>
 
                     <div className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -1835,12 +1879,11 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         const modOn =
                           (draft.strategy_modules?.[mod.key] ??
                             DEFAULT_STRATEGY_MODULES[mod.key]) === true;
-                        const effectivelyActive = oldEnabled && modOn;
                         return (
                           <div
                             key={mod.key}
                             className={`rounded-lg border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
-                              effectivelyActive
+                              modOn
                                 ? 'bg-[#0B1221] border-emerald-500/35'
                                 : 'bg-[#080E1B] border-slate-800 opacity-80'
                             }`}
@@ -1861,21 +1904,15 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                               />
                             </div>
                             <div className="flex items-center justify-between text-[10px] font-mono pt-2 border-t border-slate-800/70">
-                              <span className="text-slate-500">Execution Status</span>
+                              <span className="text-slate-500">Independent Rule</span>
                               <span
                                 className={
-                                  effectivelyActive
+                                  modOn
                                     ? 'text-emerald-400 font-bold'
-                                    : !oldEnabled && modOn
-                                    ? 'text-amber-300 font-semibold'
                                     : 'text-slate-500 font-semibold'
                                 }
                               >
-                                {effectivelyActive
-                                  ? 'ACTIVE'
-                                  : !oldEnabled && modOn
-                                  ? 'PAUSED (OLD RULES OFF)'
-                                  : 'INACTIVE'}
+                                {modOn ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
                               </span>
                             </div>
                           </div>
@@ -1884,45 +1921,29 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     </div>
                   </div>
 
-                  {/* Option B — New Rules */}
-                  <div
-                    className={`rounded-xl border overflow-hidden transition-colors ${
-                      newEnabled
-                        ? 'bg-[#070D19] border-sky-500/40'
-                        : 'bg-[#070D19]/70 border-slate-800'
-                    }`}
-                  >
+                  {/* Section B — New Rules (All Preserved with Independent ON / OFF Toggles) */}
+                  <div className="rounded-xl border border-sky-500/35 bg-[#070D19] overflow-hidden">
                     <div className="px-4 py-3.5 bg-[#0B1221] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="text-xs sm:text-sm font-bold text-white">
-                            Option B — New Rules
+                            New Trading Rules
                           </h4>
-                          <span
-                            className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded uppercase tracking-wide ${
-                              newEnabled
-                                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
-                                : 'bg-slate-800 text-slate-400 border border-slate-700'
-                            }`}
-                          >
-                            {newEnabled ? 'Active' : 'Inactive'}
+                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 tabular-nums">
+                            {activeNewRulesCount}/3 ON
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-0.5">
-                          Dedicated engine section for newly added Profit Bull entry rules and future trading upgrades.
+                          Each new rule has its own independent ON / OFF switch and works standalone or alongside any existing rule.
                         </p>
                       </div>
-                      <ToggleSwitch
-                        checked={newEnabled}
-                        onChange={(v) => updateRuleSets(oldEnabled, v)}
-                        label="Master Toggle New Rules"
-                      />
                     </div>
 
                     <div className="p-4 space-y-3">
+                      {/* New Rule 1: F&O 3-Pillar Confluence */}
                       <div
                         className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                          newEnabled && foRuleItemEnabled
+                          foRuleItemEnabled
                             ? 'bg-[#0B1221] border-sky-500/35'
                             : 'bg-[#080E1B] border-slate-800 opacity-80'
                         }`}
@@ -1934,20 +1955,20 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             </span>
                             <span
                               className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                                newEnabled && foRuleItemEnabled
+                                foRuleItemEnabled
                                   ? 'bg-emerald-500/20 text-emerald-300'
                                   : 'bg-slate-800 text-slate-400'
                               }`}
                             >
-                              {newEnabled && foRuleItemEnabled ? 'Active' : 'Inactive'}
+                              {foRuleItemEnabled ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-400 mt-1">
-                            Applies strictly to NIFTY, BANKNIFTY, SENSEX &amp; NSE F&amp;O options on 5m close with 15m bias (Body ≥{' '}
+                            Evaluates NIFTY, BANKNIFTY, SENSEX &amp; NSE F&amp;O entries on 5m close with 15m bias (Body ≥{' '}
                             {draft.fo_entry_confluence?.breakout_body_atr_min ?? 1.3}x ATR, Wick ≥{' '}
                             {draft.fo_entry_confluence?.wick_rejection_min_pct ?? 40}%, Vol ≥{' '}
                             {draft.fo_entry_confluence?.volume_surge_multiplier ?? 1.8}x, ADX ≥{' '}
-                            {draft.fo_entry_confluence?.adx_min_threshold ?? 20}). Leaves MCX and all SL/TSL exits untouched.
+                            {draft.fo_entry_confluence?.adx_min_threshold ?? 20}). When OFF, cleanly bypassed.
                           </p>
                         </div>
                         <div className="flex items-center gap-3 shrink-0">
@@ -1960,64 +1981,110 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           </button>
                           <ToggleSwitch
                             checked={foRuleItemEnabled}
-                            onChange={(v) => updateRuleSets(oldEnabled, newEnabled, v)}
+                            onChange={(v) => updateNewRuleItem('fo_price_action_confluence', v)}
                             label="Toggle F&O 3-Pillar Confluence Rule"
                           />
                         </div>
                       </div>
 
-                      <div className="rounded-lg border border-dashed border-slate-800 bg-[#080E1B]/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                        <span>
-                          New: <strong className="text-slate-200">9:15–9:20 AM First 5-Min Candle Breakout</strong> rulebook, Pine/Python pseudocode, and P&amp;L sandbox are ready for review.
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            window.dispatchEvent(
-                              new CustomEvent('profitbull:open-settings-console', {
-                                detail: { subTab: 'strategies', strategyTab: 'first-5m-orb' },
-                              })
-                            )
-                          }
-                          className="text-orange-400 hover:text-orange-300 font-semibold whitespace-nowrap cursor-pointer"
-                        >
-                          Open Sandbox →
-                        </button>
+                      {/* New Rule 2: 9:15–9:20 AM First 5-Min Candle Breakout */}
+                      <div
+                        className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          first5mOrbEnabled
+                            ? 'bg-[#0B1221] border-sky-500/35'
+                            : 'bg-[#080E1B] border-slate-800 opacity-80'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              9:15–9:20 AM First 5-Min Candle Breakout (CE / PE)
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                                first5mOrbEnabled
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {first5mOrbEnabled ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Marks 9:15–9:20 AM IST candle High/Low; Green breakout buys CE, Red breakdown buys PE with 1R breakeven &amp; active step-trailing SL.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              window.dispatchEvent(
+                                new CustomEvent('profitbull:open-settings-console', {
+                                  detail: { subTab: 'strategies', strategyTab: 'first-5m-orb' },
+                                })
+                              )
+                            }
+                            className="h-8 px-2.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-[11px] font-medium text-orange-300 cursor-pointer whitespace-nowrap"
+                          >
+                            Open Sandbox →
+                          </button>
+                          <ToggleSwitch
+                            checked={first5mOrbEnabled}
+                            onChange={(v) => updateNewRuleItem('first_5m_orb', v)}
+                            label="Toggle 9:15-9:20 AM First 5-Min Candle Breakout Rule"
+                          />
+                        </div>
+                      </div>
+
+                      {/* New Rule 3: TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX) */}
+                      <div
+                        className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          tradingViewJayGaneshEnabled
+                            ? 'bg-[#0B1221] border-sky-500/35'
+                            : 'bg-[#080E1B] border-slate-800 opacity-80'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                                tradingViewJayGaneshEnabled
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {tradingViewJayGaneshEnabled ? 'ON · LIVE WEBHOOK' : 'OFF · LOG-ONLY'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Routes authenticated BSE:SENSEX CE/PE webhook alerts directly via Angel One BFO &amp; Target Lots independently of SENSEX Scalping.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <ToggleSwitch
+                            checked={tradingViewJayGaneshEnabled}
+                            onChange={(v) => updateNewRuleItem('tradingview_jay_ganesh_v3', v)}
+                            label="Toggle TradingView Jay-Ganesh Multisignal V3 Rule"
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>
 
-                  {/* TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX) */}
+                  {/* TradingView Webhook — Jay-Ganesh Multisignal V3 Setup, Payload & Logs */}
                   <TradingViewWebhookCard onNotify={onNotify} />
 
-                  {/* Bottom Master Controls (Mobile Thumb Friendly) */}
+                  {/* Bottom Save Bar */}
                   <div className="rounded-xl bg-[#0B1221] border border-orange-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => updateRuleSets(!oldEnabled, newEnabled)}
-                        className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-bold border inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          oldEnabled
-                            ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-200 hover:bg-emerald-600/30'
-                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        <Play size={13} />
-                        <span>Old Rules: {oldEnabled ? 'ON' : 'OFF'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => updateRuleSets(oldEnabled, !newEnabled)}
-                        className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-bold border inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          newEnabled
-                            ? 'bg-sky-600/20 border-sky-500/50 text-sky-200 hover:bg-sky-600/30'
-                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        <Zap size={13} />
-                        <span>New Rules: {newEnabled ? 'ON' : 'OFF'}</span>
-                      </button>
+                    <div className="text-xs text-slate-300">
+                      <strong className="text-white">{totalEnabledRules} of 8</strong> independent rules active · Trade Lots locked to{' '}
+                      <strong className="text-emerald-300 font-mono">
+                        {targetStrategyLots} {targetStrategyLots === 1 ? 'Lot' : 'Lots'}
+                      </strong>{' '}
+                      from Target &amp; Respective Lots Calculation.
                     </div>
 
                     <button
@@ -3102,19 +3169,9 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             className="w-16 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums disabled:opacity-45"
                           />
                           <span className="text-[11px] text-slate-500">trades</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={100}
-                            disabled={!draft.drawdown_mode_enabled}
-                            value={draft.drawdown_lot_size}
-                            onChange={(e) =>
-                              updateField('drawdown_lot_size', Number(e.target.value))
-                            }
-                            aria-label="Drawdown lot size"
-                            className="w-16 h-8 px-2 rounded-md bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums disabled:opacity-45"
-                          />
-                          <span className="text-[11px] text-slate-500">lots</span>
+                          <span className="px-2 py-1 rounded-md bg-[#0B1221] border border-slate-800 text-[11px] font-mono text-emerald-300 tabular-nums">
+                            {targetStrategyLots}L (Target Calc)
+                          </span>
                           <ToggleSwitch
                             checked={draft.drawdown_mode_enabled}
                             onChange={(v) => updateField('drawdown_mode_enabled', v)}
@@ -3215,88 +3272,56 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             ============================================================ */}
             {activeTab === 'manual' && (
               <div className="space-y-5">
-                {/* 1. Custom Lot Size & Quantity Multiplier */}
-                <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                {/* 1. Single Source of Truth for Trade Lots: Target & Respective Lots Calculation */}
+                <div className="rounded-xl bg-[#070D19] border border-emerald-500/35 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                        Custom Lot Size &amp; Quantity Multiplier
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                        Trade Lot Sizing — Target &amp; Respective Lots Calculation (Single Source of Truth)
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        Override default ATR lot sizing globally across Paper &amp; Live auto-trades.
-                        Leave Custom Lot Size blank to use dynamic ATR risk sizing.
+                        All automated and live trades across Admin and synced subscribers strictly use the lot quantity calculated by Target &amp; Respective Lots Calculation. Duplicate lot overrides are disabled.
                       </p>
                     </div>
                     <button
                       type="button"
-                      disabled={saving}
-                      onClick={() => persistConfig(draft)}
-                      className="min-h-[32px] px-3 py-1 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent('profitbull:open-settings-console', {
+                            detail: { subTab: 'daily-target' },
+                          })
+                        )
+                      }
+                      className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                     >
-                      <Save size={12} />
-                      <span>Save Lot Settings</span>
+                      <span>Open Target &amp; Lots Calculator →</span>
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <label className="space-y-1 block">
-                      <span className="text-xs font-medium text-slate-300">
-                        Custom Lot Size Override (lots)
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="rounded-lg bg-[#0B1221] border border-emerald-500/30 p-3">
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Active Trade Lots (Enforced)
                       </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={100}
-                        placeholder="Auto ATR Sizing"
-                        value={draft.custom_lot_size_override ?? ''}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          updateField(
-                            'custom_lot_size_override',
-                            raw === '' ? null : Math.max(1, Math.min(100, Math.round(Number(raw))))
-                          );
-                        }}
-                        className="w-full h-10 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-sm tabular-nums focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="text-[11px] text-slate-500 block">
-                        Clear input to revert to ATR sizing
-                      </span>
-                    </label>
-
-                    <label className="space-y-1 block">
-                      <span className="text-xs font-medium text-slate-300">
-                        Quantity Multiplier (x)
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={draft.quantity_multiplier ?? 1}
-                        onChange={(e) =>
-                          updateField(
-                            'quantity_multiplier',
-                            Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 1)))
-                          )
-                        }
-                        className="w-full h-10 px-3 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-sm tabular-nums focus:outline-none focus:border-orange-500"
-                      />
-                      <span className="text-[11px] text-slate-500 block">
-                        Multiplies base or custom lots (1x–20x)
-                      </span>
-                    </label>
-
-                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 flex flex-col justify-center">
-                      <span className="text-[11px] uppercase tracking-wider text-slate-400">
-                        Effective Order Sizing
-                      </span>
-                      <div className="font-mono text-sm font-bold text-emerald-400 mt-1 tabular-nums">
-                        {draft.custom_lot_size_override
-                          ? `${draft.custom_lot_size_override * (draft.quantity_multiplier || 1)} lots / trade`
-                          : `ATR Risk × ${draft.quantity_multiplier || 1}x`}
+                      <div className="font-mono text-lg font-bold text-emerald-400 mt-0.5 tabular-nums">
+                        {targetStrategyLots} {targetStrategyLots === 1 ? 'Lot' : 'Lots'} / Trade
                       </div>
-                      <span className="text-[11px] text-slate-500 mt-0.5">
-                        Applies immediately on save
+                    </div>
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3">
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Configured Daily Profit Target
                       </span>
+                      <div className="font-mono text-lg font-bold text-white mt-0.5 tabular-nums">
+                        ₹{(targetStrategyMeta?.dailyTargetInr ?? 5000).toLocaleString('en-IN')}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3">
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Reference Instrument
+                      </span>
+                      <div className="font-mono text-lg font-bold text-slate-200 mt-0.5 tabular-nums">
+                        {targetStrategyMeta?.instrument ?? 'NIFTY'} ({targetStrategyMeta?.lotSize ?? 75} qty/lot)
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -3349,14 +3374,15 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     </label>
 
                     <label className="space-y-1 block">
-                      <span className="text-[11px] font-medium text-slate-300">Lots</span>
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Lots (Target Calc)
+                      </span>
                       <input
                         type="number"
-                        min={1}
-                        max={100}
-                        value={manualLots}
-                        onChange={(e) => setManualLots(e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                        readOnly
+                        value={targetStrategyLots}
+                        title="Controlled exclusively by Target & Respective Lots Calculation"
+                        className="w-full h-9 px-2.5 rounded-lg bg-slate-900/80 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold tabular-nums cursor-not-allowed"
                       />
                     </label>
 

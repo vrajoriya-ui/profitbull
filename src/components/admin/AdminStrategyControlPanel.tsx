@@ -191,9 +191,16 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
       setUpdatedBy(savedDoc.updated_by);
       setSourceLabel('Firestore');
 
+      // Notify all Admin Settings tabs & lot displays immediately
+      window.dispatchEvent(
+        new CustomEvent('profitbull:trading-strategy-updated', {
+          detail: savedDoc,
+        })
+      );
+
       showToast(
         'success',
-        `Strategy saved to ${ADMIN_STRATEGY_PATH} (${savedDoc.admin_inputs.instrument} · Target ${formatInr(savedDoc.admin_inputs.daily_profit_target)} · ${savedDoc.auto_computed.calculated_lots} lots).`
+        `Strategy saved to ${ADMIN_STRATEGY_PATH} (${savedDoc.admin_inputs.instrument} · Target ${formatInr(savedDoc.admin_inputs.daily_profit_target)} · ${savedDoc.auto_computed.calculated_lots} lots applied across Admin & all subscribers).`
       );
     } catch (err: any) {
       let code: string | null = err?.code != null ? String(err.code) : null;
@@ -259,8 +266,9 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
             </h2>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            Set only your Daily Profit Target (₹) — Gross Target, Auto Lot Size, Max Daily Loss,
-            Stop-Loss Points, and Monotonic Trailing SL Triggers recalculate automatically.
+            Single Source of Truth for Trade Lots across Admin &amp; all synced subscribers. Set your
+            Daily Profit Target (₹) — Gross Target, Auto Lot Size, Max Daily Loss, Stop-Loss Points,
+            and Monotonic Trailing SL Triggers recalculate automatically.
           </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono tabular-nums">
             <span className="inline-flex items-center gap-1 text-slate-300">

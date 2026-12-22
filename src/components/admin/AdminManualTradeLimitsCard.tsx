@@ -11,7 +11,6 @@ interface AdminManualTradeLimitsCardProps {
 }
 
 const PRESET_LIMITS = [1, 2, 3, 5, 10];
-const PRESET_LOTS = [1, 2, 3, 5, 10];
 
 export const AdminManualTradeLimitsCard: React.FC<AdminManualTradeLimitsCardProps> = ({
   onUpdated,
@@ -46,6 +45,13 @@ export const AdminManualTradeLimitsCard: React.FC<AdminManualTradeLimitsCardProp
 
   useEffect(() => {
     loadLimits();
+    const onStrategyUpdate = () => {
+      void loadLimits();
+    };
+    window.addEventListener('profitbull:trading-strategy-updated', onStrategyUpdate);
+    return () => {
+      window.removeEventListener('profitbull:trading-strategy-updated', onStrategyUpdate);
+    };
   }, [loadLimits]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -98,10 +104,10 @@ export const AdminManualTradeLimitsCard: React.FC<AdminManualTradeLimitsCardProp
           <IconBadge icon={SlidersHorizontal} tone="orange" size="md" className="mt-0.5" />
           <div>
             <h2 className="font-display text-base font-bold text-white">
-              Manual Daily Trade Limit &amp; Trade Quantity
+              Manual Daily Trade Limit
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Set and update the daily trade limit and lot quantity manually anytime. Applies automatically to all Stock F&amp;O, NIFTY/BANKNIFTY, SENSEX, High Volume + OI, Directional Momentum &amp; Auto-Trading rules.
+              Set the daily trade limit across all trading rules. Trade lot quantity is strictly governed by Target &amp; Respective Lots Calculation.
             </p>
           </div>
         </div>
@@ -161,43 +167,24 @@ export const AdminManualTradeLimitsCard: React.FC<AdminManualTradeLimitsCardProp
               </div>
             </div>
 
-            {/* Trade Quantity (Lots) */}
+            {/* Trade Quantity (Lots) — Read-Only Single Source of Truth */}
             <div className="rounded-xl border border-slate-800 bg-[#070D19] p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="pb-manual-trade-qty-lots"
-                  className="text-xs font-semibold text-slate-200"
-                >
-                  Trade Quantity (Lots / Trade)
-                </label>
-                <span className="text-[11px] font-mono text-slate-400">Range: 1–50</span>
+                <span className="text-xs font-semibold text-slate-200">
+                  Active Trade Quantity (Lots / Trade)
+                </span>
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                  Target Calc Controlled
+                </span>
               </div>
-              <input
-                id="pb-manual-trade-qty-lots"
-                type="number"
-                min={1}
-                max={50}
-                step={1}
-                value={tradeQuantityLots}
-                onChange={(e) => setTradeQuantityLots(Number(e.target.value))}
-                className="w-full px-3.5 py-2 rounded-lg bg-[#0B1221] border border-slate-700 text-sm font-mono font-bold text-white tabular-nums focus:outline-none focus:border-orange-500"
-              />
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PRESET_LOTS.map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => setTradeQuantityLots(n)}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border cursor-pointer transition-colors ${
-                      tradeQuantityLots === n
-                        ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-300'
-                        : 'bg-[#0B1221] border-slate-800 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {n} {n === 1 ? 'Lot' : 'Lots'}
-                  </button>
-                ))}
+              <div className="w-full px-3.5 py-2 rounded-lg bg-[#0B1221] border border-slate-800 text-sm font-mono font-bold text-emerald-300 tabular-nums">
+                {tradeQuantityLots} {tradeQuantityLots === 1 ? 'Lot' : 'Lots'} / Trade
               </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Read-only. Trade lot sizing is controlled exclusively by{' '}
+                <strong className="text-slate-200">Target &amp; Respective Lots Calculation</strong>{' '}
+                under Daily Target Calculator.
+              </p>
             </div>
           </div>
 

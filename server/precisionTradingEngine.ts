@@ -10,16 +10,10 @@ import {
 } from './strategyModuleGate';
 import {
   DEFAULT_MAX_CONCURRENT_TRADES,
-  STAGED_MAX_LOTS_PER_TRADE,
-  TRANCHE_1_INITIAL_LOTS,
-  applyTrancheFill,
   canOpenNewConcurrentTrade,
   clampMaxConcurrentTrades,
-  createInitialTrancheState,
-  evaluateNextTrancheScale,
-  normalizeTrancheState,
-  type StagedTrancheState,
-} from './stagedLotScalingRules';
+} from './concurrentTradeLimit';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   CLOSING_ENTRY_HARD_CUTOFF_MIN,
   DAILY_KILL_SWITCH_CONSECUTIVE_SL,
@@ -31,7 +25,6 @@ import {
   STRICT_MAX_BID_ASK_SPREAD_PCT,
   SYMBOL_SL_REENTRY_COOLDOWN_MIN,
   THETA_SHIELD_DEFAULT_CANDLES,
-  applyProfitLockLotReduction,
   evaluateChopDeadZone,
   evaluateDailyKillSwitchAndProfitSizing,
   evaluateMtf15mAlignment,
@@ -1096,22 +1089,15 @@ export function selectPrecisionOptionStrike(params: {
     quantityMultiplier: cfg.quantity_multiplier,
   });
 
-  // Staged 2 + 1 + 1 Lot Scaling (with automatic 50% size reduction once daily realized profit >= +4%)
-  const baseStagedInitialLots =
-    cfg.custom_lot_size_override !== null && cfg.custom_lot_size_override !== undefined
-      ? Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, Math.round(cfg.custom_lot_size_override)))
-      : TRANCHE_1_INITIAL_LOTS;
-  const stagedInitialLots = applyProfitLockLotReduction(
-    baseStagedInitialLots,
-    Boolean(params.reduceSizing50Pct)
-  );
-  const stagedInitialQuantity = stagedInitialLots * lotSize;
-  const stagedMaxRiskInr = Number((sizing.initialRiskPerUnit * stagedInitialQuantity).toFixed(2));
+  // SINGLE SOURCE OF TRUTH FOR TRADE LOTS: Target & Respective Lots Calculation
+  const targetCalculatedLots = adminTradingStrategyStore.getCalculatedLots();
+  const targetQuantity = targetCalculatedLots * lotSize;
+  const targetMaxRiskInr = Number((sizing.initialRiskPerUnit * targetQuantity).toFixed(2));
 
   const entryRef = roundToTick(best.row.ltp);
   const oiChangePct = Number(best.row.pchangeInOpenInterest || 0);
   const oiConfirmed = oiChangePct > 0 || best.row.changeInOpenInterest > 0;
-  const beBuffer = estimateBrokerageBufferPerUnit(entryRef, stagedInitialQuantity, cfg.breakeven_plus_inr);
+  const beBuffer = estimateBrokerageBufferPerUnit(entryRef, targetQuantity, cfg.breakeven_plus_inr);
   const stage1BreakevenTrigger = roundToTick(entryRef + sizing.initialRiskPerUnit);
   const stage1BreakevenSl = roundToTick(entryRef + beBuffer);
   const stage2PartialTrigger = roundToTick(
@@ -1158,11 +1144,11 @@ export function selectPrecisionOptionStrike(params: {
     openInterest: Math.max(0, Number(best.row.openInterest || 0)),
     oiChangePercent: Number(oiChangePct.toFixed(2)),
     oiConfirmed,
-    suggestedLots: stagedInitialLots,
-    suggestedQuantity: stagedInitialQuantity,
+    suggestedLots: targetCalculatedLots,
+    suggestedQuantity: targetQuantity,
     initialSlPremium: sizing.initialStopLoss,
     initialRiskPerUnit: sizing.initialRiskPerUnit,
-    maxRiskInr: stagedMaxRiskInr,
+    maxRiskInr: targetMaxRiskInr,
     stage1BreakevenTrigger,
     stage1BreakevenSl,
     stage2PartialTrigger,
@@ -1194,7 +1180,6 @@ class PrecisionTradingEngine {
   private latestEvaluations = new Map<string, PrecisionSignalEvaluation>();
   private atmIvHistory = new Map<string, IvSample[]>();
   private inFlightExecutions = new Set<string>();
-  private inFlightTrancheAdds = new Set<string>();
 
   private safeAddColumn(table: string, colDef: string): void {
     const db = getDb();
@@ -1367,7 +1352,6 @@ class PrecisionTradingEngine {
       `execution_method TEXT NOT NULL DEFAULT 'LIMIT_WITH_CHASE'`,
       `target_price REAL`,
       `trailing_sl_enabled INTEGER NOT NULL DEFAULT 1`,
-      `tranche_state_json TEXT`,
       `protective_sl_order_id TEXT`,
     ];
     for (const col of tradeCols) {
@@ -3361,15 +3345,8 @@ class PrecisionTradingEngine {
       let resolvedTradingsymbol = strike.tradingsymbol;
       let resolvedToken = strike.symboltoken;
       let brokerOrderId: string | null = null;
-      // Staged 2 + 1 + 1 Lot Scaling + automatic 50% size reduction when daily realized profit >= +4% of capital
-      const baseLots =
-        cfg.custom_lot_size_override !== null && cfg.custom_lot_size_override !== undefined
-          ? Math.max(1, Math.min(STAGED_MAX_LOTS_PER_TRADE, Math.round(cfg.custom_lot_size_override)))
-          : TRANCHE_1_INITIAL_LOTS;
-      const reduceSizing50Pct = Boolean(
-        !params.bypassSessionCheckForPaperSim && guardrails.profitSizingReduced50Pct
-      );
-      const lots = applyProfitLockLotReduction(baseLots, reduceSizing50Pct);
+      // SINGLE SOURCE OF TRUTH FOR TRADE LOTS: Target & Respective Lots Calculation
+      const lots = adminTradingStrategyStore.getCalculatedLots();
       const lotSize = strike.lotSize;
       const quantity = lots * lotSize;
 
@@ -3448,17 +3425,6 @@ class PrecisionTradingEngine {
         entryPrice + initialRiskPerUnit * Math.max(2.0, Number(cfg.min_risk_reward_ratio || 2.0))
       );
       const trailingSlEnabled = cfg.trailing_sl_enabled !== false;
-
-      const initialTrancheState = createInitialTrancheState(
-        entryPrice,
-        evaluation.indicators?.spotPrice ?? null,
-        lots
-      );
-      // If +4% daily realized profit sizing reduction is active, halve the total staged budget too (4 -> 2 lots max)
-      if (reduceSizing50Pct) {
-        const reducedMaxBudget = applyProfitLockLotReduction(STAGED_MAX_LOTS_PER_TRADE, true);
-        initialTrancheState.reserve_lots = Math.max(0, reducedMaxBudget - initialTrancheState.active_lots);
-      }
 
       const tradeId = `PRC-${crypto.randomUUID().slice(0, 10).toUpperCase()}`;
       const effectiveMode = params.bypassSessionCheckForPaperSim ? 'PAPER_FIRST_5_DAYS' : cfg.trading_mode;
@@ -3546,11 +3512,6 @@ class PrecisionTradingEngine {
         exitPrice: null,
         exitReason: null,
         isSimulation: Boolean(params.bypassSessionCheckForPaperSim),
-        tranche_stage: initialTrancheState.tranche_stage,
-        active_lots: initialTrancheState.active_lots,
-        reserve_lots: initialTrancheState.reserve_lots,
-        weighted_avg_price: initialTrancheState.weighted_avg_price,
-        tranche_completed_keys: initialTrancheState.completed_tranche_keys,
       };
 
       db.prepare(
@@ -3568,8 +3529,7 @@ class PrecisionTradingEngine {
           current_ema9_5m, last_closed_5m_close, signal_score,
           unrealized_pnl, total_pnl, pnl_percent, status,
           broker_order_id, protective_sl_order_id, partial_broker_order_id, exit_broker_order_id,
-          entry_time, exit_time, exit_price, exit_reason, is_simulation,
-          tranche_state_json
+          entry_time, exit_time, exit_price, exit_reason, is_simulation
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
@@ -3584,8 +3544,7 @@ class PrecisionTradingEngine {
           ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?
+          ?, ?, ?, ?, ?
         )`
       ).run(
         trade.id,
@@ -3642,17 +3601,15 @@ class PrecisionTradingEngine {
         trade.exitTime,
         trade.exitPrice,
         trade.exitReason,
-        trade.isSimulation ? 1 : 0,
-        JSON.stringify(initialTrancheState)
+        trade.isSimulation ? 1 : 0
       );
 
       if (!params.bypassSessionCheckForPaperSim) {
         const modeLabel = trade.tradingMode === 'LIVE' ? 'ANGEL ONE LIVE' : 'PAPER MODE';
-        const sizeNote = reduceSizing50Pct ? ` [50% Profit-Lock Size Reduction Active]` : '';
         this.logAlert(
           'INFO',
           'AUTO_EXECUTION',
-          `EXECUTED [${modeLabel}] ${trade.tradingsymbol} — Tranche 1 (${trade.initialLots} lots, ${initialTrancheState.reserve_lots} reserve)${sizeNote} · Entry Order: ${trade.brokerOrderId || 'N/A'} · Broker SL Order: ${trade.protectiveSlOrderId || 'LOCAL'}`,
+          `EXECUTED [${modeLabel}] ${trade.tradingsymbol} — ${trade.initialLots} ${trade.initialLots === 1 ? 'lot' : 'lots'} (Target Calc) · Entry Order: ${trade.brokerOrderId || 'N/A'} · Broker SL Order: ${trade.protectiveSlOrderId || 'LOCAL'}`,
           `Qty: ${trade.initialQuantity} (${trade.initialLots} lots) @ ₹${trade.entryPrice} | SL: ₹${trade.activeStopLoss} | Target: ₹${trade.targetPrice} (1:${requiredMinRr} R:R) | Trailing SL: ${trade.trailingSlEnabled ? 'ON' : 'OFF'}`
         );
       }
@@ -3667,22 +3624,6 @@ class PrecisionTradingEngine {
   // DYNAMIC EXITS: 1.5x ATR SL, 1:1 BE+CHARGES, 1:1.5 50% BOOK,
   // 9-EMA OR 1.0x ATR CHANDELIER TRAIL, & 8-CANDLE +0.5R TIME EXIT
   // ============================================================================
-
-  private readPersistedTrancheState(trade: PrecisionTradePosition): StagedTrancheState {
-    const db = getDb();
-    const row = db
-      .prepare(`SELECT tranche_state_json FROM Precision_Engine_Trades WHERE id = ? LIMIT 1`)
-      .get(trade.id) as { tranche_state_json?: string | null } | undefined;
-    let parsed: Partial<StagedTrancheState> | null = null;
-    if (row?.tranche_state_json) {
-      try {
-        parsed = JSON.parse(row.tranche_state_json) as Partial<StagedTrancheState>;
-      } catch {
-        parsed = null;
-      }
-    }
-    return normalizeTrancheState(parsed, trade.entryPrice, trade.remainingLots || trade.initialLots);
-  }
 
   public async processPositionTick(params: {
     trade: PrecisionTradePosition;
@@ -3820,54 +3761,6 @@ class PrecisionTradingEngine {
       };
     };
 
-    const placeTrancheBuyAddOn = async (
-      addQty: number,
-      idempotencyKey: string
-    ): Promise<{ ok: boolean; orderId: string | null; fillPrice: number }> => {
-      if (!isLiveOrder) {
-        return {
-          ok: true,
-          orderId: `PAPER-ADD-${idempotencyKey}`,
-          fillPrice: ltp,
-        };
-      }
-      if (!trade.symboltoken) {
-        return { ok: false, orderId: null, fillPrice: ltp };
-      }
-      const liveSafety = this.evaluateLiveSafety();
-      if (!liveSafety.liveOrderExecutionAllowed) {
-        return { ok: false, orderId: null, fillPrice: ltp };
-      }
-      const res = await angelBrokerService
-        .placeOrderLive(
-          {
-            symbol: trade.tradingsymbol,
-            exchange: trade.exchange,
-            symboltoken: trade.symboltoken,
-            side: 'BUY',
-            quantity: addQty,
-            ordertype: 'MARKET',
-            producttype: 'INTRADAY',
-            variety: 'NORMAL',
-            duration: 'DAY',
-            price: ltp,
-            orderPurpose: 'ENTRY',
-            idempotencyKey,
-          },
-          brokerCtx
-        )
-        .catch(() => null);
-
-      if (!res?.success || !res.isRealBrokerOrder || !res.orderId) {
-        return { ok: false, orderId: null, fillPrice: ltp };
-      }
-      return {
-        ok: true,
-        orderId: res.orderId,
-        fillPrice: res.executionPrice > 0 ? roundToTick(res.executionPrice) : ltp,
-      };
-    };
-
     // Force close override
     if (params.forceCloseStatus) {
       const sellRes = await placeBrokerSellIfLive(trade.remainingQuantity, 'EXIT');
@@ -3893,126 +3786,6 @@ class PrecisionTradingEngine {
     }
 
     let slModifiedOnTick = false;
-
-    // ========================================================================
-    // STAGED 2 + 1 + 1 WIN-SIDE PYRAMIDING (Tranche 2 & Tranche 3)
-    // Hard cap: 4 Lots per trade_id | Strictly disabled in loss (no avg down)
-    // ========================================================================
-    {
-      const persistedState = this.readPersistedTrancheState(trade);
-      const inferredTrendValid =
-        typeof params.trendValid === 'boolean'
-          ? params.trendValid
-          : trade.currentEma9_5m && trade.lastClosed5mClose
-            ? trade.optionType === 'CE'
-              ? trade.lastClosed5mClose >= trade.currentEma9_5m
-              : trade.lastClosed5mClose <= trade.currentEma9_5m
-            : ltp > persistedState.tranche1_entry_price;
-      const inferredMomentumActive =
-        typeof params.momentumActive === 'boolean'
-          ? params.momentumActive
-          : inferredTrendValid && ltp >= trade.highestPremium * 0.985;
-
-      const scaleDecision = evaluateNextTrancheScale({
-        tradeId: trade.id,
-        state: persistedState,
-        currentPremium: ltp,
-        optionType: trade.optionType,
-        currentSpotPrice: params.currentSpotPrice ?? null,
-        atr14Underlying:
-          typeof params.currentAtr14_5m === 'number' && params.currentAtr14_5m > 0
-            ? params.currentAtr14_5m
-            : trade.atr14AtEntry,
-        trendValid: inferredTrendValid,
-        momentumActive: inferredMomentumActive,
-        currentStopLoss: trade.activeStopLoss,
-      });
-
-      if (
-        scaleDecision.shouldAdd &&
-        scaleDecision.addLots &&
-        scaleDecision.nextStage &&
-        scaleDecision.idempotencyKey &&
-        !this.inFlightTrancheAdds.has(scaleDecision.idempotencyKey)
-      ) {
-        const idemKey = scaleDecision.idempotencyKey;
-        this.inFlightTrancheAdds.add(idemKey);
-        try {
-          const freshState = this.readPersistedTrancheState(trade);
-          if (
-            !freshState.completed_tranche_keys.includes(idemKey) &&
-            freshState.active_lots + scaleDecision.addLots <= STAGED_MAX_LOTS_PER_TRADE
-          ) {
-            const addQty = scaleDecision.addLots * trade.lotSize;
-            const buyRes = await placeTrancheBuyAddOn(addQty, idemKey);
-            if (buyRes.ok) {
-              const { nextState, newStopLoss } = applyTrancheFill(
-                freshState,
-                scaleDecision,
-                buyRes.fillPrice,
-                buyRes.orderId,
-                trade.activeStopLoss,
-                nowIso
-              );
-
-              trade.initialLots = nextState.active_lots;
-              trade.initialQuantity = nextState.active_lots * trade.lotSize;
-              trade.remainingLots = Math.max(0, nextState.active_lots - trade.bookedPartialLots);
-              trade.remainingQuantity = trade.remainingLots * trade.lotSize;
-              trade.entryPrice = nextState.weighted_avg_price;
-              trade.activeStopLoss = Math.max(trade.activeStopLoss, newStopLoss);
-              trade.tranche_stage = nextState.tranche_stage;
-              trade.active_lots = nextState.active_lots;
-              trade.reserve_lots = nextState.reserve_lots;
-              trade.weighted_avg_price = nextState.weighted_avg_price;
-              trade.tranche_completed_keys = nextState.completed_tranche_keys;
-              slModifiedOnTick = true;
-
-              const db = getDb();
-              db.prepare(
-                `UPDATE Precision_Engine_Trades
-                 SET initial_lots = ?, initial_quantity = ?,
-                     remaining_lots = ?, remaining_quantity = ?,
-                     entry_price = ?, active_stop_loss = ?,
-                     tranche_state_json = ?
-                 WHERE id = ?`
-              ).run(
-                trade.initialLots,
-                trade.initialQuantity,
-                trade.remainingLots,
-                trade.remainingQuantity,
-                trade.entryPrice,
-                trade.activeStopLoss,
-                JSON.stringify(nextState),
-                trade.id
-              );
-
-              const slLabel =
-                nextState.tranche_stage === 2
-                  ? 'Weighted Avg +2% (Breakeven+Charges)'
-                  : 'Weighted Avg +15% Net Gain Lock';
-              const msg = `Tranche ${nextState.tranche_stage} (+${scaleDecision.addLots} Lot -> ${nextState.active_lots} Lots, ${nextState.reserve_lots} reserve) filled @ ₹${buyRes.fillPrice} [${idemKey}]. Weighted Avg: ₹${nextState.weighted_avg_price}, SL shifted to ₹${trade.activeStopLoss} (${slLabel}).`;
-              events.push(msg);
-              this.logAlert(
-                'INFO',
-                'AUTO_EXECUTION',
-                `${trade.tradingsymbol} — ${msg}`,
-                `TradeId=${trade.id} | OrderId=${buyRes.orderId || 'N/A'} | Trigger=${scaleDecision.triggerMetric || scaleDecision.reason}`
-              );
-            }
-          }
-        } finally {
-          this.inFlightTrancheAdds.delete(idemKey);
-        }
-      } else {
-        trade.tranche_stage = persistedState.tranche_stage;
-        trade.active_lots = persistedState.active_lots;
-        trade.reserve_lots = persistedState.reserve_lots;
-        trade.weighted_avg_price = persistedState.weighted_avg_price;
-        trade.tranche_completed_keys = persistedState.completed_tranche_keys;
-      }
-    }
-
     const trailingActive = trade.trailingSlEnabled !== false && cfg.trailing_sl_enabled !== false;
 
     // STAGE 1: Cost-to-Cost Breakeven Lock (Entry + estimated brokerage/taxes) at 1:1 R:R
@@ -4892,17 +4665,8 @@ class PrecisionTradingEngine {
     const universeItem =
       PRECISION_UNIVERSE.find((u) => u.symbol === symbolUpper) || PRECISION_UNIVERSE[0];
     const lotSize = getInstrumentLotSize(symbolUpper) || universeItem.defaultLotSize;
-    const baseLots =
-      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
-        ? Math.min(100, Math.round(params.lots))
-        : cfg.custom_lot_size_override && cfg.custom_lot_size_override >= 1
-        ? cfg.custom_lot_size_override
-        : 1;
-    const multiplier = Math.max(1, Math.min(20, Math.round(cfg.quantity_multiplier || 1)));
-    const lots =
-      typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
-        ? baseLots
-        : Math.min(200, baseLots * multiplier);
+    // SINGLE SOURCE OF TRUTH FOR TRADE LOTS: Target & Respective Lots Calculation
+    const lots = adminTradingStrategyStore.getCalculatedLots();
     const quantity = lots * lotSize;
 
     const latestEval = this.latestEvaluations.get(symbolUpper);
@@ -5502,20 +5266,6 @@ class PrecisionTradingEngine {
   // ============================================================================
 
   private mapTradeRow(r: any): PrecisionTradePosition {
-    let parsedTranche: Partial<StagedTrancheState> | null = null;
-    if (r.tranche_state_json) {
-      try {
-        parsedTranche = JSON.parse(String(r.tranche_state_json)) as Partial<StagedTrancheState>;
-      } catch {
-        parsedTranche = null;
-      }
-    }
-    const normalizedTranche = normalizeTrancheState(
-      parsedTranche,
-      Number(r.entry_price || 0),
-      Number(r.remaining_lots || r.initial_lots || TRANCHE_1_INITIAL_LOTS)
-    );
-
     return {
       id: String(r.id),
       subscriberId: String(r.subscriber_id),
@@ -5591,11 +5341,6 @@ class PrecisionTradingEngine {
       exitPrice: r.exit_price !== null ? Number(r.exit_price) : null,
       exitReason: r.exit_reason ? String(r.exit_reason) : null,
       isSimulation: Boolean(r.is_simulation),
-      tranche_stage: normalizedTranche.tranche_stage,
-      active_lots: normalizedTranche.active_lots,
-      reserve_lots: normalizedTranche.reserve_lots,
-      weighted_avg_price: normalizedTranche.weighted_avg_price,
-      tranche_completed_keys: normalizedTranche.completed_tranche_keys,
     };
   }
 

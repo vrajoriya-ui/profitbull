@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, AngelBrokerSessionContext } from './angelBrokerService';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   assertStrategyModuleEnabled,
   isStrategyModuleEnabled,
@@ -962,11 +963,8 @@ class HighVolumeOptionsEngine {
     this.recentOrderCooldowns.set(dedupeKey, Date.now());
 
     try {
-      const drawdownLots = drawdownEval.active ? drawdownEval.enforcedLots : null;
-      const lots =
-        drawdownLots !== null
-          ? drawdownLots
-          : Math.max(1, Math.min(50, Math.round(params.lots || cfg.defaultLots || 1)));
+      // Single Source of Truth for Trade Lots: Target & Respective Lots Calculation
+      const lots = adminTradingStrategyStore.getCalculatedLots();
       const lotSize = signal.lotSize || getOptionLotSize(signal.symbol);
       const quantity = lots * lotSize;
       let entryPrice = roundToOptionTick(signal.entryPrice);

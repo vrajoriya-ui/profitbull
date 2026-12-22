@@ -2,6 +2,10 @@ import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { APP_CONFIG_COLLECTION, getAdminFirestore } from './firebaseAdminFirestore';
 import { sensexOptionsEngine, type SensexActorContext } from './sensexOptionsEngine';
+import {
+  isTradingViewJayGaneshRuleEnabled,
+  setTradingViewJayGaneshRuleEnabled,
+} from './strategyModuleGate';
 
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
@@ -170,13 +174,36 @@ export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookC
             : null,
         firestoreSynced: true,
       };
+      setTradingViewJayGaneshRuleEnabled(cachedConfig.liveExecutionEnabled);
       return cachedConfig;
     }
-    cachedConfig = { ...cachedConfig, firestoreSynced: true };
+    cachedConfig = {
+      ...cachedConfig,
+      liveExecutionEnabled: isTradingViewJayGaneshRuleEnabled(),
+      firestoreSynced: true,
+    };
     return cachedConfig;
   } catch {
-    return { ...cachedConfig, firestoreSynced: false };
+    return {
+      ...cachedConfig,
+      liveExecutionEnabled: cachedConfig.liveExecutionEnabled || isTradingViewJayGaneshRuleEnabled(),
+      firestoreSynced: false,
+    };
   }
+}
+
+export function syncTradingViewRuleToggleFromGlobalConfig(
+  enabled: boolean,
+  adminEmail = 'system'
+): void {
+  const cleanEnabled = Boolean(enabled);
+  setTradingViewJayGaneshRuleEnabled(cleanEnabled);
+  cachedConfig = {
+    ...cachedConfig,
+    liveExecutionEnabled: cleanEnabled,
+    updatedBy: adminEmail,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 export async function setTradingViewLiveExecution(
@@ -207,6 +234,7 @@ export async function setTradingViewLiveExecution(
     );
   }
 
+  setTradingViewJayGaneshRuleEnabled(cleanEnabled);
   cachedConfig = {
     liveExecutionEnabled: cleanEnabled,
     updatedBy: adminEmail,
@@ -455,8 +483,10 @@ export async function processTradingViewWebhookAlert(
     }
   }
 
-  // 4. Safe Log-Only Mode (default OFF)
-  if (!config.liveExecutionEnabled) {
+  // 4. Independent Rule Toggle / Safe Log-Only Mode (default OFF)
+  const webhookRuleActive =
+    Boolean(config.liveExecutionEnabled) || isTradingViewJayGaneshRuleEnabled();
+  if (!webhookRuleActive) {
     const candidate = await sensexOptionsEngine
       .getBestWebhookCandidate(mappedAction)
       .catch(() => null);
@@ -527,6 +557,7 @@ export async function processTradingViewWebhookAlert(
     const trade = await sensexOptionsEngine.executeSignal(adminActor, {
       signalId: candidate.signalId,
       tradingsymbol: candidate.tradingsymbol,
+      source: 'TRADINGVIEW_WEBHOOK',
     });
 
     const isPaper = trade.orderStatus === 'PAPER_FILLED';

@@ -192,8 +192,14 @@ service cloud.firestore {
         (r.active_rule_set == 'OLD_RULES' || r.active_rule_set == 'NEW_RULES' || r.active_rule_set == 'BOTH' || r.active_rule_set == 'NONE') &&
         r.new_rules_items is map &&
         r.new_rules_items.keys().hasAll(['fo_price_action_confluence']) &&
-        r.new_rules_items.keys().hasOnly(['fo_price_action_confluence']) &&
-        r.new_rules_items.fo_price_action_confluence is bool;
+        r.new_rules_items.keys().hasOnly([
+          'fo_price_action_confluence',
+          'first_5m_orb',
+          'tradingview_jay_ganesh_v3'
+        ]) &&
+        r.new_rules_items.fo_price_action_confluence is bool &&
+        (!('first_5m_orb' in r.new_rules_items) || r.new_rules_items.first_5m_orb is bool) &&
+        (!('tradingview_jay_ganesh_v3' in r.new_rules_items) || r.new_rules_items.tradingview_jay_ganesh_v3 is bool);
     }
 
     function requiredConfigKeys() {
