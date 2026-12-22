@@ -157,6 +157,29 @@ function sanitizeText(raw: unknown, maxLen: number): string {
 export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookConfigState> {
   try {
     const db = getAdminFirestore();
+    const globalSnap = await db
+      .collection(APP_CONFIG_COLLECTION)
+      .doc('global_admin_settings')
+      .get();
+    if (globalSnap.exists) {
+      const data = globalSnap.data() || {};
+      const tvField = data?.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3;
+      if (typeof tvField === 'boolean') {
+        cachedConfig = {
+          liveExecutionEnabled: tvField,
+          updatedBy: typeof data.updatedByUid === 'string' ? data.updatedByUid : cachedConfig.updatedBy,
+          updatedAt:
+            typeof data.updatedAt === 'string'
+              ? data.updatedAt
+              : typeof data.updatedAt?.toDate === 'function'
+              ? data.updatedAt.toDate().toISOString()
+              : cachedConfig.updatedAt,
+          firestoreSynced: true,
+        };
+        setTradingViewJayGaneshRuleEnabled(tvField);
+        return cachedConfig;
+      }
+    }
     const snap = await db
       .collection(APP_CONFIG_COLLECTION)
       .doc(TRADINGVIEW_CONFIG_DOC_ID)
@@ -177,16 +200,18 @@ export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookC
       setTradingViewJayGaneshRuleEnabled(cachedConfig.liveExecutionEnabled);
       return cachedConfig;
     }
+    const gateVal = isTradingViewJayGaneshRuleEnabled();
     cachedConfig = {
       ...cachedConfig,
-      liveExecutionEnabled: isTradingViewJayGaneshRuleEnabled(),
+      liveExecutionEnabled: gateVal,
       firestoreSynced: true,
     };
     return cachedConfig;
   } catch {
+    const gateVal = isTradingViewJayGaneshRuleEnabled();
     return {
       ...cachedConfig,
-      liveExecutionEnabled: cachedConfig.liveExecutionEnabled || isTradingViewJayGaneshRuleEnabled(),
+      liveExecutionEnabled: gateVal,
       firestoreSynced: false,
     };
   }

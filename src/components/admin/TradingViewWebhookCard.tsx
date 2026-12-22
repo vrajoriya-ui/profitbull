@@ -61,6 +61,10 @@ interface TradingViewStatusResponse {
 
 interface TradingViewWebhookCardProps {
   onNotify?: (type: 'success' | 'error', text: string) => void;
+  liveExecutionEnabled?: boolean;
+  savingToggle?: boolean;
+  toggleError?: string | null;
+  onToggleLiveExecution?: (next: boolean) => Promise<void> | void;
 }
 
 function statusBadgeClass(status: string): string {
@@ -98,11 +102,18 @@ function formatLogTime(iso: string): string {
   }
 }
 
-export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ onNotify }) => {
+export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
+  onNotify,
+  liveExecutionEnabled: controlledLiveEnabled,
+  savingToggle = false,
+  toggleError = null,
+  onToggleLiveExecution,
+}) => {
+  const isControlled = typeof controlledLiveEnabled === 'boolean';
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [liveEnabled, setLiveEnabled] = useState(false);
+  const [internalLiveEnabled, setInternalLiveEnabled] = useState(false);
   const [secretConfigured, setSecretConfigured] = useState(false);
   const [firestoreSynced, setFirestoreSynced] = useState(true);
   const [webhookUrl, setWebhookUrl] = useState(() =>
@@ -114,6 +125,10 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const liveEnabled = isControlled ? Boolean(controlledLiveEnabled) : internalLiveEnabled;
+  const effectiveSaving = Boolean(savingToggle || saving);
+  const displayError = toggleError || errorMsg;
+
   const loadStatus = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
     setErrorMsg(null);
@@ -123,7 +138,9 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
       if (!res.ok || !json?.success) {
         throw new Error((json as any)?.error || 'Unable to load TradingView webhook status.');
       }
-      setLiveEnabled(Boolean(json.liveExecutionEnabled));
+      if (!isControlled) {
+        setInternalLiveEnabled(Boolean(json.liveExecutionEnabled));
+      }
       setSecretConfigured(Boolean(json.secretConfigured));
       setFirestoreSynced(Boolean(json.firestoreSynced));
       if (json.webhookUrl) setWebhookUrl(json.webhookUrl);
@@ -134,13 +151,17 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [isControlled]);
 
   useEffect(() => {
     loadStatus(false);
   }, [loadStatus]);
 
   const handleToggleLive = async (next: boolean) => {
+    if (onToggleLiveExecution) {
+      await onToggleLiveExecution(next);
+      return;
+    }
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -153,7 +174,7 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
       if (!res.ok || !json?.success) {
         throw new Error(json?.error || 'Could not update webhook execution mode.');
       }
-      setLiveEnabled(Boolean(json.liveExecutionEnabled));
+      setInternalLiveEnabled(Boolean(json.liveExecutionEnabled));
       setFirestoreSynced(Boolean(json.firestoreSynced));
       onNotify?.(
         'success',
@@ -229,9 +250,12 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
       </div>
 
       <div className="p-4 space-y-4">
-        {errorMsg && (
-          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
-            {errorMsg}
+        {displayError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2.5 text-[11px] text-rose-100 break-words"
+          >
+            {displayError}
           </div>
         )}
 
@@ -244,13 +268,13 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({ 
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
                 {liveEnabled
-                  ? 'Active: Alerts execute via BFO SmartAPI under all existing risk safeguards.'
-                  : 'Default OFF (Log-Only Mode): Alerts are validated and recorded in webhook_logs without placing orders.'}
+                  ? 'Active (Synced with Trading Rules Control): Alerts execute via BFO SmartAPI under all existing risk safeguards.'
+                  : 'Log-Only Mode (Synced with Trading Rules Control): Alerts are validated and recorded in webhook_logs without placing orders.'}
               </div>
             </div>
             <ToggleSwitch
               checked={liveEnabled}
-              disabled={saving || loading}
+              disabled={effectiveSaving || (!isControlled && loading)}
               onChange={handleToggleLive}
               label="Enable Live Webhook Execution"
             />

@@ -15,7 +15,6 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
-  updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { GlobalTradingMode, SystemTradingConfig } from '../types/scanner';
@@ -674,7 +673,7 @@ export async function saveGlobalAdminSettingsToFirestore(
     // Force-refresh Firebase ID token right before writing so email_verified & claims are current
     await firebaseAuth.currentUser?.getIdToken(true);
     if (existingSnap && existingSnap.exists()) {
-      await updateDoc(ref, mutablePayload);
+      await setDoc(ref, mutablePayload, { merge: true });
     } else {
       await setDoc(ref, {
         ...mutablePayload,
@@ -689,6 +688,213 @@ export async function saveGlobalAdminSettingsToFirestore(
       existingSnap && existingSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
       GLOBAL_SETTINGS_PATH
     );
+  }
+}
+
+export interface GlobalRuleSetsRealtimeSnapshot {
+  rule_sets: SystemTradingConfig['rule_sets'] | null;
+  strategy_modules: SystemTradingConfig['strategy_modules'] | null;
+  tradingview_jay_ganesh_v3: boolean | null;
+  version: number;
+  updatedAt: string | null;
+  hasPendingWrites: boolean;
+}
+
+/**
+ * Real-time Firestore listener on `app_config/global_admin_settings` for rule toggles
+ * (including `rule_sets.new_rules_items.tradingview_jay_ganesh_v3`).
+ * Exposes `hasPendingWrites` so UI components can guard against race conditions during local writes.
+ */
+export function subscribeGlobalAdminSettingsRuleSets(
+  onUpdate: (snapshot: GlobalRuleSetsRealtimeSnapshot | null) => void,
+  onError?: (error: Error) => void
+): () => void {
+  const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const data = snap.data() as Record<string, any>;
+      const modRaw =
+        data.strategy_modules && typeof data.strategy_modules === 'object'
+          ? (data.strategy_modules as Record<string, unknown>)
+          : null;
+      const ruleSetsRaw =
+        data.rule_sets && typeof data.rule_sets === 'object'
+          ? (data.rule_sets as Record<string, unknown>)
+          : null;
+      const itemsRaw =
+        ruleSetsRaw?.new_rules_items && typeof ruleSetsRaw.new_rules_items === 'object'
+          ? (ruleSetsRaw.new_rules_items as Record<string, unknown>)
+          : null;
+      const tvField =
+        itemsRaw && typeof itemsRaw.tradingview_jay_ganesh_v3 === 'boolean'
+          ? itemsRaw.tradingview_jay_ganesh_v3
+          : null;
+      const foItem = Boolean(
+        itemsRaw?.fo_price_action_confluence ??
+          (data.fo_entry_confluence as Record<string, unknown> | undefined)?.enabled ??
+          true
+      );
+      const first5mItem = Boolean(itemsRaw?.first_5m_orb ?? true);
+      const tvItem = Boolean(tvField ?? false);
+      const strategyModules = modRaw
+        ? {
+            precision_rules_engine: Boolean(modRaw.precision_rules_engine ?? true),
+            qualified_stocks_options: Boolean(modRaw.qualified_stocks_options ?? true),
+            directional_momentum: Boolean(modRaw.directional_momentum ?? true),
+            high_vol_options_trail_sl: Boolean(modRaw.high_vol_options_trail_sl ?? true),
+            sensex_options_scalping: Boolean(modRaw.sensex_options_scalping ?? true),
+          }
+        : null;
+      const anyOld = strategyModules ? Object.values(strategyModules).some(Boolean) : true;
+      const anyNew = foItem || first5mItem || tvItem;
+
+      onUpdate({
+        rule_sets: ruleSetsRaw
+          ? {
+              old_rules_enabled: anyOld,
+              new_rules_enabled: anyNew,
+              active_rule_set:
+                anyOld && anyNew
+                  ? 'BOTH'
+                  : anyOld
+                  ? 'OLD_RULES'
+                  : anyNew
+                  ? 'NEW_RULES'
+                  : 'NONE',
+              new_rules_items: {
+                fo_price_action_confluence: foItem,
+                first_5m_orb: first5mItem,
+                tradingview_jay_ganesh_v3: tvItem,
+              },
+            }
+          : null,
+        strategy_modules: strategyModules,
+        tradingview_jay_ganesh_v3: tvField,
+        version: Math.max(1, Math.round(Number(data.version || 1))),
+        updatedAt: toIsoTimestamp(data.updatedAt),
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
+    },
+    (err) => {
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
+}
+
+/**
+ * Atomically persists the unified TradingView Webhook — Jay-Ganesh Multisignal V3 toggle
+ * to `app_config/global_admin_settings` (`rule_sets.new_rules_items.tradingview_jay_ganesh_v3`)
+ * using `setDoc(..., { merge: true })` with a refreshed Admin ID token.
+ * Falls back to full-document create if `global_admin_settings` has not been created yet.
+ */
+export async function saveTradingViewWebhookToggleToFirestore(params: {
+  enabled: boolean;
+  currentConfig: SystemTradingConfig;
+  globalTradingMode: GlobalTradingMode;
+}): Promise<{ version: number; updatedByUid: string; enabled: boolean }> {
+  let user = firebaseAuth.currentUser;
+  if (!user) {
+    user = await signInFirebaseAdminWithGoogle();
+  }
+  if (!user || !user.emailVerified) {
+    throw new Error(
+      'Please sign in with your verified Administrator Google account to persist the TradingView Webhook toggle to Firestore.'
+    );
+  }
+
+  await user.getIdToken(true);
+
+  const cleanEnabled = Boolean(params.enabled);
+  const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
+  let existingSnap = null;
+  try {
+    existingSnap = await getDoc(ref);
+  } catch {
+    existingSnap = null;
+  }
+
+  const nextNewItems = {
+    fo_price_action_confluence: Boolean(
+      params.currentConfig.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+        params.currentConfig.fo_entry_confluence?.enabled ??
+        true
+    ),
+    first_5m_orb: Boolean(params.currentConfig.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+    tradingview_jay_ganesh_v3: cleanEnabled,
+  };
+  const modules = {
+    precision_rules_engine: Boolean(
+      params.currentConfig.strategy_modules?.precision_rules_engine ?? true
+    ),
+    qualified_stocks_options: Boolean(
+      params.currentConfig.strategy_modules?.qualified_stocks_options ?? true
+    ),
+    directional_momentum: Boolean(
+      params.currentConfig.strategy_modules?.directional_momentum ?? true
+    ),
+    high_vol_options_trail_sl: Boolean(
+      params.currentConfig.strategy_modules?.high_vol_options_trail_sl ?? true
+    ),
+    sensex_options_scalping: Boolean(
+      params.currentConfig.strategy_modules?.sensex_options_scalping ?? true
+    ),
+  };
+  const anyOld = Object.values(modules).some(Boolean);
+  const anyNew = Object.values(nextNewItems).some(Boolean);
+  const nextRuleSets = {
+    old_rules_enabled: anyOld,
+    new_rules_enabled: anyNew,
+    active_rule_set:
+      anyOld && anyNew
+        ? ('BOTH' as const)
+        : anyOld
+        ? ('OLD_RULES' as const)
+        : anyNew
+        ? ('NEW_RULES' as const)
+        : ('NONE' as const),
+    new_rules_items: nextNewItems,
+  };
+
+  if (!existingSnap || !existingSnap.exists()) {
+    const created = await saveGlobalAdminSettingsToFirestore(
+      {
+        ...params.currentConfig,
+        rule_sets: nextRuleSets,
+      },
+      params.globalTradingMode
+    );
+    return {
+      version: created.version,
+      updatedByUid: created.updatedByUid,
+      enabled: cleanEnabled,
+    };
+  }
+
+  const existingVersion = Math.max(1, Math.round(Number(existingSnap.data()?.version || 1)));
+  const nextVersion = Math.max(
+    existingVersion + 1,
+    Math.round(Number(params.currentConfig.version || 1))
+  );
+
+  try {
+    await setDoc(
+      ref,
+      {
+        rule_sets: nextRuleSets,
+        version: nextVersion,
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { version: nextVersion, updatedByUid: user.uid, enabled: cleanEnabled };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, GLOBAL_SETTINGS_PATH);
   }
 }
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   Activity,
@@ -51,8 +51,10 @@ import {
   firebaseAuth,
   getCurrentFirebaseAdminUser,
   saveGlobalAdminSettingsToFirestore,
+  saveTradingViewWebhookToggleToFirestore,
   signInFirebaseAdminWithGoogle,
   subscribeFirebaseAdminAuth,
+  subscribeGlobalAdminSettingsRuleSets,
 } from '../../services/firebaseConfigService';
 import { TradingModeBadge } from '../TradingModeBadge';
 import {
@@ -289,6 +291,13 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const [linkingCloud, setLinkingCloud] = useState(false);
   const [cloudSyncedAt, setCloudSyncedAt] = useState<string | null>(null);
 
+  // Unified TradingView Webhook — Jay-Ganesh Multisignal V3 toggle persistence & race guard
+  const [savingTvToggle, setSavingTvToggle] = useState(false);
+  const [tvToggleError, setTvToggleError] = useState<string | null>(null);
+  const pendingTvToggleRef = useRef<{ value: boolean; startedAt: number; failed?: boolean } | null>(
+    null
+  );
+
   useEffect(() => {
     return subscribeFirebaseAdminAuth((user) => {
       setFirebaseUser(user);
@@ -425,11 +434,50 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             authFetch('/api/admin/system-trading-config', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(effectiveConfig),
+              body: JSON.stringify({
+                ...effectiveConfig,
+                cloudPersisted: true,
+              }),
             }).catch(() => {});
           }
-        } else if (cloudSnap?.updatedAt) {
-          setCloudSyncedAt(cloudSnap.updatedAt);
+          // Keep backend TradingView webhook service aligned with Firestore single source of truth
+          if (typeof cloudSnap.config.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 === 'boolean') {
+            authFetch('/api/admin/tradingview/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                liveExecutionEnabled: cloudSnap.config.rule_sets.new_rules_items.tradingview_jay_ganesh_v3,
+              }),
+            }).catch(() => {});
+          }
+        } else if (cloudSnap) {
+          if (cloudSnap.updatedAt) {
+            setCloudSyncedAt(cloudSnap.updatedAt);
+          }
+          // Always honor Firestore single source of truth for TradingView Jay-Ganesh V3 even if SQLite version diverged
+          if (typeof cloudSnap.config.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 === 'boolean') {
+            effectiveConfig = {
+              ...effectiveConfig,
+              rule_sets: {
+                ...DEFAULT_RULE_SETS,
+                ...(effectiveConfig.rule_sets || {}),
+                new_rules_items: {
+                  ...DEFAULT_RULE_SETS.new_rules_items,
+                  ...(effectiveConfig.rule_sets?.new_rules_items || {}),
+                  tradingview_jay_ganesh_v3:
+                    cloudSnap.config.rule_sets.new_rules_items.tradingview_jay_ganesh_v3,
+                },
+              },
+            };
+            authFetch('/api/admin/tradingview/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                liveExecutionEnabled:
+                  cloudSnap.config.rule_sets.new_rules_items.tradingview_jay_ganesh_v3,
+              }),
+            }).catch(() => {});
+          }
         }
 
         const mergedFoConfluence: FoEntryConfluenceConfig = {
@@ -447,9 +495,12 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         const first5mVal = Boolean(
           effectiveConfig.rule_sets?.new_rules_items?.first_5m_orb ?? true
         );
-        const tvVal = Boolean(
-          effectiveConfig.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
-        );
+        const pendingTv = pendingTvToggleRef.current;
+        const tvVal = pendingTv
+          ? pendingTv.value
+          : Boolean(
+              effectiveConfig.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+            );
         const anyOldOn = Object.values(mergedModules).some(Boolean);
         const anyNewOn = foItemVal || first5mVal || tvVal;
         const normalizedConfig: SystemTradingConfig = {
@@ -595,6 +646,68 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       window.removeEventListener('profitbull:trading-strategy-updated', onStrategyUpdated);
   }, [loadTargetStrategyLots]);
 
+  // Real-time Firestore onSnapshot sync for rule_sets (strictly guarded against pending local toggle writes)
+  useEffect(() => {
+    const unsubscribe = subscribeGlobalAdminSettingsRuleSets((snap) => {
+      if (!snap || snap.tradingview_jay_ganesh_v3 === null) return;
+      const incomingTv = snap.tradingview_jay_ganesh_v3;
+
+      // Guard: Never overwrite a pending or failed local toggle write with a stale snapshot
+      const pending = pendingTvToggleRef.current;
+      if (pending) {
+        if (pending.failed) {
+          return;
+        }
+        if (snap.hasPendingWrites) {
+          return;
+        }
+        const ageMs = Date.now() - pending.startedAt;
+        if (incomingTv !== pending.value && ageMs < 8000) {
+          return;
+        }
+        if (incomingTv === pending.value) {
+          pendingTvToggleRef.current = null;
+        }
+      } else if (snap.hasPendingWrites) {
+        return;
+      }
+
+      if (snap.updatedAt) {
+        setCloudSyncedAt(snap.updatedAt);
+      }
+
+      const applyIncomingTv = (prev: SystemTradingConfig | null): SystemTradingConfig | null => {
+        if (!prev) return prev;
+        const currentTv = Boolean(prev.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false);
+        if (currentTv === incomingTv && Number(prev.version || 1) >= snap.version) {
+          return prev;
+        }
+        const curModules: StrategyModulesConfig = {
+          ...DEFAULT_STRATEGY_MODULES,
+          ...(prev.strategy_modules || {}),
+        };
+        const nextNewItems: Required<RuleSetsConfig['new_rules_items']> = {
+          fo_price_action_confluence: Boolean(
+            prev.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+              prev.fo_entry_confluence?.enabled ??
+              true
+          ),
+          first_5m_orb: Boolean(prev.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+          tradingview_jay_ganesh_v3: incomingTv,
+        };
+        return {
+          ...prev,
+          version: Math.max(Number(prev.version || 1), snap.version),
+          rule_sets: buildDerivedRuleSets(curModules, nextNewItems),
+        };
+      };
+
+      setSavedConfig((prev) => applyIncomingTv(prev));
+      setDraft((prev) => applyIncomingTv(prev));
+    });
+    return unsubscribe;
+  }, []);
+
   useEffect(() => {
     if (activeTab === 'rules') {
       loadRuleLogs();
@@ -720,6 +833,126 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       };
     });
     setLocalSuccess(null);
+  };
+
+  /**
+   * Single-source-of-truth immediate toggle handler for BOTH:
+   *  - "TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX)"
+   *  - "Enable Live Webhook Execution" inside TradingViewWebhookCard
+   * Updates local state immediately, persists to `app_config/global_admin_settings` via
+   * `setDoc(..., { merge: true })` with refreshed Admin ID token, guards `onSnapshot`
+   * against race conditions, and surfaces exact errors visibly without silent flip-back.
+   */
+  const handleToggleTradingViewJayGanesh = async (next: boolean) => {
+    if (!draft || savingTvToggle) return;
+    const cleanNext = Boolean(next);
+
+    // 1. Arm race-condition guard BEFORE mutating state or writing to Firestore
+    pendingTvToggleRef.current = { value: cleanNext, startedAt: Date.now(), failed: false };
+    setSavingTvToggle(true);
+    setTvToggleError(null);
+    setLocalError(null);
+    setLocalSuccess(null);
+
+    const curModules: StrategyModulesConfig = {
+      ...DEFAULT_STRATEGY_MODULES,
+      ...(draft.strategy_modules || {}),
+    };
+    const nextNewItems: Required<RuleSetsConfig['new_rules_items']> = {
+      fo_price_action_confluence: Boolean(
+        draft.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+          draft.fo_entry_confluence?.enabled ??
+          true
+      ),
+      first_5m_orb: Boolean(draft.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+      tradingview_jay_ganesh_v3: cleanNext,
+    };
+    const nextRuleSets = buildDerivedRuleSets(curModules, nextNewItems);
+    const nextConfigSnapshot: SystemTradingConfig = {
+      ...draft,
+      strategy_modules: curModules,
+      rule_sets: nextRuleSets,
+    };
+
+    // 2. Optimistic immediate UI update across BOTH toggles
+    setDraft(nextConfigSnapshot);
+    setSavedConfig((prev) =>
+      prev
+        ? {
+            ...prev,
+            rule_sets: buildDerivedRuleSets(
+              { ...DEFAULT_STRATEGY_MODULES, ...(prev.strategy_modules || {}) },
+              {
+                fo_price_action_confluence: Boolean(
+                  prev.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+                    prev.fo_entry_confluence?.enabled ??
+                    true
+                ),
+                first_5m_orb: Boolean(prev.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+                tradingview_jay_ganesh_v3: cleanNext,
+              }
+            ),
+          }
+        : prev
+    );
+
+    try {
+      // 3. Persist directly to Firestore (`app_config/global_admin_settings`) via setDoc merge
+      const cloudRes = await saveTradingViewWebhookToggleToFirestore({
+        enabled: cleanNext,
+        currentConfig: nextConfigSnapshot,
+        globalTradingMode: activeMode,
+      });
+
+      const syncedIso = new Date().toISOString();
+      setCloudSyncedAt(syncedIso);
+      setDraft((prev) => (prev ? { ...prev, version: cloudRes.version } : prev));
+      setSavedConfig((prev) => (prev ? { ...prev, version: cloudRes.version } : prev));
+
+      // 4. Sync running backend webhook engine + systemTradingConfigService SQLite mirror
+      try {
+        const res = await authFetch('/api/admin/tradingview/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ liveExecutionEnabled: cleanNext }),
+        });
+        const json = await safeJsonResponse(res).catch(() => null);
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'Backend webhook engine sync failed.');
+        }
+      } catch (backendErr: any) {
+        const warnMsg = `Saved to Firestore (${cleanNext ? 'LIVE EXECUTION ON' : 'LOG-ONLY'}), but backend engine sync warned: ${backendErr?.message || 'network error'}`;
+        setTvToggleError(warnMsg);
+        onNotify?.('error', warnMsg);
+        return;
+      }
+
+      const successMsg = cleanNext
+        ? 'TradingView Webhook — Jay-Ganesh Multisignal V3 set to LIVE EXECUTION ON and persisted to Firestore.'
+        : 'TradingView Webhook — Jay-Ganesh Multisignal V3 switched to LOG-ONLY MODE and persisted to Firestore.';
+      setLocalSuccess(successMsg);
+      onNotify?.('success', successMsg);
+
+      // Keep guard briefly so any stale pre-write snapshot cannot overwrite the confirmed write
+      window.setTimeout(() => {
+        if (
+          pendingTvToggleRef.current &&
+          !pendingTvToggleRef.current.failed &&
+          pendingTvToggleRef.current.value === cleanNext
+        ) {
+          pendingTvToggleRef.current = null;
+        }
+      }, 2500);
+    } catch (err: any) {
+      // Do NOT silently flip back to OFF: surface the exact Firestore error visibly in toast + banners
+      const exactError = formatPersistenceError(err);
+      pendingTvToggleRef.current = { value: cleanNext, startedAt: Date.now(), failed: true };
+      setTvToggleError(`Firestore write failed (not yet persisted): ${exactError}`);
+      setLocalError(`TradingView Webhook toggle failed to save: ${exactError}`);
+      onNotify?.('error', `TradingView Webhook toggle failed: ${exactError}`);
+    } finally {
+      setSavingTvToggle(false);
+    }
   };
 
   const applyIndependentRulePreset = (preset: 'OLD_ONLY' | 'NEW_ONLY' | 'ALL_ON' | 'ALL_OFF') => {
@@ -986,6 +1219,12 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     setLocalError(null);
     setLocalSuccess(null);
     try {
+      const tvEnabledToSave = Boolean(
+        configToSave.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
+      );
+      pendingTvToggleRef.current = { value: tvEnabledToSave, startedAt: Date.now(), failed: false };
+      setTvToggleError(null);
+
       // 1. Write directly to the centralized persistent Firestore document first
       const cloudResult = await saveGlobalAdminSettingsToFirestore(configToSave, activeMode);
       setCloudSyncedAt(new Date().toISOString());
@@ -997,6 +1236,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         body: JSON.stringify({
           ...configToSave,
           version: cloudResult.version,
+          cloudPersisted: true,
         }),
       });
       const json = await safeJsonResponse(res);
@@ -1004,12 +1244,40 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         throw new Error(json?.error || 'Saved to Firestore, but failed to sync backend engines.');
       }
 
+      // 3. Keep backend TradingView webhook execution gate strictly aligned with saved rule_sets
+      await authFetch('/api/admin/tradingview/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ liveExecutionEnabled: tvEnabledToSave }),
+      }).catch(() => {});
+
       const persisted: SystemTradingConfig = {
         ...json.config,
         version: cloudResult.version,
+        rule_sets: {
+          ...(json.config.rule_sets || configToSave.rule_sets),
+          new_rules_items: {
+            fo_price_action_confluence: Boolean(
+              configToSave.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+                configToSave.fo_entry_confluence?.enabled ??
+                true
+            ),
+            first_5m_orb: Boolean(configToSave.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+            tradingview_jay_ganesh_v3: tvEnabledToSave,
+          },
+        },
       };
       setSavedConfig(persisted);
       setDraft(persisted);
+      window.setTimeout(() => {
+        if (
+          pendingTvToggleRef.current &&
+          !pendingTvToggleRef.current.failed &&
+          pendingTvToggleRef.current.value === tvEnabledToSave
+        ) {
+          pendingTvToggleRef.current = null;
+        }
+      }, 2500);
       broadcastAutoRefreshInterval(
         Number(persisted.auto_refresh_interval_sec) || DEFAULT_AUTO_REFRESH_SEC
       );
@@ -2038,44 +2306,66 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
                       {/* New Rule 3: TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX) */}
                       <div
-                        className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        className={`rounded-lg border p-3.5 flex flex-col gap-2.5 ${
                           tradingViewJayGaneshEnabled
-                            ? 'bg-[#0B1221] border-sky-500/35'
-                            : 'bg-[#080E1B] border-slate-800 opacity-80'
+                            ? 'bg-[#0B1221] border-emerald-500/40'
+                            : 'bg-[#080E1B] border-slate-800 opacity-85'
                         }`}
                       >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-semibold text-white">
-                              TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
-                            </span>
-                            <span
-                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                                tradingViewJayGaneshEnabled
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-slate-800 text-slate-400'
-                              }`}
-                            >
-                              {tradingViewJayGaneshEnabled ? 'ON · LIVE WEBHOOK' : 'OFF · LOG-ONLY'}
-                            </span>
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-white">
+                                TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
+                              </span>
+                              <span
+                                className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                                  tradingViewJayGaneshEnabled
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                              >
+                                {tradingViewJayGaneshEnabled ? 'ON · LIVE EXECUTION ON' : 'OFF · LOG-ONLY'}
+                              </span>
+                              {savingTvToggle && (
+                                <span className="text-[10px] font-mono text-sky-300">
+                                  Saving to Firestore...
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-1">
+                              Routes authenticated BSE:SENSEX CE/PE webhook alerts directly via Angel One BFO &amp; Target Lots independently of SENSEX Scalping. Synced directly with Enable Live Webhook Execution below.
+                            </p>
                           </div>
-                          <p className="text-[11px] text-slate-400 mt-1">
-                            Routes authenticated BSE:SENSEX CE/PE webhook alerts directly via Angel One BFO &amp; Target Lots independently of SENSEX Scalping.
-                          </p>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <ToggleSwitch
+                              checked={tradingViewJayGaneshEnabled}
+                              disabled={savingTvToggle}
+                              onChange={(v) => void handleToggleTradingViewJayGanesh(v)}
+                              label="Toggle TradingView Jay-Ganesh Multisignal V3 Rule"
+                            />
+                          </div>
                         </div>
-                        <div className="flex items-center gap-3 shrink-0">
-                          <ToggleSwitch
-                            checked={tradingViewJayGaneshEnabled}
-                            onChange={(v) => updateNewRuleItem('tradingview_jay_ganesh_v3', v)}
-                            label="Toggle TradingView Jay-Ganesh Multisignal V3 Rule"
-                          />
-                        </div>
+                        {tvToggleError && (
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-100 break-words"
+                          >
+                            {tvToggleError}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
 
                   {/* TradingView Webhook — Jay-Ganesh Multisignal V3 Setup, Payload & Logs */}
-                  <TradingViewWebhookCard onNotify={onNotify} />
+                  <TradingViewWebhookCard
+                    onNotify={onNotify}
+                    liveExecutionEnabled={tradingViewJayGaneshEnabled}
+                    savingToggle={savingTvToggle}
+                    toggleError={tvToggleError}
+                    onToggleLiveExecution={handleToggleTradingViewJayGanesh}
+                  />
 
                   {/* Bottom Save Bar */}
                   <div className="rounded-xl bg-[#0B1221] border border-orange-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

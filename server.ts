@@ -6314,6 +6314,37 @@ async function startServer() {
       }
       const nextEnabled = Boolean(req.body?.liveExecutionEnabled);
       const updated = await setTradingViewLiveExecution(nextEnabled, admin.email);
+      // Keep centralized systemTradingConfigService rule_sets in lockstep with the TradingView toggle
+      try {
+        const curCfg = systemTradingConfigService.getConfig();
+        const nextRuleSets = {
+          ...(curCfg.rule_sets || {
+            old_rules_enabled: true,
+            new_rules_enabled: true,
+            active_rule_set: 'BOTH' as const,
+            new_rules_items: {
+              fo_price_action_confluence: true,
+              first_5m_orb: true,
+              tradingview_jay_ganesh_v3: nextEnabled,
+            },
+          }),
+          new_rules_items: {
+            fo_price_action_confluence: Boolean(
+              curCfg.rule_sets?.new_rules_items?.fo_price_action_confluence ??
+                curCfg.fo_entry_confluence?.enabled ??
+                true
+            ),
+            first_5m_orb: Boolean(curCfg.rule_sets?.new_rules_items?.first_5m_orb ?? true),
+            tradingview_jay_ganesh_v3: nextEnabled,
+          },
+        };
+        systemTradingConfigService.saveAndApplyAll(
+          { rule_sets: nextRuleSets },
+          admin.email || 'Admin'
+        );
+      } catch {
+        // Non-fatal SQLite mirror sync
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
@@ -6850,6 +6881,18 @@ async function startServer() {
         configReadiness: systemTradingConfigService.getConfigReadiness(),
       });
     } catch (err: any) {
+      if (err instanceof FirestorePersistenceError && err.errorCode === 'FIRESTORE_PERMISSION_DENIED') {
+        const fallbackConfig = systemTradingConfigService.getConfig();
+        const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json({
+          success: true,
+          config: fallbackConfig,
+          globalTradingModeStatus,
+          configReadiness: systemTradingConfigService.getConfigReadiness(),
+          cloudReadFallback: true,
+        });
+      }
       systemTradingConfigService.markPersistentConfigFailed(
         err?.message || 'Failed to load Settings Console configuration from Firestore.'
       );
@@ -6906,11 +6949,28 @@ async function startServer() {
         body.version !== undefined && Number.isFinite(Number(body.version)) && Number(body.version) >= 1
           ? Math.round(Number(body.version))
           : undefined;
-      const updatedConfig = await systemTradingConfigService.saveAndApplyAllPersistent(
-        body,
-        admin.email,
-        { explicitVersion }
-      );
+      const clientCloudPersisted = body.cloudPersisted === true;
+      let updatedConfig;
+      try {
+        updatedConfig = await systemTradingConfigService.saveAndApplyAllPersistent(
+          body,
+          admin.email,
+          { explicitVersion }
+        );
+      } catch (persistErr: any) {
+        if (
+          clientCloudPersisted &&
+          persistErr instanceof FirestorePersistenceError &&
+          persistErr.errorCode === 'FIRESTORE_PERMISSION_DENIED'
+        ) {
+          // Client Admin SDK already wrote directly to Firestore; mirror into SQLite & live engines
+          updatedConfig = systemTradingConfigService.saveAndApplyAll(body, admin.email, {
+            explicitVersion,
+          });
+        } else {
+          throw persistErr;
+        }
+      }
 
       subscriptionService.logAudit({
         actorEmail: admin.email,
