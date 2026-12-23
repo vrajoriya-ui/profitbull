@@ -403,6 +403,19 @@ async function startServer() {
     }
   );
 
+  // Safe readiness probe for GET checks on the webhook URL (never exposes secrets)
+  app.get(['/api/webhooks/tradingview', '/api/webhooks/tradingview/'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      success: true,
+      endpoint: '/api/webhooks/tradingview',
+      acceptedMethod: 'POST',
+      status: 'READY',
+      message:
+        'TradingView webhook endpoint is active. Send an HTTP POST with JSON payload (secret, symbol, exchange, action, strategy, message, dryRun/dryrun).',
+    });
+  });
+
   // Authenticated Post-Deploy Static Outbound IP Verification Endpoint (for Cloud Run CI/CD & Admin scripts)
   app.get('/api/health/outbound-ip', adminRateLimiter, async (req, res) => {
     try {

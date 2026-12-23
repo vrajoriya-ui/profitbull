@@ -104,6 +104,8 @@ export interface TradingViewWebhookPayload {
   message?: unknown;
   test?: unknown;
   dryRun?: unknown;
+  dryrun?: unknown;
+  dry_run?: unknown;
 }
 
 export interface ParsedWebhookRequest {
@@ -385,10 +387,10 @@ export function parseTradingViewWebhookRawBody(rawInput: unknown): ParsedWebhook
   );
   if (kvAction?.[1]) extracted.action = kvAction[1].trim().toUpperCase();
 
-  const kvTest = trimmed.match(/\b(test|dryRun)\s*[:=]\s*(true|1)/i);
+  const kvTest = trimmed.match(/\b(test|dryRun|dry_run)\s*[:=]\s*(true|1)/i);
   if (kvTest) {
-    if (kvTest[1].toLowerCase() === 'dryrun') extracted.dryRun = true;
-    else extracted.test = true;
+    if (kvTest[1].toLowerCase() === 'test') extracted.test = true;
+    else extracted.dryRun = true;
   }
 
   if (!extracted.action) {
@@ -1666,16 +1668,16 @@ export async function handleIncomingTradingViewWebhook(params: {
   const payload = parsed.payload;
 
   const action = sanitizeText(payload?.action, 40).toUpperCase();
+  const isTruthyFlag = (val: unknown): boolean => {
+    if (val === true || val === 1) return true;
+    const s = String(val ?? '').trim().toLowerCase();
+    return s === 'true' || s === '1';
+  };
   const isDryRunFlag =
-    payload?.dryRun === true ||
-    String(payload?.dryRun ?? '')
-      .trim()
-      .toLowerCase() === 'true';
-  const isTestFlag =
-    payload?.test === true ||
-    String(payload?.test ?? '')
-      .trim()
-      .toLowerCase() === 'true';
+    isTruthyFlag(payload?.dryRun) ||
+    isTruthyFlag(payload?.dryrun) ||
+    isTruthyFlag(payload?.dry_run);
+  const isTestFlag = isTruthyFlag(payload?.test);
   const isDryRun = isDryRunFlag || isTestFlag || action === 'TEST';
 
   const rawMessage = sanitizeText(payload?.message, 280);
