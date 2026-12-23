@@ -88,8 +88,20 @@ interface WebhookLogItem {
   tradingsymbol: string | null;
   orderId: string | null;
   lots?: number | null;
+  quantity?: string | null;
   executionMode?: 'LIVE' | 'PAPER' | 'DRY_RUN' | null;
   isTest?: boolean;
+  dryRun?: boolean;
+  accountResults?: Array<{
+    account: string;
+    role: 'ADMIN' | 'SUBSCRIBER';
+    status: 'ORDER_PLACED' | 'ORDER_FAILED';
+    orderId: string | null;
+    tradingsymbol: string | null;
+    quantity: number | null;
+    errorCode: string | null;
+    message: string | null;
+  }>;
 }
 
 interface TradingViewStatusResponse {
@@ -114,27 +126,26 @@ interface TradingViewWebhookCardProps {
 }
 
 function statusBadgeClass(status: string): string {
-  switch (status) {
-    case 'ORDER_PLACED':
-    case 'EXECUTED':
-      return 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300';
-    case 'TEST_OK':
-    case 'PAPER_FILLED':
-    case 'RECEIVED':
-      return 'bg-sky-500/15 border-sky-500/35 text-sky-300';
-    case 'SKIPPED_RULE':
-    case 'LOG_ONLY':
-    case 'BLOCKED_DUPLICATE_CANDLE':
-    case 'BLOCKED_POSITION_OPEN':
-    case 'IGNORED_UNMAPPED':
-      return 'bg-amber-500/15 border-amber-500/35 text-amber-300';
-    case 'REJECTED_SECRET':
-    case 'ORDER_FAILED':
-    case 'BLOCKED_RISK':
-    case 'ERROR':
-    default:
-      return 'bg-rose-500/15 border-rose-500/35 text-rose-300';
+  const normalized = String(status || '').toUpperCase();
+  if (normalized === 'TEST_OK') {
+    return 'bg-blue-500/15 border-blue-500/35 text-blue-300';
   }
+  if (normalized === 'ORDER_PLACED' || normalized === 'EXECUTED') {
+    return 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300';
+  }
+  if (
+    normalized.startsWith('BLOCKED_') ||
+    normalized === 'SKIPPED_RULE' ||
+    normalized === 'LOG_ONLY' ||
+    normalized === 'IGNORED_UNMAPPED'
+  ) {
+    return 'bg-amber-500/15 border-amber-500/35 text-amber-300';
+  }
+  if (normalized === 'PAPER_FILLED' || normalized === 'RECEIVED') {
+    return 'bg-sky-500/15 border-sky-500/35 text-sky-300';
+  }
+  // ORDER_FAILED, REJECTED_AUTH, REJECTED_SECRET, ERROR
+  return 'bg-rose-500/15 border-rose-500/35 text-rose-300';
 }
 
 function formatLogTime(log: WebhookLogItem): string {
@@ -558,7 +569,7 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-slate-300">
-              Single-Line Alert JSON Templates (paste directly into TradingView Message)
+              Single-Line Alert JSON Templates (add <span className="font-mono text-blue-300">&quot;dryRun&quot;:true</span> for safe testing)
             </span>
             <div className="inline-flex rounded-lg border border-slate-800 bg-[#050914] p-0.5 text-[10px] font-semibold">
               {(['SENSEX', 'NATURALGAS'] as TemplateInstrument[]).map((inst) => (
@@ -684,11 +695,34 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
                     const displayMessage = log.message || log.rawMessage || log.action || '—';
                     const orderSummary = [
                       log.tradingsymbol,
-                      typeof log.lots === 'number' && log.lots > 0 ? `${log.lots} lots` : null,
+                      log.quantity ||
+                        (typeof log.lots === 'number' && log.lots > 0
+                          ? `${log.lots} lots`
+                          : null),
                       log.orderId ? `#${log.orderId}` : null,
                     ]
                       .filter(Boolean)
                       .join(' · ');
+
+                    const acctTooltip =
+                      Array.isArray(log.accountResults) && log.accountResults.length > 0
+                        ? '\n' +
+                          log.accountResults
+                            .map(
+                              (a) =>
+                                `${a.role} (${a.account}): ${a.status}${
+                                  a.orderId ? ` #${a.orderId}` : ''
+                                }${a.errorCode ? ` [${a.errorCode}]` : ''}${
+                                  a.message ? ` ${a.message}` : ''
+                                }`
+                            )
+                            .join('\n')
+                        : '';
+
+                    const displayDetail =
+                      statusVal === 'ORDER_PLACED'
+                        ? [orderSummary, reasonVal].filter(Boolean).join(' · ')
+                        : reasonVal || orderSummary || '—';
 
                     return (
                       <tr key={log.id} className="hover:bg-[#0F182B]/50">
@@ -727,10 +761,10 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
                           </span>
                         </td>
                         <td
-                          className="py-2 px-3 text-slate-300 max-w-[300px] truncate"
-                          title={reasonVal || orderSummary || ''}
+                          className="py-2 px-3 text-slate-300 max-w-[320px] truncate"
+                          title={`${displayDetail}${acctTooltip}`}
                         >
-                          {reasonVal || orderSummary || '—'}
+                          {displayDetail}
                         </td>
                       </tr>
                     );

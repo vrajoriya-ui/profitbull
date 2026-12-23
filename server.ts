@@ -6341,6 +6341,7 @@ async function startServer() {
         strategy: 'Jay-Ganesh V3',
         message: 'Test Webhook Ping · खरीद लो (Dry-Run)',
         test: true,
+        dryRun: true,
       });
 
       const localResp = await fetch(`http://127.0.0.1:${PORT}/api/webhooks/tradingview`, {

@@ -1380,5 +1380,10 @@ service cloud.firestore {
       allow get, list: if isSignedIn() && isAdmin();
       allow create, update, delete: if false;
     }
+
+    // TradingView Webhook 1-Minute Idempotency Locks (server Admin SDK only)
+    match /webhook_locks/{lockId} {
+      allow read, write: if false;
+    }
   }
 }

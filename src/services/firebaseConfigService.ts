@@ -1053,9 +1053,21 @@ export interface RealtimeWebhookLogDoc {
   tradingsymbol: string | null;
   orderId: string | null;
   lots: number | null;
+  quantity: string | null;
   executionMode: 'LIVE' | 'PAPER' | 'DRY_RUN' | null;
   isTest: boolean;
+  dryRun: boolean;
   contentType: string;
+  accountResults?: Array<{
+    account: string;
+    role: 'ADMIN' | 'SUBSCRIBER';
+    status: 'ORDER_PLACED' | 'ORDER_FAILED';
+    orderId: string | null;
+    tradingsymbol: string | null;
+    quantity: number | null;
+    errorCode: string | null;
+    message: string | null;
+  }>;
 }
 
 /**
@@ -1125,6 +1137,7 @@ export function subscribeWebhookLogs(
           tradingsymbol: d.tradingsymbol ? String(d.tradingsymbol) : null,
           orderId: d.orderId ? String(d.orderId) : null,
           lots: typeof d.lots === 'number' && Number.isFinite(d.lots) ? d.lots : null,
+          quantity: d.quantity ? String(d.quantity) : null,
           executionMode:
             d.executionMode === 'LIVE' ||
             d.executionMode === 'PAPER' ||
@@ -1132,7 +1145,9 @@ export function subscribeWebhookLogs(
               ? d.executionMode
               : null,
           isTest: Boolean(d.isTest),
+          dryRun: Boolean(d.dryRun ?? d.isTest),
           contentType: String(d.contentType || ''),
+          accountResults: Array.isArray(d.accountResults) ? d.accountResults : undefined,
         };
       });
       onUpdate(items);

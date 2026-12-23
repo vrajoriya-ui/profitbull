@@ -2,8 +2,7 @@ import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { getDb } from './db';
 import { APP_CONFIG_COLLECTION, getAdminFirestore } from './firebaseAdminFirestore';
-import { sensexOptionsEngine, type SensexActorContext } from './sensexOptionsEngine';
-import { foTradingEngine } from './foTradingEngine';
+import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
@@ -15,16 +14,26 @@ import { calculateATMStrike, getOptionLotSize } from '../src/utils/optionUtils';
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
 export const TRADINGVIEW_CONFIG_DOC_ID = 'tradingview_webhook';
+export const GLOBAL_ADMIN_SETTINGS_DOC_ID = 'global_admin_settings';
+export const ADMIN_CONFIG_COLLECTION = 'admin_config';
+export const ADMIN_TRADING_STRATEGY_DOC_ID = 'trading_strategy';
 export const WEBHOOK_LOGS_COLLECTION = 'webhook_logs';
+export const WEBHOOK_LOCKS_COLLECTION = 'webhook_locks';
 
 export type MappedWebhookDirection = 'CE' | 'PE';
 export type WebhookExecutionStatus =
   | 'RECEIVED'
-  | 'REJECTED_SECRET'
-  | 'SKIPPED_RULE'
+  | 'REJECTED_AUTH'
+  | 'TEST_OK'
   | 'ORDER_PLACED'
   | 'ORDER_FAILED'
-  | 'TEST_OK'
+  | 'BLOCKED_ADMIN_OFF'
+  | 'BLOCKED_MARKET_CLOSED'
+  | 'BLOCKED_DUPLICATE'
+  | `BLOCKED_RULE_${string}`
+  // Legacy statuses kept for backward compatibility with existing logs
+  | 'REJECTED_SECRET'
+  | 'SKIPPED_RULE'
   | 'LOG_ONLY'
   | 'EXECUTED'
   | 'PAPER_FILLED'
@@ -33,6 +42,17 @@ export type WebhookExecutionStatus =
   | 'BLOCKED_RISK'
   | 'IGNORED_UNMAPPED'
   | 'ERROR';
+
+export interface WebhookAccountExecutionResult {
+  account: string;
+  role: 'ADMIN' | 'SUBSCRIBER';
+  status: 'ORDER_PLACED' | 'ORDER_FAILED';
+  orderId: string | null;
+  tradingsymbol: string | null;
+  quantity: number | null;
+  errorCode: string | null;
+  message: string | null;
+}
 
 export interface TradingViewWebhookLogRecord {
   id: string;
@@ -55,11 +75,14 @@ export interface TradingViewWebhookLogRecord {
   tradingsymbol: string | null;
   orderId: string | null;
   lots: number | null;
+  quantity: string | null; // e.g. "6 Lots (120 qty)"
   executionMode: 'LIVE' | 'PAPER' | 'DRY_RUN' | null;
   isTest: boolean;
+  dryRun: boolean;
   contentType: string;
   liveExecutionEnabled: boolean;
   candleBucket: string;
+  accountResults?: WebhookAccountExecutionResult[];
   firestoreWritten?: boolean;
   firestoreError?: string | null;
 }
@@ -80,6 +103,7 @@ export interface TradingViewWebhookPayload {
   strategy?: unknown;
   message?: unknown;
   test?: unknown;
+  dryRun?: unknown;
 }
 
 export interface ParsedWebhookRequest {
@@ -90,8 +114,24 @@ export interface ParsedWebhookRequest {
   parseWarning: string | null;
 }
 
-// In-memory duplicate candle guard + recent log cache (never stores secret plaintext)
-const recentCandleSignals = new Map<string, number>();
+interface FreshWebhookGateState {
+  source: 'firestore' | 'sqlite_fallback';
+  firestoreError: string | null;
+  masterAutoTrading: boolean;
+  globalTradingMode: 'LIVE' | 'PAPER';
+  tradingViewRuleEnabled: boolean;
+  lockedLots: number;
+  dailyMaxLossInr: number;
+  dailyProfitTargetInr: number;
+  pauseAfterTarget: boolean;
+  pauseAfterMaxLoss: boolean;
+  maxOpenPositions: number;
+  trailingSlEnabled: boolean;
+  monotonicTslEnforced: boolean;
+  limitBufferPct: number; // Clamped strictly to 0.005 .. 0.01 (0.5% .. 1.0%)
+}
+
+// In-memory recent log cache (never stores secret plaintext)
 const inMemoryLogs: TradingViewWebhookLogRecord[] = [];
 let sqliteTableReady = false;
 let lastFirestoreWriteError: string | null = null;
@@ -126,17 +166,47 @@ function ensureWebhookLogsTable(): void {
         tradingsymbol TEXT,
         order_id TEXT,
         lots INTEGER,
+        quantity_label TEXT,
         execution_mode TEXT,
         is_test INTEGER NOT NULL DEFAULT 0,
+        dry_run INTEGER NOT NULL DEFAULT 0,
         content_type TEXT NOT NULL DEFAULT '',
         live_execution_enabled INTEGER NOT NULL DEFAULT 0,
         candle_bucket TEXT NOT NULL DEFAULT '',
+        account_results_json TEXT,
         firestore_written INTEGER NOT NULL DEFAULT 0,
         firestore_error TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_tv_webhook_logs_created
         ON TradingView_Webhook_Logs (created_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS TradingView_Webhook_Locks (
+        lock_key TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        exchange TEXT NOT NULL,
+        action TEXT NOT NULL,
+        minute_bucket INTEGER NOT NULL,
+        log_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tv_webhook_locks_created
+        ON TradingView_Webhook_Locks (created_at_ms DESC);
     `);
+
+    // Backfill newer columns on pre-existing SQLite DBs without dropping history
+    const migrations = [
+      'ALTER TABLE TradingView_Webhook_Logs ADD COLUMN quantity_label TEXT;',
+      'ALTER TABLE TradingView_Webhook_Logs ADD COLUMN dry_run INTEGER NOT NULL DEFAULT 0;',
+      'ALTER TABLE TradingView_Webhook_Logs ADD COLUMN account_results_json TEXT;',
+    ];
+    for (const stmt of migrations) {
+      try {
+        db.exec(stmt);
+      } catch {
+        // Column already exists
+      }
+    }
+
     sqliteTableReady = true;
   } catch (err: any) {
     console.error(`[TV_WEBHOOK][SQLITE_INIT_ERROR] ${err?.message || err}`);
@@ -155,15 +225,27 @@ export function formatISTTimestamp(date = new Date()): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec} IST`;
 }
 
-function getISTCandleBucket5m(date = new Date()): string {
+function getISTParts(date = new Date()): {
+  dateStr: string;
+  dayOfWeek: number; // 0 = Sun, 1 = Mon .. 5 = Fri, 6 = Sat
+  minutesOfDay: number;
+  candleBucket5m: string;
+} {
   const istMs = date.getTime() + 5.5 * 60 * 60 * 1000;
   const ist = new Date(istMs);
   const yyyy = ist.getUTCFullYear();
   const mm = String(ist.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(ist.getUTCDate()).padStart(2, '0');
-  const hh = String(ist.getUTCHours()).padStart(2, '0');
-  const minFloored = String(Math.floor(ist.getUTCMinutes() / 5) * 5).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}|${hh}:${minFloored}`;
+  const hh = ist.getUTCHours();
+  const min = ist.getUTCMinutes();
+  const hhStr = String(hh).padStart(2, '0');
+  const minFloored = String(Math.floor(min / 5) * 5).padStart(2, '0');
+  return {
+    dateStr: `${yyyy}-${mm}-${dd}`,
+    dayOfWeek: ist.getUTCDay(),
+    minutesOfDay: hh * 60 + min,
+    candleBucket5m: `${yyyy}-${mm}-${dd}|${hhStr}:${minFloored}`,
+  };
 }
 
 function sanitizeText(raw: unknown, maxLen: number): string {
@@ -171,6 +253,19 @@ function sanitizeText(raw: unknown, maxLen: number): string {
     .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
     .trim()
     .slice(0, maxLen);
+}
+
+function sanitizeDocId(raw: string): string {
+  return raw
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 120);
+}
+
+function roundToTick(price: number, tick = 0.05): number {
+  const safeTick = tick >= 0.01 ? tick : 0.05;
+  return Number(Math.max(safeTick, Math.round(price / safeTick) * safeTick).toFixed(2));
 }
 
 /**
@@ -285,11 +380,16 @@ export function parseTradingViewWebhookRawBody(rawInput: unknown): ParsedWebhook
   const kvExchange = trimmed.match(/\bexchange\s*[:=]\s*["']?([A-Za-z0-9_\-]+)["']?/i);
   if (kvExchange?.[1]) extracted.exchange = kvExchange[1].trim();
 
-  const kvAction = trimmed.match(/\baction\s*[:=]\s*["']?(BUY_CE|BUY_PE|SELL_CE|SELL_PE|BUY|SELL)["']?/i);
+  const kvAction = trimmed.match(
+    /\baction\s*[:=]\s*["']?(BUY_CE|BUY_PE|SELL_CE|SELL_PE|BUY|SELL|TEST)["']?/i
+  );
   if (kvAction?.[1]) extracted.action = kvAction[1].trim().toUpperCase();
 
-  const kvTest = trimmed.match(/\btest\s*[:=]\s*(true|1)/i);
-  if (kvTest) extracted.test = true;
+  const kvTest = trimmed.match(/\b(test|dryRun)\s*[:=]\s*(true|1)/i);
+  if (kvTest) {
+    if (kvTest[1].toLowerCase() === 'dryrun') extracted.dryRun = true;
+    else extracted.test = true;
+  }
 
   if (!extracted.action) {
     if (/\bBUY_CE\b/i.test(trimmed)) extracted.action = 'BUY_CE';
@@ -431,7 +531,6 @@ export function normalizeWebhookInstrument(
   const cleanedSym = sanitizeText(symbolRaw, 48).toUpperCase();
   const cleanedExch = sanitizeText(exchangeRaw, 24).toUpperCase();
 
-  // Handle "BSE:SENSEX" or "MCX:NATURALGAS1!" combined TradingView ticker format
   let exchPart = cleanedExch;
   let symPart = cleanedSym;
   if (cleanedSym.includes(':')) {
@@ -475,7 +574,13 @@ export function normalizeWebhookInstrument(
     strippedContinuous === 'NG'
   ) {
     const normalizedSymbol = strippedContinuous === 'NATGASMINI' ? 'NATGASMINI' : 'NATURALGAS';
-    if (exchPart && exchPart !== 'MCX' && exchPart !== 'AUTO' && exchPart !== 'COMEX' && exchPart !== 'NYMEX') {
+    if (
+      exchPart &&
+      exchPart !== 'MCX' &&
+      exchPart !== 'AUTO' &&
+      exchPart !== 'COMEX' &&
+      exchPart !== 'NYMEX'
+    ) {
       return {
         supported: false,
         route: 'UNSUPPORTED',
@@ -504,12 +609,578 @@ export function normalizeWebhookInstrument(
   };
 }
 
+function isExchangeMarketOpenIST(
+  exchange: string,
+  now: Date
+): { open: boolean; reason: string } {
+  const { dayOfWeek, minutesOfDay } = getISTParts(now);
+  const exch = exchange.toUpperCase();
+  const isWeekday = dayOfWeek >= 1 && dayOfWeek <= 5;
+  const hh = String(Math.floor(minutesOfDay / 60)).padStart(2, '0');
+  const mm = String(minutesOfDay % 60).padStart(2, '0');
+  const currentLabel = `${hh}:${mm} IST`;
+
+  if (!isWeekday) {
+    return {
+      open: false,
+      reason: `Market closed (weekend) for ${exch}. Current time: ${currentLabel}.`,
+    };
+  }
+
+  if (exch === 'BFO' || exch === 'BSE' || exch === 'NSE' || exch === 'NFO') {
+    const start = 9 * 60 + 15; // 09:15 IST
+    const end = 15 * 60 + 30; // 15:30 IST
+    if (minutesOfDay >= start && minutesOfDay < end) {
+      return { open: true, reason: '' };
+    }
+    return {
+      open: false,
+      reason: `${exch} session closed (${currentLabel}). Live window: Mon–Fri 09:15–15:30 IST.`,
+    };
+  }
+
+  if (exch === 'MCX') {
+    const start = 9 * 60; // 09:00 IST
+    const end = 23 * 60 + 30; // 23:30 IST
+    if (minutesOfDay >= start && minutesOfDay < end) {
+      return { open: true, reason: '' };
+    }
+    return {
+      open: false,
+      reason: `MCX session closed (${currentLabel}). Live window: Mon–Fri 09:00–23:30 IST.`,
+    };
+  }
+
+  return {
+    open: false,
+    reason: `Unknown exchange session for ${exch} (${currentLabel}). Blocked fail-closed.`,
+  };
+}
+
+/**
+ * Fetches FRESH, UNCACHED admin rules & strategy configuration directly from Firestore
+ * (`app_config/global_admin_settings` and `admin_config/trading_strategy`).
+ * Falls back cleanly to SQLite mirrors only if server-side Firestore read fails (e.g. preview IAM).
+ */
+async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
+  let globalData: Record<string, any> | null = null;
+  let strategyData: Record<string, any> | null = null;
+  const fsErrors: string[] = [];
+
+  try {
+    const fsDb = getAdminFirestore();
+    const [globalSnap, stratSnap] = await Promise.all([
+      fsDb.collection(APP_CONFIG_COLLECTION).doc(GLOBAL_ADMIN_SETTINGS_DOC_ID).get(),
+      fsDb.collection(ADMIN_CONFIG_COLLECTION).doc(ADMIN_TRADING_STRATEGY_DOC_ID).get(),
+    ]);
+    if (globalSnap.exists) {
+      globalData = (globalSnap.data() || {}) as Record<string, any>;
+    }
+    if (stratSnap.exists) {
+      strategyData = (stratSnap.data() || {}) as Record<string, any>;
+    }
+  } catch (err: any) {
+    fsErrors.push(sanitizeText(err?.message || String(err), 240));
+  }
+
+  const usedFirestore = Boolean(globalData);
+
+  // Lazy fallback import avoids circular import with systemTradingConfigService
+  let sqliteCfg: Record<string, any> | null = null;
+  if (!globalData) {
+    try {
+      const mod = await import('./systemTradingConfigService');
+      sqliteCfg = mod.systemTradingConfigService.getConfig() as unknown as Record<string, any>;
+    } catch {
+      sqliteCfg = null;
+    }
+  }
+
+  const cfgSource = globalData || sqliteCfg || {};
+  const stratFallback = adminTradingStrategyStore.getStrategy();
+
+  // Check Global_Trading_Mode in SQLite as authoritative execution safety mode fallback
+  let sqliteMode: 'LIVE' | 'PAPER' = 'PAPER';
+  try {
+    const modeRow = getDb()
+      .prepare(`SELECT trading_mode FROM Global_Trading_Mode WHERE id = 'global' LIMIT 1`)
+      .get() as { trading_mode?: string } | undefined;
+    if (modeRow?.trading_mode === 'LIVE') sqliteMode = 'LIVE';
+  } catch {
+    sqliteMode = 'PAPER';
+  }
+
+  const masterAutoTrading =
+    typeof cfgSource.masterAutoTrading === 'boolean'
+      ? cfgSource.masterAutoTrading
+      : typeof cfgSource.auto_trading_enabled === 'boolean'
+      ? cfgSource.auto_trading_enabled
+      : false;
+
+  const globalTradingMode: 'LIVE' | 'PAPER' =
+    cfgSource.global_trading_mode === 'LIVE'
+      ? 'LIVE'
+      : cfgSource.global_trading_mode === 'PAPER'
+      ? 'PAPER'
+      : sqliteMode;
+
+  const tvItem = cfgSource?.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3;
+  const tradingViewRuleEnabled =
+    typeof tvItem === 'boolean' ? tvItem : isTradingViewJayGaneshRuleEnabled();
+
+  const rawCalcLots = Number(
+    strategyData?.auto_computed?.calculated_lots ?? stratFallback.auto_computed?.calculated_lots
+  );
+  const lockedLots =
+    Number.isFinite(rawCalcLots) && rawCalcLots >= 1 ? Math.floor(rawCalcLots) : 1;
+
+  const rawMaxLoss = Number(
+    cfgSource.daily_max_loss_inr ??
+      strategyData?.auto_computed?.max_daily_loss ??
+      stratFallback.auto_computed?.max_daily_loss ??
+      1500
+  );
+  const dailyMaxLossInr = Number.isFinite(rawMaxLoss) && rawMaxLoss > 0 ? rawMaxLoss : 1500;
+
+  const rawProfitTarget = Number(
+    cfgSource.daily_profit_target_inr ??
+      strategyData?.admin_inputs?.daily_profit_target ??
+      stratFallback.admin_inputs?.daily_profit_target ??
+      2000
+  );
+  const dailyProfitTargetInr =
+    Number.isFinite(rawProfitTarget) && rawProfitTarget > 0 ? rawProfitTarget : 2000;
+
+  const pauseAfterTarget = Boolean(
+    strategyData?.admin_inputs?.pause_after_target ??
+      stratFallback.admin_inputs?.pause_after_target ??
+      true
+  );
+  const pauseAfterMaxLoss = Boolean(
+    strategyData?.admin_inputs?.pause_after_max_loss ??
+      stratFallback.admin_inputs?.pause_after_max_loss ??
+      true
+  );
+
+  const rawMaxOpen = Number(
+    cfgSource.max_open_positions ?? cfgSource.max_concurrent_trades ?? 2
+  );
+  const maxOpenPositions =
+    Number.isFinite(rawMaxOpen) && rawMaxOpen >= 1 ? Math.floor(rawMaxOpen) : 2;
+
+  const trailingSlEnabled = Boolean(cfgSource.trailing_sl_enabled ?? true);
+  const monotonicTslEnforced = Boolean(
+    strategyData?.admin_inputs?.monotonic_tsl_enforced ??
+      stratFallback.admin_inputs?.monotonic_tsl_enforced ??
+      true
+  );
+
+  // Clamp LIMIT order buffer offset strictly between 0.5% and 1.0% for live BUY entries
+  const cfgChasePct = Number(cfgSource.limit_chase_max_pct);
+  const normalizedBuffer =
+    Number.isFinite(cfgChasePct) && cfgChasePct > 0 ? cfgChasePct / 100 : 0.0075;
+  const limitBufferPct = Math.min(0.01, Math.max(0.005, normalizedBuffer));
+
+  return {
+    source: usedFirestore ? 'firestore' : 'sqlite_fallback',
+    firestoreError: fsErrors.length > 0 ? fsErrors.join(' | ') : null,
+    masterAutoTrading,
+    globalTradingMode,
+    tradingViewRuleEnabled,
+    lockedLots,
+    dailyMaxLossInr,
+    dailyProfitTargetInr,
+    pauseAfterTarget,
+    pauseAfterMaxLoss,
+    maxOpenPositions,
+    trailingSlEnabled,
+    monotonicTslEnforced,
+    limitBufferPct,
+  };
+}
+
+/**
+ * Atomic idempotency guard (`symbol + exchange + action + Math.floor(ts/60000)`).
+ * Claims both Firestore `webhook_locks/{key}` (using `.create()`, rejecting ALREADY_EXISTS)
+ * and SQLite `TradingView_Webhook_Locks` (`INSERT OR IGNORE`).
+ */
+async function acquireWebhookIdempotencyLock(params: {
+  symbol: string;
+  exchange: string;
+  action: string;
+  createdAtMs: number;
+  logId: string;
+}): Promise<{ acquired: boolean; lockKey: string; duplicateReason?: string }> {
+  const minuteBucket = Math.floor(params.createdAtMs / 60000);
+  const lockKey = sanitizeDocId(
+    `${params.symbol}_${params.exchange}_${params.action}_${minuteBucket}`
+  );
+
+  ensureWebhookLogsTable();
+
+  // 1. Atomic SQLite claim (always works locally, protects concurrency inside the same instance)
+  let sqliteClaimed = false;
+  try {
+    const db = getDb();
+    const res = db
+      .prepare(
+        `INSERT OR IGNORE INTO TradingView_Webhook_Locks
+           (lock_key, symbol, exchange, action, minute_bucket, log_id, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        lockKey,
+        params.symbol,
+        params.exchange,
+        params.action,
+        minuteBucket,
+        params.logId,
+        params.createdAtMs
+      );
+    sqliteClaimed = res.changes > 0;
+    if (!sqliteClaimed) {
+      return {
+        acquired: false,
+        lockKey,
+        duplicateReason: `Duplicate signal blocked by 1-minute idempotency lock (${lockKey}).`,
+      };
+    }
+
+    // Periodically prune locks older than 24h
+    const cutoff = params.createdAtMs - 24 * 60 * 60 * 1000;
+    db.prepare(`DELETE FROM TradingView_Webhook_Locks WHERE created_at_ms < ?`).run(cutoff);
+  } catch {
+    // Proceed to Firestore lock check if SQLite write had an issue
+  }
+
+  // 2. Atomic Firestore claim (`create()` fails strictly with code 6 / ALREADY_EXISTS across instances)
+  try {
+    const fsDb = getAdminFirestore();
+    await fsDb.collection(WEBHOOK_LOCKS_COLLECTION).doc(lockKey).create({
+      lockKey,
+      symbol: params.symbol,
+      exchange: params.exchange,
+      action: params.action,
+      minuteBucket,
+      logId: params.logId,
+      createdAtMs: params.createdAtMs,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err: any) {
+    const code = err?.code;
+    const msg = String(err?.message || '');
+    const alreadyExists =
+      code === 6 ||
+      code === 'already-exists' ||
+      code === 'ALREADY_EXISTS' ||
+      /already exists/i.test(msg);
+    if (alreadyExists) {
+      return {
+        acquired: false,
+        lockKey,
+        duplicateReason: `Duplicate signal blocked by Firestore idempotency lock (${lockKey}).`,
+      };
+    }
+    // Non-duplicate Firestore errors (e.g. PERMISSION_DENIED in preview) fall back cleanly to SQLite lock
+    if (!sqliteClaimed) {
+      return {
+        acquired: false,
+        lockKey,
+        duplicateReason: `Unable to verify idempotency lock fail-closed: ${sanitizeText(msg, 160)}`,
+      };
+    }
+  }
+
+  return { acquired: true, lockKey };
+}
+
+function getTodayAdminRiskMetrics(dateStr: string): {
+  realizedDailyPnl: number;
+  openPositionsCount: number;
+} {
+  let realizedDailyPnl = 0;
+  let openPositionsCount = 0;
+
+  try {
+    const db = getDb();
+    try {
+      const sensexRow = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN net_pnl ELSE 0 END), 0) AS closed_pnl,
+             COALESCE(SUM(CASE WHEN status IN ('OPEN', 'PENDING', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt
+           FROM Sensex_Options_Trades
+           WHERE subscriber_id = 'admin' AND trade_date = ?`
+        )
+        .get(dateStr) as { closed_pnl?: number; open_cnt?: number } | undefined;
+      realizedDailyPnl += Number(sensexRow?.closed_pnl || 0);
+      openPositionsCount += Number(sensexRow?.open_cnt || 0);
+    } catch {
+      // Table may not exist yet
+    }
+
+    try {
+      const foRow = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN trade_status = 'CLOSED' THEN pnl ELSE 0 END), 0) AS closed_pnl,
+             COALESCE(SUM(CASE WHEN trade_status IN ('OPEN', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt
+           FROM Subscriber_Trade_History
+           WHERE (subscriber_id = 'admin' OR LOWER(subscriber_id) IN (SELECT LOWER(id) FROM Admin_Users WHERE is_active = 1))
+             AND trade_date = ?
+             AND is_archived_pre_reset = 0`
+        )
+        .get(dateStr) as { closed_pnl?: number; open_cnt?: number } | undefined;
+      realizedDailyPnl += Number(foRow?.closed_pnl || 0);
+      openPositionsCount += Number(foRow?.open_cnt || 0);
+    } catch {
+      // Table may not exist yet
+    }
+  } catch {
+    // Fail-safe defaults
+  }
+
+  return {
+    realizedDailyPnl: Number(realizedDailyPnl.toFixed(2)),
+    openPositionsCount,
+  };
+}
+
+interface EligibleWebhookAccount {
+  account: string; // Masked/short identifier for logs (email or "admin")
+  subscriberEmail: string | null;
+  role: 'ADMIN' | 'SUBSCRIBER';
+  ctx: AngelBrokerSessionContext;
+}
+
+function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
+  const adminEmail = String(process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com')
+    .trim()
+    .toLowerCase();
+
+  const accounts: EligibleWebhookAccount[] = [
+    {
+      account: adminEmail || 'admin',
+      subscriberEmail: null,
+      role: 'ADMIN',
+      ctx: {
+        subscriberEmail: null,
+        role: 'ADMIN',
+      },
+    },
+  ];
+
+  try {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT a.email, a.status, a.is_active, a.auto_trading_enabled, b.connection_status
+         FROM Approved_Emails a
+         INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(a.email)
+         LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(a.email) AND adm.is_active = 1
+         WHERE adm.id IS NULL
+           AND LOWER(a.email) != LOWER(?)
+           AND a.status = 'APPROVED'
+           AND COALESCE(a.is_active, 1) = 1
+           AND COALESCE(a.auto_trading_enabled, 1) = 1
+           AND b.connection_status = 'CONNECTED'`
+      )
+      .all(adminEmail) as Array<{
+      email: string;
+    }>;
+
+    const seen = new Set<string>([adminEmail]);
+    for (const r of rows) {
+      const cleanEmail = String(r.email || '').trim().toLowerCase();
+      if (!cleanEmail || seen.has(cleanEmail)) continue;
+      seen.add(cleanEmail);
+      accounts.push({
+        account: cleanEmail,
+        subscriberEmail: cleanEmail,
+        role: 'SUBSCRIBER',
+        ctx: {
+          subscriberEmail: cleanEmail,
+          role: 'SUBSCRIBER',
+        },
+      });
+    }
+  } catch (err: any) {
+    console.error(`[TV_WEBHOOK][SUBSCRIBER_QUERY_ERROR] ${err?.message || err}`);
+  }
+
+  return accounts;
+}
+
+interface ResolvedWebhookContract {
+  exchange: 'BFO' | 'MCX';
+  tradingsymbol: string;
+  symboltoken: string;
+  lotSize: number;
+  tickSize: number;
+  orderQuantityForApi: number; // Exact quantity passed to SmartAPI
+  totalUnitsDisplay: number; // e.g. 6 * 20 = 120 units or 6 * 1250 = 7500 mmBtu
+  quantityLabel: string; // e.g. "6 Lots (120 qty)"
+  limitPrice: number;
+  ltp: number | null;
+}
+
+async function resolveWebhookSmartApiContract(params: {
+  target: NormalizedWebhookTarget;
+  mappedAction: MappedWebhookDirection;
+  lockedLots: number;
+  limitBufferPct: number;
+}): Promise<{ ok: true; contract: ResolvedWebhookContract } | { ok: false; error: string }> {
+  const adminCtx: AngelBrokerSessionContext = {
+    subscriberEmail: null,
+    role: 'ADMIN',
+  };
+
+  if (params.target.route === 'SENSEX_BFO') {
+    const candidate = await sensexOptionsEngine
+      .getBestWebhookCandidate(params.mappedAction)
+      .catch(() => null);
+    if (!candidate) {
+      return {
+        ok: false,
+        error: `Symbol token lookup failed: No active BFO SENSEX ${params.mappedAction} option contract found from live chain / Scrip Master.`,
+      };
+    }
+
+    const validation = await angelBrokerService.validateSensexContractFromScripMaster({
+      tradingsymbol: candidate.tradingsymbol,
+      quantity: params.lockedLots * 20,
+      lots: params.lockedLots,
+    });
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: `BFO Scrip Master validation failed for ${candidate.tradingsymbol}: ${validation.message}`,
+      };
+    }
+
+    const lotSize = validation.lotSize > 0 ? validation.lotSize : 20;
+    const tickSize = validation.tickSize >= 0.01 ? validation.tickSize : 0.05;
+    const totalUnits = lotSize * params.lockedLots;
+    const liveLtp = await angelBrokerService
+      .fetchLiveLtp('BFO', validation.tradingsymbol, validation.symboltoken, adminCtx)
+      .catch(() => null);
+    const ltp =
+      liveLtp && Number.isFinite(liveLtp) && liveLtp > 0 ? Number(liveLtp) : null;
+    const limitPrice = ltp ? roundToTick(ltp * (1 + params.limitBufferPct), tickSize) : 0;
+
+    return {
+      ok: true,
+      contract: {
+        exchange: 'BFO',
+        tradingsymbol: validation.tradingsymbol,
+        symboltoken: validation.symboltoken,
+        lotSize,
+        tickSize,
+        orderQuantityForApi: totalUnits,
+        totalUnitsDisplay: totalUnits,
+        quantityLabel: `${params.lockedLots} Lots (${totalUnits} qty)`,
+        limitPrice,
+        ltp,
+      },
+    };
+  }
+
+  // MCX NATURALGAS / NATGASMINI dynamic resolution
+  const futContract = await angelBrokerService.resolveContractToken(
+    `${params.target.symbol} FUT`,
+    'MCX',
+    undefined,
+    adminCtx
+  );
+
+  let underlyingSpot = 0;
+  if (futContract.resolved && futContract.symboltoken) {
+    const liveFutLtp = await angelBrokerService
+      .fetchLiveLtp(
+        futContract.exchange,
+        futContract.tradingsymbol,
+        futContract.symboltoken,
+        adminCtx
+      )
+      .catch(() => null);
+    if (liveFutLtp && Number.isFinite(liveFutLtp) && liveFutLtp > 0) {
+      underlyingSpot = Number(liveFutLtp);
+    }
+  }
+
+  // Try ATM option contract first; gracefully fall back to nearest active futures contract
+  let chosen = null as typeof futContract | null;
+  if (underlyingSpot > 0) {
+    const atmStrike = calculateATMStrike(underlyingSpot, params.target.symbol);
+    const optQuery = `${params.target.symbol} ${atmStrike} ${params.mappedAction}`;
+    const optContract = await angelBrokerService
+      .resolveContractToken(optQuery, 'MCX', undefined, adminCtx)
+      .catch(() => null);
+    if (optContract && optContract.resolved && optContract.symboltoken) {
+      chosen = optContract;
+    }
+  }
+
+  if (!chosen && futContract.resolved && futContract.symboltoken) {
+    chosen = futContract;
+  }
+
+  if (!chosen || !chosen.resolved || !chosen.symboltoken) {
+    const futErr = !futContract.resolved ? futContract.error : undefined;
+    return {
+      ok: false,
+      error: `MCX Scrip Master lookup failed for ${params.target.symbol} (${params.mappedAction}): ${
+        futErr || 'No active contract token found.'
+      }`,
+    };
+  }
+
+  const scripLotSize =
+    chosen.lotsize && chosen.lotsize > 0 ? chosen.lotsize : 0;
+  const fallbackUnitsPerLot = getOptionLotSize(params.target.symbol, underlyingSpot || 250);
+  const displayLotSize = scripLotSize > 1 ? scripLotSize : fallbackUnitsPerLot || 1;
+  const totalUnitsDisplay = displayLotSize * params.lockedLots;
+  // Matches angelBrokerService.placeOrderLive MCX rule strictly:
+  // when Scrip Master lotsize > 1 use lotsize * lots, otherwise pass lots directly
+  const orderQuantityForApi =
+    scripLotSize > 1 ? scripLotSize * params.lockedLots : params.lockedLots;
+  const tickSize =
+    chosen.tickSize && chosen.tickSize >= 0.01 ? chosen.tickSize : 0.05;
+
+  const liveLtp = await angelBrokerService
+    .fetchLiveLtp('MCX', chosen.tradingsymbol, chosen.symboltoken, adminCtx)
+    .catch(() => null);
+  const ltp =
+    liveLtp && Number.isFinite(liveLtp) && liveLtp > 0
+      ? Number(liveLtp)
+      : underlyingSpot > 0 && chosen.tradingsymbol === futContract.tradingsymbol
+      ? underlyingSpot
+      : null;
+  const limitPrice = ltp ? roundToTick(ltp * (1 + params.limitBufferPct), tickSize) : 0;
+
+  return {
+    ok: true,
+    contract: {
+      exchange: 'MCX',
+      tradingsymbol: chosen.tradingsymbol,
+      symboltoken: chosen.symboltoken,
+      lotSize: displayLotSize,
+      tickSize,
+      orderQuantityForApi,
+      totalUnitsDisplay,
+      quantityLabel: `${params.lockedLots} Lots (${totalUnitsDisplay} qty)`,
+      limitPrice,
+      ltp,
+    },
+  };
+}
+
 export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookConfigState> {
   try {
     const db = getAdminFirestore();
     const globalSnap = await db
       .collection(APP_CONFIG_COLLECTION)
-      .doc('global_admin_settings')
+      .doc(GLOBAL_ADMIN_SETTINGS_DOC_ID)
       .get();
     if (globalSnap.exists) {
       const data = globalSnap.data() || {};
@@ -517,7 +1188,10 @@ export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookC
       if (typeof tvField === 'boolean') {
         cachedConfig = {
           liveExecutionEnabled: tvField,
-          updatedBy: typeof data.updatedByUid === 'string' ? data.updatedByUid : cachedConfig.updatedBy,
+          updatedBy:
+            typeof data.updatedByUid === 'string'
+              ? data.updatedByUid
+              : cachedConfig.updatedBy,
           updatedAt:
             typeof data.updatedAt === 'string'
               ? data.updatedAt
@@ -566,7 +1240,8 @@ export async function getTradingViewWebhookConfig(): Promise<TradingViewWebhookC
       ...cachedConfig,
       liveExecutionEnabled: gateVal,
       firestoreSynced: false,
-      lastFirestoreError: lastFirestoreWriteError || sanitizeText(err?.message || err, 240),
+      lastFirestoreError:
+        lastFirestoreWriteError || sanitizeText(err?.message || err, 240),
     };
   }
 }
@@ -632,9 +1307,10 @@ function upsertSqliteWebhookLog(record: TradingViewWebhookLogRecord): void {
       `INSERT INTO TradingView_Webhook_Logs (
          id, created_at_ms, timestamp_ist, timestamp_iso, raw_body, signal, message,
          action, mapped_action, symbol, exchange, strategy, status, error_reason,
-         tradingsymbol, order_id, lots, execution_mode, is_test, content_type,
-         live_execution_enabled, candle_bucket, firestore_written, firestore_error
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         tradingsymbol, order_id, lots, quantity_label, execution_mode, is_test, dry_run,
+         content_type, live_execution_enabled, candle_bucket, account_results_json,
+         firestore_written, firestore_error
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          signal = excluded.signal,
          message = excluded.message,
@@ -648,9 +1324,12 @@ function upsertSqliteWebhookLog(record: TradingViewWebhookLogRecord): void {
          tradingsymbol = excluded.tradingsymbol,
          order_id = excluded.order_id,
          lots = excluded.lots,
+         quantity_label = excluded.quantity_label,
          execution_mode = excluded.execution_mode,
          is_test = excluded.is_test,
+         dry_run = excluded.dry_run,
          live_execution_enabled = excluded.live_execution_enabled,
+         account_results_json = excluded.account_results_json,
          firestore_written = excluded.firestore_written,
          firestore_error = excluded.firestore_error`
     ).run(
@@ -671,11 +1350,14 @@ function upsertSqliteWebhookLog(record: TradingViewWebhookLogRecord): void {
       record.tradingsymbol,
       record.orderId,
       record.lots,
+      record.quantity,
       record.executionMode,
       record.isTest ? 1 : 0,
+      record.dryRun ? 1 : 0,
       record.contentType,
       record.liveExecutionEnabled ? 1 : 0,
       record.candleBucket,
+      record.accountResults ? JSON.stringify(record.accountResults) : null,
       record.firestoreWritten ? 1 : 0,
       record.firestoreError || null
     );
@@ -729,11 +1411,16 @@ async function upsertWebhookLog(
       tradingsymbol: record.tradingsymbol,
       orderId: record.orderId,
       lots: record.lots,
+      quantity: record.quantity,
       executionMode: record.executionMode,
       isTest: record.isTest,
+      dryRun: record.dryRun,
       contentType: record.contentType,
       liveExecutionEnabled: record.liveExecutionEnabled,
       candleBucket: record.candleBucket,
+      ...(record.accountResults && record.accountResults.length > 0
+        ? { accountResults: record.accountResults.slice(0, 25) }
+        : {}),
       updatedAt: FieldValue.serverTimestamp(),
     };
     if (isInitialWrite) {
@@ -760,7 +1447,10 @@ async function upsertWebhookLog(
   return finalRecord;
 }
 
-function mapDocToWebhookLog(id: string, d: Record<string, any>): TradingViewWebhookLogRecord {
+function mapDocToWebhookLog(
+  id: string,
+  d: Record<string, any>
+): TradingViewWebhookLogRecord {
   const status = (d.status || d.executionStatus || 'RECEIVED') as WebhookExecutionStatus;
   const errorReason = d.errorReason ?? d.rejectionReason ?? null;
   const message = String(d.message || d.rawMessage || '');
@@ -806,15 +1496,21 @@ function mapDocToWebhookLog(id: string, d: Record<string, any>): TradingViewWebh
     tradingsymbol: d.tradingsymbol ? String(d.tradingsymbol) : null,
     orderId: d.orderId ? String(d.orderId) : null,
     lots: typeof d.lots === 'number' && Number.isFinite(d.lots) ? d.lots : null,
+    quantity: d.quantity ? String(d.quantity) : null,
     executionMode:
-      d.executionMode === 'LIVE' || d.executionMode === 'PAPER' || d.executionMode === 'DRY_RUN'
+      d.executionMode === 'LIVE' ||
+      d.executionMode === 'PAPER' ||
+      d.executionMode === 'DRY_RUN'
         ? d.executionMode
         : null,
     isTest: Boolean(d.isTest),
+    dryRun: Boolean(d.dryRun ?? d.isTest),
     contentType: String(d.contentType || ''),
     liveExecutionEnabled: Boolean(d.liveExecutionEnabled),
     candleBucket: String(d.candleBucket || ''),
-    firestoreWritten: d.firestoreWritten !== undefined ? Boolean(d.firestoreWritten) : true,
+    accountResults: Array.isArray(d.accountResults) ? d.accountResults : undefined,
+    firestoreWritten:
+      d.firestoreWritten !== undefined ? Boolean(d.firestoreWritten) : true,
     firestoreError: d.firestoreError ? String(d.firestoreError) : null,
   };
 }
@@ -830,46 +1526,63 @@ function readRecentSqliteLogs(limit: number): TradingViewWebhookLogRecord[] {
          LIMIT ?`
       )
       .all(limit) as any[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      timestamp: String(r.timestamp_ist || ''),
-      timestampIso: String(r.timestamp_iso || ''),
-      createdAtMs: Number(r.created_at_ms || 0),
-      rawBody: String(r.raw_body || ''),
-      signal: String(r.signal || ''),
-      rawMessage: String(r.message || ''),
-      message: String(r.message || ''),
-      action: String(r.action || ''),
-      mappedAction: r.mapped_action === 'CE' || r.mapped_action === 'PE' ? r.mapped_action : null,
-      symbol: String(r.symbol || ''),
-      exchange: String(r.exchange || ''),
-      strategy: String(r.strategy || 'Jay-Ganesh V3'),
-      status: (r.status || 'RECEIVED') as WebhookExecutionStatus,
-      executionStatus: (r.status || 'RECEIVED') as WebhookExecutionStatus,
-      errorReason: r.error_reason ? String(r.error_reason) : null,
-      rejectionReason: r.error_reason ? String(r.error_reason) : null,
-      tradingsymbol: r.tradingsymbol ? String(r.tradingsymbol) : null,
-      orderId: r.order_id ? String(r.order_id) : null,
-      lots: typeof r.lots === 'number' ? r.lots : null,
-      executionMode:
-        r.execution_mode === 'LIVE' ||
-        r.execution_mode === 'PAPER' ||
-        r.execution_mode === 'DRY_RUN'
-          ? r.execution_mode
-          : null,
-      isTest: Boolean(r.is_test),
-      contentType: String(r.content_type || ''),
-      liveExecutionEnabled: Boolean(r.live_execution_enabled),
-      candleBucket: String(r.candle_bucket || ''),
-      firestoreWritten: Boolean(r.firestore_written),
-      firestoreError: r.firestore_error ? String(r.firestore_error) : null,
-    }));
+    return rows.map((r) => {
+      let accountResults: WebhookAccountExecutionResult[] | undefined;
+      if (r.account_results_json) {
+        try {
+          const parsed = JSON.parse(r.account_results_json);
+          if (Array.isArray(parsed)) accountResults = parsed;
+        } catch {
+          accountResults = undefined;
+        }
+      }
+      return {
+        id: String(r.id),
+        timestamp: String(r.timestamp_ist || ''),
+        timestampIso: String(r.timestamp_iso || ''),
+        createdAtMs: Number(r.created_at_ms || 0),
+        rawBody: String(r.raw_body || ''),
+        signal: String(r.signal || ''),
+        rawMessage: String(r.message || ''),
+        message: String(r.message || ''),
+        action: String(r.action || ''),
+        mappedAction:
+          r.mapped_action === 'CE' || r.mapped_action === 'PE' ? r.mapped_action : null,
+        symbol: String(r.symbol || ''),
+        exchange: String(r.exchange || ''),
+        strategy: String(r.strategy || 'Jay-Ganesh V3'),
+        status: (r.status || 'RECEIVED') as WebhookExecutionStatus,
+        executionStatus: (r.status || 'RECEIVED') as WebhookExecutionStatus,
+        errorReason: r.error_reason ? String(r.error_reason) : null,
+        rejectionReason: r.error_reason ? String(r.error_reason) : null,
+        tradingsymbol: r.tradingsymbol ? String(r.tradingsymbol) : null,
+        orderId: r.order_id ? String(r.order_id) : null,
+        lots: typeof r.lots === 'number' ? r.lots : null,
+        quantity: r.quantity_label ? String(r.quantity_label) : null,
+        executionMode:
+          r.execution_mode === 'LIVE' ||
+          r.execution_mode === 'PAPER' ||
+          r.execution_mode === 'DRY_RUN'
+            ? r.execution_mode
+            : null,
+        isTest: Boolean(r.is_test),
+        dryRun: Boolean(r.dry_run || r.is_test),
+        contentType: String(r.content_type || ''),
+        liveExecutionEnabled: Boolean(r.live_execution_enabled),
+        candleBucket: String(r.candle_bucket || ''),
+        accountResults,
+        firestoreWritten: Boolean(r.firestore_written),
+        firestoreError: r.firestore_error ? String(r.firestore_error) : null,
+      };
+    });
   } catch {
     return [];
   }
 }
 
-export async function getRecentWebhookLogs(limit = 15): Promise<TradingViewWebhookLogRecord[]> {
+export async function getRecentWebhookLogs(
+  limit = 15
+): Promise<TradingViewWebhookLogRecord[]> {
   const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
   const byId = new Map<string, TradingViewWebhookLogRecord>();
 
@@ -901,49 +1614,20 @@ export async function getRecentWebhookLogs(limit = 15): Promise<TradingViewWebho
     .slice(0, safeLimit);
 }
 
-function getDefaultAdminActor(): SensexActorContext {
-  const adminEmail = String(process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com')
-    .trim()
-    .toLowerCase();
-  return {
-    subscriberId: 'admin',
-    email: adminEmail,
-    fullName: 'Administrator',
-    role: 'ADMIN',
-  };
-}
-
-function isRuleOrSessionSkipError(err: any): boolean {
-  const code = String(err?.errorCode || '').toUpperCase();
-  const msg = String(err?.message || '').toUpperCase();
-  return (
-    code.includes('WINDOW_CLOSED') ||
-    code.includes('SQUARE_OFF') ||
-    code.includes('DUPLICATE') ||
-    code.includes('COOLDOWN') ||
-    code.includes('LOCKED') ||
-    code.includes('DISABLED') ||
-    code.includes('MAX_ACTIVE_TRADES') ||
-    code.includes('DRAWDOWN_TRADE_LIMIT') ||
-    code.includes('PROFIT_TARGET_ACHIEVED') ||
-    msg.includes('SKIPPED_') ||
-    msg.includes('OUTSIDE SENSEX') ||
-    msg.includes('MARKET IS CLOSED') ||
-    msg.includes('WINDOW IS 5:00 PM') ||
-    msg.includes('DUPLICATE') ||
-    msg.includes('COOLDOWN') ||
-    msg.includes('DISABLED IN SETTINGS')
-  );
-}
-
 /**
- * Full TradingView Webhook Pipeline:
+ * Full Live TradingView Webhook Pipeline:
  * 1. Parse raw body safely (text/plain or application/json, Unicode/Hindi supported).
- * 2. Log EVERY incoming hit to Firestore `webhook_logs` BEFORE secret validation, rules, or broker calls.
- * 3. Validate trimmed `secret` against `TV_WEBHOOK_SECRET` (log `REJECTED_SECRET` on failure).
- * 4. Support harmless `test: true` dry-run verification (`TEST_OK`).
- * 5. Route valid `BUY_CE` / `BUY_PE` for `SENSEX` (BFO) and `NATURALGAS1!` (MCX) with locked strategy lots (e.g. 6 lots)
- *    and save exact `ORDER_PLACED` / `SKIPPED_RULE` / `ORDER_FAILED` + `errorReason` to `webhook_logs`.
+ * 2. Log incoming POST hit immediately to Firestore `webhook_logs` (before auth/rules).
+ * 3. Authenticate `secret` against `TV_WEBHOOK_SECRET` (timing-safe; 401 + `REJECTED_AUTH` on fail).
+ * 4. Separate Dry-Run (`dryRun: true`, `test: true`, or `action: "TEST"`) → `TEST_OK` (no order).
+ * 5. Sequential Fail-Closed Gate Checks on FRESH uncached Firestore state:
+ *    - Gate 1: Master Switch (`BLOCKED_ADMIN_OFF`)
+ *    - Gate 2: Market Hours (`BLOCKED_MARKET_CLOSED` — BFO 09:15–15:30 IST, MCX 09:00–23:30 IST)
+ *    - Gate 3: 1-Minute Atomic Idempotency Lock (`BLOCKED_DUPLICATE`)
+ *    - Gate 4: Active Independent Rules & Risk Limits (`BLOCKED_RULE_<NAME>`)
+ * 6. Dynamic Scrip Master Contract & Lot Resolution (`BFO` / `MCX`, `LIMIT` with 0.5–1% buffer).
+ * 7. Multi-Account Subscriber Fan-Out with per-account `try/catch` isolation & static IP routing.
+ * 8. Write final result (`ORDER_PLACED` / `ORDER_FAILED` / `BLOCKED_*`) back to `webhook_logs`.
  */
 export async function handleIncomingTradingViewWebhook(params: {
   rawInput: unknown;
@@ -959,8 +1643,11 @@ export async function handleIncomingTradingViewWebhook(params: {
     mappedAction: MappedWebhookDirection | null;
     status: WebhookExecutionStatus;
     executionStatus: WebhookExecutionStatus;
+    orderId: string | null;
+    quantity: string | null;
     errorReason: string | null;
     rejectionReason: string | null;
+    accountResults?: WebhookAccountExecutionResult[];
     firestoreWritten: boolean;
     firestoreError: string | null;
     log: TradingViewWebhookLogRecord;
@@ -970,32 +1657,46 @@ export async function handleIncomingTradingViewWebhook(params: {
   const createdAtMs = now.getTime();
   const timestamp = formatISTTimestamp(now);
   const timestampIso = now.toISOString();
-  const candleBucket = getISTCandleBucket5m(now);
+  const istParts = getISTParts(now);
+  const candleBucket = istParts.candleBucket5m;
   const logId = `tv_${createdAtMs}_${crypto.randomBytes(4).toString('hex')}`;
   const contentType = sanitizeText(params.contentType || 'unknown', 80);
 
   const parsed = parseTradingViewWebhookRawBody(params.rawInput);
   const payload = parsed.payload;
 
-  const isTest =
+  const action = sanitizeText(payload?.action, 40).toUpperCase();
+  const isDryRunFlag =
+    payload?.dryRun === true ||
+    String(payload?.dryRun ?? '')
+      .trim()
+      .toLowerCase() === 'true';
+  const isTestFlag =
     payload?.test === true ||
     String(payload?.test ?? '')
       .trim()
       .toLowerCase() === 'true';
+  const isDryRun = isDryRunFlag || isTestFlag || action === 'TEST';
+
   const rawMessage = sanitizeText(payload?.message, 280);
-  const action = sanitizeText(payload?.action, 40).toUpperCase();
   const rawSymbolInput = sanitizeText(payload?.symbol || '', 48).toUpperCase();
   const rawExchangeInput = sanitizeText(payload?.exchange || '', 24).toUpperCase();
-  const strategy = sanitizeText(payload?.strategy || 'Jay-Ganesh V3', 64) || 'Jay-Ganesh V3';
+  const strategy =
+    sanitizeText(payload?.strategy || 'Jay-Ganesh V3', 64) || 'Jay-Ganesh V3';
 
   const normalizedTarget = normalizeWebhookInstrument(
     rawSymbolInput || 'SENSEX',
     rawExchangeInput || (rawSymbolInput.includes('NATURALGAS') ? 'MCX' : 'BFO')
   );
-  const mappedAction = mapTradingViewSignalDirection(action, rawMessage || parsed.redactedRawBody);
-  const signalLabel = `${action || (mappedAction ? `BUY_${mappedAction}` : 'ALERT')} · ${normalizedTarget.symbol} (${normalizedTarget.exchange})`;
+  const mappedAction = mapTradingViewSignalDirection(
+    action,
+    rawMessage || parsed.redactedRawBody
+  );
+  const signalLabel = `${
+    action || (mappedAction ? `BUY_${mappedAction}` : 'ALERT')
+  } · ${normalizedTarget.symbol} (${normalizedTarget.exchange})`;
 
-  // STEP 0: Log EVERY incoming POST hit to Firestore `webhook_logs` BEFORE secret validation, rules, or broker calls
+  // STEP 0: Log EVERY incoming POST hit to `webhook_logs` BEFORE auth, rules, or broker calls
   let currentLog = await upsertWebhookLog(
     {
       id: logId,
@@ -1018,8 +1719,10 @@ export async function handleIncomingTradingViewWebhook(params: {
       tradingsymbol: null,
       orderId: null,
       lots: null,
-      executionMode: isTest ? 'DRY_RUN' : null,
-      isTest,
+      quantity: null,
+      executionMode: isDryRun ? 'DRY_RUN' : null,
+      isTest: isDryRun,
+      dryRun: isDryRun,
       contentType,
       liveExecutionEnabled: isTradingViewJayGaneshRuleEnabled(),
       candleBucket,
@@ -1062,8 +1765,11 @@ export async function handleIncomingTradingViewWebhook(params: {
         mappedAction: currentLog.mappedAction,
         status: currentLog.status,
         executionStatus: currentLog.executionStatus,
+        orderId: currentLog.orderId,
+        quantity: currentLog.quantity,
         errorReason: currentLog.errorReason,
         rejectionReason: currentLog.rejectionReason,
+        ...(currentLog.accountResults ? { accountResults: currentLog.accountResults } : {}),
         firestoreWritten: Boolean(currentLog.firestoreWritten),
         firestoreError: currentLog.firestoreError || null,
         log: currentLog,
@@ -1071,7 +1777,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     };
   };
 
-  // STEP 1: Secret Validation (still logged as REJECTED_SECRET on failure!)
+  // STEP 1: Secret Authentication (`REJECTED_AUTH`, HTTP 401 / 503 if unset)
   const providedSecret =
     (payload?.secret !== undefined && String(payload.secret).trim() !== ''
       ? payload.secret
@@ -1086,233 +1792,314 @@ export async function handleIncomingTradingViewWebhook(params: {
       authCheck.statusCode,
       false,
       {
-        status: 'REJECTED_SECRET',
-        errorReason: authCheck.error || 'Webhook secret validation failed.',
+        status: 'REJECTED_AUTH',
+        errorReason: authCheck.error || 'Unauthorized: Webhook secret validation failed.',
       },
       authCheck.errorCode
     );
   }
 
-  // STEP 2: Harmless Dry-Run Test Webhook (`test: true`)
-  const config = await getTradingViewWebhookConfig();
-  const lockedLots = adminTradingStrategyStore.getCalculatedLots();
-  if (isTest) {
+  // STEP 2: Dry-Run Separation (`dryRun: true`, `test: true`, or `action: "TEST"`)
+  const gateState = await fetchFreshWebhookGateState();
+  if (isDryRun) {
     return finalize(200, true, {
       status: 'TEST_OK',
       executionMode: 'DRY_RUN',
-      lots: lockedLots,
-      liveExecutionEnabled: config.liveExecutionEnabled,
-      errorReason: `Dry-run test webhook verified (${normalizedTarget.symbol} ${normalizedTarget.exchange} · locked ${lockedLots} lots · no broker order placed).`,
+      lots: gateState.lockedLots,
+      quantity: `${gateState.lockedLots} Lots (dry-run)`,
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      errorReason: `Dry-run verified (${normalizedTarget.symbol} ${normalizedTarget.exchange} · locked ${gateState.lockedLots} lots · no broker order placed).`,
     });
   }
 
-  // STEP 3: Unmapped signal check
+  // Validate action mapping & target instrument before claiming idempotency lock
   if (!mappedAction) {
-    return finalize(202, true, {
-      status: 'SKIPPED_RULE',
-      liveExecutionEnabled: config.liveExecutionEnabled,
+    return finalize(202, false, {
+      status: 'BLOCKED_RULE_UNMAPPED_SIGNAL',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
         'Alert did not match BUY_CE / "खरीद लो" / "Buy Alert" or BUY_PE / "बेच दो" / "Sell Alert".',
     });
   }
 
-  // STEP 4: Supported instrument check — SENSEX (BFO) and NATURALGAS1! (MCX)
   if (!normalizedTarget.supported) {
     return finalize(200, false, {
-      status: 'SKIPPED_RULE',
-      liveExecutionEnabled: config.liveExecutionEnabled,
+      status: 'BLOCKED_RULE_UNSUPPORTED_SYMBOL',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
         normalizedTarget.reason ||
         `Unsupported webhook target (${normalizedTarget.exchange}:${normalizedTarget.rawSymbol}).`,
     });
   }
 
-  // STEP 5: Duplicate-Signal Guard (same 5-minute IST candle OR open directional position)
-  const adminActor = getDefaultAdminActor();
-  const candleKey = `${normalizedTarget.symbol}|${mappedAction}|${candleBucket}`;
-  if (recentCandleSignals.has(candleKey)) {
-    return finalize(200, true, {
-      status: 'SKIPPED_RULE',
-      liveExecutionEnabled: config.liveExecutionEnabled,
-      errorReason: `Duplicate ${mappedAction} signal for ${normalizedTarget.symbol} ignored within the same 5-minute candle (${candleBucket} IST).`,
+  // STEP 3 — GATE 1: Master Switch (`masterAutoTrading === true`)
+  if (!gateState.masterAutoTrading) {
+    return finalize(200, false, {
+      status: 'BLOCKED_ADMIN_OFF',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      lots: gateState.lockedLots,
+      errorReason:
+        'Master Auto-Trading switch is OFF in Admin Settings (`masterAutoTrading !== true`). Order aborted fail-closed.',
+    });
+  }
+
+  // STEP 4 — GATE 2: Market Hours (IST Mon–Fri: BFO 09:15–15:30, MCX 09:00–23:30)
+  const marketStatus = isExchangeMarketOpenIST(normalizedTarget.exchange, now);
+  if (!marketStatus.open) {
+    return finalize(200, false, {
+      status: 'BLOCKED_MARKET_CLOSED',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      lots: gateState.lockedLots,
+      errorReason: marketStatus.reason,
+    });
+  }
+
+  // STEP 5 — GATE 3: Atomic 1-Minute Idempotency / Duplicate Guard (`webhook_locks/{key}`)
+  const lockCheck = await acquireWebhookIdempotencyLock({
+    symbol: normalizedTarget.symbol,
+    exchange: normalizedTarget.exchange,
+    action: `BUY_${mappedAction}`,
+    createdAtMs,
+    logId,
+  });
+  if (!lockCheck.acquired) {
+    return finalize(200, false, {
+      status: 'BLOCKED_DUPLICATE',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      lots: gateState.lockedLots,
+      errorReason:
+        lockCheck.duplicateReason ||
+        `Duplicate signal ignored within 1-minute window (${lockCheck.lockKey}).`,
+    });
+  }
+
+  // STEP 6 — GATE 4: Independent Active Rules & Risk Limits (from fresh Firestore state)
+  if (!gateState.tradingViewRuleEnabled) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_TRADINGVIEW_OFF',
+      liveExecutionEnabled: false,
+      lots: gateState.lockedLots,
+      errorReason:
+        'TradingView Webhook rule (`tradingview_jay_ganesh_v3`) is OFF (Log-Only Mode). Enable it in Settings Console to place live orders.',
+    });
+  }
+
+  if (gateState.globalTradingMode !== 'LIVE') {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_PAPER_MODE',
+      executionMode: 'PAPER',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason:
+        'Master Trading Mode is set to PAPER. Real Angel One SmartAPI orders are strictly blocked until switched to LIVE.',
+    });
+  }
+
+  const riskMetrics = getTodayAdminRiskMetrics(istParts.dateStr);
+  if (
+    gateState.pauseAfterMaxLoss &&
+    riskMetrics.realizedDailyPnl <= -Math.abs(gateState.dailyMaxLossInr)
+  ) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_DAILY_LOSS_LIMIT',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: `Daily loss circuit breaker reached (₹${riskMetrics.realizedDailyPnl} <= -₹${gateState.dailyMaxLossInr}).`,
     });
   }
 
   if (
-    normalizedTarget.route === 'SENSEX_BFO' &&
-    sensexOptionsEngine.hasOpenDirectionalPosition(mappedAction, adminActor.subscriberId)
+    gateState.pauseAfterTarget &&
+    riskMetrics.realizedDailyPnl >= gateState.dailyProfitTargetInr
   ) {
-    return finalize(200, true, {
-      status: 'SKIPPED_RULE',
-      liveExecutionEnabled: config.liveExecutionEnabled,
-      errorReason: `Open ${mappedAction} SENSEX position already active. Duplicate directional entry blocked.`,
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_PROFIT_TARGET_LOCKED',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: `Daily profit target achieved (₹${riskMetrics.realizedDailyPnl} >= ₹${gateState.dailyProfitTargetInr}). New entries locked.`,
     });
   }
 
-  // Record candle bucket guard before executing to prevent concurrent duplicate fires
-  recentCandleSignals.set(candleKey, createdAtMs);
-  if (recentCandleSignals.size > 100) {
-    const cutoff = createdAtMs - 30 * 60 * 1000;
-    for (const [k, ts] of recentCandleSignals.entries()) {
-      if (ts < cutoff) recentCandleSignals.delete(k);
-    }
+  if (riskMetrics.openPositionsCount >= gateState.maxOpenPositions) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_MAX_OPEN_POSITIONS',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: `Max open positions limit reached (${riskMetrics.openPositionsCount}/${gateState.maxOpenPositions}).`,
+    });
   }
 
-  // STEP 6: Independent Rule Toggle / Safe Log-Only Mode
-  const webhookRuleActive =
-    Boolean(config.liveExecutionEnabled) || isTradingViewJayGaneshRuleEnabled();
-  if (!webhookRuleActive) {
-    const candidate =
-      normalizedTarget.route === 'SENSEX_BFO'
-        ? await sensexOptionsEngine.getBestWebhookCandidate(mappedAction).catch(() => null)
-        : null;
-    return finalize(200, true, {
-      status: 'SKIPPED_RULE',
-      liveExecutionEnabled: false,
-      lots: lockedLots,
-      tradingsymbol: candidate?.tradingsymbol || null,
+  if (gateState.monotonicTslEnforced && !gateState.trailingSlEnabled) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_TSL_CONFIG',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
       errorReason:
-        'Live Webhook Execution is OFF (Log-Only Mode). Enable the toggle in Settings Console to execute orders.',
+        'Monotonic Trailing Stop-Loss is required by strategy rules, but Trailing SL is disabled in Global Settings.',
     });
   }
 
-  // STEP 7A: Execute BSE SENSEX (BFO) via existing Angel One SmartAPI SENSEX pipeline
-  if (normalizedTarget.route === 'SENSEX_BFO') {
+  // STEP 7: Resolve Dynamic Angel One SmartAPI Contract, Quantity & Protective LIMIT Price
+  let resolvedContract: ResolvedWebhookContract;
+  try {
+    const resolution = await resolveWebhookSmartApiContract({
+      target: normalizedTarget,
+      mappedAction,
+      lockedLots: gateState.lockedLots,
+      limitBufferPct: gateState.limitBufferPct,
+    });
+    if (!resolution.ok) {
+      return finalize(200, false, {
+        status: 'ORDER_FAILED',
+        executionMode: 'LIVE',
+        liveExecutionEnabled: true,
+        lots: gateState.lockedLots,
+        errorReason: resolution.error,
+      });
+    }
+    resolvedContract = resolution.contract;
+  } catch (err: any) {
+    return finalize(200, false, {
+      status: 'ORDER_FAILED',
+      executionMode: 'LIVE',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: sanitizeText(
+        err?.message || 'Failed to resolve Angel One SmartAPI contract token.',
+        320
+      ),
+    });
+  }
+
+  // STEP 8: Multi-Account Subscriber Fan-Out (isolated per-account try/catch; preserves proxy/static IP routing)
+  const eligibleAccounts = getEligibleExecutionAccounts();
+  const accountResults: WebhookAccountExecutionResult[] = [];
+  const placedOrderIds: string[] = [];
+
+  for (const acct of eligibleAccounts) {
     try {
-      const candidate = await sensexOptionsEngine.getBestWebhookCandidate(mappedAction);
-      if (!candidate) {
-        return finalize(200, false, {
+      // Ensure subscriber SmartAPI JWT session is live before ordering (preserves static IP / proxy)
+      if (
+        acct.role === 'SUBSCRIBER' &&
+        acct.subscriberEmail &&
+        !angelBrokerService.hasVerifiedSubscriberSession(acct.subscriberEmail)
+      ) {
+        await angelBrokerService.ensureSubscriberSessionLive(acct.subscriberEmail).catch(() => false);
+      }
+
+      const orderRes = await angelBrokerService.placeOrderLive(
+        {
+          symbol: resolvedContract.tradingsymbol,
+          symboltoken: resolvedContract.symboltoken,
+          side: 'BUY',
+          quantity: resolvedContract.orderQuantityForApi,
+          lots: gateState.lockedLots,
+          exchange: resolvedContract.exchange,
+          variety: 'NORMAL',
+          producttype: 'INTRADAY',
+          duration: 'DAY',
+          ordertype: resolvedContract.limitPrice > 0 ? 'LIMIT' : 'MARKET',
+          price: resolvedContract.limitPrice > 0 ? resolvedContract.limitPrice : undefined,
+          orderPurpose: 'ENTRY',
+        },
+        acct.ctx
+      );
+
+      if (orderRes.success && orderRes.orderId) {
+        placedOrderIds.push(orderRes.orderId);
+        accountResults.push({
+          account: acct.account,
+          role: acct.role,
+          status: 'ORDER_PLACED',
+          orderId: orderRes.orderId,
+          tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+          quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
+          errorCode: null,
+          message: null,
+        });
+      } else {
+        accountResults.push({
+          account: acct.account,
+          role: acct.role,
           status: 'ORDER_FAILED',
-          liveExecutionEnabled: true,
-          lots: lockedLots,
-          errorReason: `Symbol token lookup failed: No qualified BFO SENSEX ${mappedAction} option contract available from live chain / Angel One Scrip Master.`,
+          orderId: null,
+          tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+          quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
+          errorCode: orderRes.errorCode || 'BROKER_REJECTED',
+          message: sanitizeText(
+            orderRes.message || 'Angel One SmartAPI rejected the order.',
+            200
+          ),
         });
       }
-
-      const trade = await sensexOptionsEngine.executeSignal(adminActor, {
-        signalId: candidate.signalId,
-        tradingsymbol: candidate.tradingsymbol,
-        lots: lockedLots,
-        source: 'TRADINGVIEW_WEBHOOK',
-      });
-
-      const isPaper = trade.orderStatus === 'PAPER_FILLED';
-      const isRejected = trade.status === 'REJECTED';
-
-      return finalize(200, !isRejected, {
-        status: isRejected ? 'ORDER_FAILED' : 'ORDER_PLACED',
-        executionMode: isPaper ? 'PAPER' : 'LIVE',
-        liveExecutionEnabled: true,
-        lots: trade.lots || lockedLots,
-        tradingsymbol: trade.tradingsymbol,
-        orderId: trade.brokerOrderId || trade.id || null,
-        errorReason: isRejected
-          ? sanitizeText(trade.notes || 'Angel One SmartAPI rejected BFO SENSEX order.', 320)
-          : isPaper
-          ? `PAPER_FILLED · ${trade.lots || lockedLots} lot(s) · ${trade.tradingsymbol}`
-          : null,
-      });
     } catch (err: any) {
-      const reason = sanitizeText(
-        err?.message || 'Blocked by SENSEX risk or Angel One broker safeguard.',
-        320
-      );
-      return finalize(200, false, {
-        status: isRuleOrSessionSkipError(err) ? 'SKIPPED_RULE' : 'ORDER_FAILED',
-        liveExecutionEnabled: true,
-        lots: lockedLots,
-        errorReason: reason,
+      accountResults.push({
+        account: acct.account,
+        role: acct.role,
+        status: 'ORDER_FAILED',
+        orderId: null,
+        tradingsymbol: resolvedContract.tradingsymbol,
+        quantity: resolvedContract.totalUnitsDisplay,
+        errorCode: 'EXECUTION_EXCEPTION',
+        message: sanitizeText(err?.message || 'Unexpected SmartAPI execution error.', 200),
       });
     }
   }
 
-  // STEP 7B: Execute MCX NATURALGAS1! / NATURALGAS via Angel One SmartAPI F&O Commodity pipeline
-  try {
-    const brokerCtx: AngelBrokerSessionContext = {
-      subscriberEmail: null,
-      role: 'ADMIN',
-    };
+  const successCount = placedOrderIds.length;
+  const failedResults = accountResults.filter((r) => r.status === 'ORDER_FAILED');
+  const combinedOrderId =
+    placedOrderIds.length > 0 ? placedOrderIds.slice(0, 3).join(', ') : null;
 
-    // Resolve live MCX futures LTP for accurate ATM strike selection
-    let underlyingSpot = 0;
-    try {
-      const futContract = await angelBrokerService.resolveContractToken(
-        `${normalizedTarget.symbol} FUT`,
-        'MCX',
-        undefined,
-        brokerCtx
-      );
-      if (futContract.resolved && futContract.symboltoken) {
-        const liveFutLtp = await angelBrokerService.fetchLiveLtp(
-          futContract.exchange,
-          futContract.tradingsymbol,
-          futContract.symboltoken,
-          brokerCtx
-        );
-        if (liveFutLtp && Number.isFinite(liveFutLtp) && liveFutLtp > 0) {
-          underlyingSpot = liveFutLtp;
-        }
-      }
-    } catch {
-      // Fallback handled below
-    }
+  const limitNote =
+    resolvedContract.limitPrice > 0
+      ? `LIMIT ₹${resolvedContract.limitPrice.toFixed(2)}`
+      : 'MARKET fallback';
 
-    const atmStrike =
-      underlyingSpot > 0 ? calculateATMStrike(underlyingSpot, normalizedTarget.symbol) : undefined;
-    const targetOptionSymbol = atmStrike
-      ? `${normalizedTarget.symbol} ${atmStrike} ${mappedAction}`
-      : undefined;
+  if (successCount > 0) {
+    const partialNote =
+      failedResults.length > 0
+        ? `Partial: ${successCount}/${accountResults.length} placed (${limitNote}). Failures: ${failedResults
+            .map((f) => `${f.account}: ${f.errorCode || 'ERR'} ${f.message || ''}`.trim())
+            .join(' | ')}`
+        : `${successCount}/${accountResults.length} placed · ${limitNote} · ${resolvedContract.quantityLabel}`;
 
-    const foExec = await foTradingEngine.executeSignalForAccount({
-      subscriberId: adminActor.subscriberId,
-      subscriberEmail: adminActor.email,
-      subscriberName: adminActor.fullName,
-      signal: {
-        symbol: normalizedTarget.symbol,
-        optionType: mappedAction,
-        exchange: 'MCX',
-        optionSymbol: targetOptionSymbol,
-        strikePrice: atmStrike,
-        underlyingSpot: underlyingSpot > 0 ? underlyingSpot : undefined,
-        lotSize: getOptionLotSize(normalizedTarget.symbol, underlyingSpot || 250),
-        isValidSignal: true,
-        signalId: `tv-mcx-${normalizedTarget.symbol}-${mappedAction}-${candleBucket}`,
-      },
-      requestedLots: lockedLots,
-      bypassValidSignalCheck: true,
-      source: 'TRADINGVIEW_WEBHOOK',
-    });
-
-    const isPaper = foExec.trade.executionMode === 'PAPER_TRADING';
-    const executedLots = Number((foExec.trade.metadata as any)?.lots) || lockedLots;
-    const executedSymbol =
-      String((foExec.trade.metadata as any)?.brokerTradingSymbol || '').trim() ||
-      foExec.trade.optionSymbol ||
-      targetOptionSymbol ||
-      normalizedTarget.symbol;
     return finalize(200, true, {
       status: 'ORDER_PLACED',
-      executionMode: isPaper ? 'PAPER' : 'LIVE',
+      executionMode: 'LIVE',
       liveExecutionEnabled: true,
-      lots: executedLots,
-      tradingsymbol: executedSymbol,
-      orderId: foExec.trade.brokerOrderId || foExec.trade.id || null,
-      errorReason: isPaper
-        ? `PAPER_FILLED · ${executedLots} lot(s) · ${executedSymbol}`
-        : null,
-    });
-  } catch (err: any) {
-    const reason = sanitizeText(
-      err?.message || 'Blocked by MCX risk or Angel One SmartAPI safeguard.',
-      320
-    );
-    return finalize(200, false, {
-      status: isRuleOrSessionSkipError(err) ? 'SKIPPED_RULE' : 'ORDER_FAILED',
-      liveExecutionEnabled: true,
-      lots: lockedLots,
-      errorReason: reason,
+      lots: gateState.lockedLots,
+      quantity: resolvedContract.quantityLabel,
+      tradingsymbol: resolvedContract.tradingsymbol,
+      orderId: combinedOrderId,
+      accountResults,
+      errorReason: sanitizeText(partialNote, 350),
     });
   }
+
+  const combinedErr =
+    failedResults.length > 0
+      ? failedResults
+          .map(
+            (f) =>
+              `${f.role === 'ADMIN' ? 'ADMIN' : f.account}: [${f.errorCode || 'ERR'}] ${
+                f.message || 'Rejected'
+              }`
+          )
+          .join(' | ')
+      : 'No eligible Angel One SmartAPI accounts available for live execution.';
+
+  return finalize(200, false, {
+    status: 'ORDER_FAILED',
+    executionMode: 'LIVE',
+    liveExecutionEnabled: true,
+    lots: gateState.lockedLots,
+    quantity: resolvedContract.quantityLabel,
+    tradingsymbol: resolvedContract.tradingsymbol,
+    orderId: null,
+    accountResults,
+    errorReason: sanitizeText(combinedErr, 350),
+  });
 }
 
 /**

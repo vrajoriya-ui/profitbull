@@ -400,20 +400,22 @@
         "strategy": { "type": "string", "maxLength": 64 },
         "status": {
           "type": "string",
-          "enum": ["RECEIVED", "REJECTED_SECRET", "SKIPPED_RULE", "ORDER_PLACED", "ORDER_FAILED", "TEST_OK", "LOG_ONLY", "EXECUTED", "PAPER_FILLED", "BLOCKED_DUPLICATE_CANDLE", "BLOCKED_POSITION_OPEN", "BLOCKED_RISK", "IGNORED_UNMAPPED", "ERROR"],
-          "maxLength": 40
+          "maxLength": 64
         },
-        "executionStatus": { "type": "string", "maxLength": 40 },
+        "executionStatus": { "type": "string", "maxLength": 64 },
         "errorReason": { "type": "string", "maxLength": 360 },
         "rejectionReason": { "type": "string", "maxLength": 360 },
         "tradingsymbol": { "type": "string", "maxLength": 64 },
-        "orderId": { "type": "string", "maxLength": 80 },
+        "orderId": { "type": "string", "maxLength": 160 },
         "lots": { "type": "number" },
+        "quantity": { "type": "string", "maxLength": 64 },
         "executionMode": { "type": "string", "enum": ["LIVE", "PAPER", "DRY_RUN"], "maxLength": 16 },
         "isTest": { "type": "boolean" },
+        "dryRun": { "type": "boolean" },
         "contentType": { "type": "string", "maxLength": 80 },
         "liveExecutionEnabled": { "type": "boolean" },
         "candleBucket": { "type": "string", "maxLength": 40 },
+        "accountResults": { "type": "array", "maxItems": 25 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -425,6 +427,22 @@
         "signal",
         "status"
       ]
+    },
+    "WebhookLock": {
+      "title": "TradingView Webhook Idempotency Lock",
+      "description": "Server-only 1-minute atomic duplicate-signal lock keyed by symbol, exchange, action, and minute bucket.",
+      "type": "object",
+      "properties": {
+        "lockKey": { "type": "string", "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "maxLength": 48 },
+        "exchange": { "type": "string", "maxLength": 24 },
+        "action": { "type": "string", "maxLength": 40 },
+        "minuteBucket": { "type": "number" },
+        "logId": { "type": "string", "maxLength": 128 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockKey", "symbol", "exchange", "action", "minuteBucket", "createdAtMs"]
     }
   },
   "firestore": {
@@ -463,6 +481,10 @@
     "/webhook_logs/{logId}": {
       "schema": { "$ref": "#/entities/WebhookLog" },
       "description": "Real-time audit log of every incoming TradingView webhook alert (server Admin SDK writes only; Admin read-only)."
+    },
+    "/webhook_locks/{lockId}": {
+      "schema": { "$ref": "#/entities/WebhookLock" },
+      "description": "Server-only 1-minute atomic idempotency locks for incoming live TradingView webhooks (no client access)."
     }
   }
 }
