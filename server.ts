@@ -58,9 +58,9 @@ import {
   TRADINGVIEW_CHART_URL,
   getRecentWebhookLogs,
   getTradingViewWebhookConfig,
-  processTradingViewWebhookAlert,
+  handleIncomingTradingViewWebhook,
+  resolveConfiguredTradingViewSecret,
   setTradingViewLiveExecution,
-  verifyTradingViewSecret,
 } from './server/tradingViewWebhookService.ts';
 import type { Request, Response, NextFunction } from 'express';
 
@@ -192,7 +192,21 @@ async function startServer() {
     res.setHeader('Expires', '0');
     next();
   });
-  app.use(express.json({ limit: '2mb' }));
+  // Capture TradingView webhook body as raw UTF-8 text BEFORE express.json() so
+  // Content-Type: text/plain, Unicode/Hindi messages, trailing commas, and minor whitespace
+  // never trigger an unlogged Express 400 or empty req.body.
+  app.use(
+    ['/api/webhooks/tradingview', '/api/webhooks/tradingview/'],
+    express.text({ type: '*/*', limit: '2mb' })
+  );
+  const jsonBodyParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    const cleanPath = req.path.replace(/\/+$/, '');
+    if (cleanPath === '/api/webhooks/tradingview') {
+      return next();
+    }
+    return jsonBodyParser(req, res, next);
+  });
 
   const statusPollRateLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -364,32 +378,30 @@ async function startServer() {
     }
   });
 
-  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX)
-  // Validated strictly via timing-safe comparison against process.env.TV_WEBHOOK_SECRET (fail-closed).
-  app.post('/api/webhooks/tradingview', adminRateLimiter, async (req, res) => {
-    try {
-      const payload = req.body && typeof req.body === 'object' ? req.body : {};
-      const providedSecret =
-        (payload as any).secret ?? req.headers['x-webhook-secret'] ?? '';
-      const authCheck = verifyTradingViewSecret(providedSecret);
-      if (!authCheck.ok) {
-        return res.status(authCheck.statusCode).json({
+  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX & MCX:NATURALGAS1!)
+  // Supports both /api/webhooks/tradingview and /api/webhooks/tradingview/ plus text/plain & application/json.
+  // Logs EVERY incoming POST hit to Firestore `webhook_logs` BEFORE secret validation, rules, or broker calls.
+  app.post(
+    ['/api/webhooks/tradingview', '/api/webhooks/tradingview/'],
+    adminRateLimiter,
+    async (req, res) => {
+      try {
+        const result = await handleIncomingTradingViewWebhook({
+          rawInput: req.body,
+          headerSecret: req.headers['x-webhook-secret'],
+          querySecret: req.query?.secret,
+          contentType: String(req.headers['content-type'] || ''),
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(result.httpStatus).json(result.response);
+      } catch (err: any) {
+        return res.status(500).json({
           success: false,
-          errorCode: authCheck.errorCode,
-          error: authCheck.error,
+          error: err?.message || 'TradingView webhook processing error.',
         });
       }
-
-      const result = await processTradingViewWebhookAlert(payload);
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(result.httpStatus).json(result.response);
-    } catch (err: any) {
-      return res.status(500).json({
-        success: false,
-        error: err?.message || 'TradingView webhook processing error.',
-      });
     }
-  });
+  );
 
   // Authenticated Post-Deploy Static Outbound IP Verification Endpoint (for Cloud Run CI/CD & Admin scripts)
   app.get('/api/health/outbound-ip', adminRateLimiter, async (req, res) => {
@@ -6277,9 +6289,10 @@ async function startServer() {
       if (!admin || admin.role !== 'ADMIN') {
         return res.status(403).json({ success: false, error: 'Admin access required.' });
       }
-      const [config, logs] = await Promise.all([
+      const [config, logs, configuredSecret] = await Promise.all([
         getTradingViewWebhookConfig(),
-        getRecentWebhookLogs(5),
+        getRecentWebhookLogs(20),
+        resolveConfiguredTradingViewSecret(),
       ]);
       const baseUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
       const inferredProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
@@ -6291,8 +6304,10 @@ async function startServer() {
       res.json({
         success: true,
         liveExecutionEnabled: config.liveExecutionEnabled,
-        secretConfigured: Boolean(String(process.env.TV_WEBHOOK_SECRET || '').trim()),
+        secretConfigured: Boolean(configuredSecret),
         firestoreSynced: config.firestoreSynced,
+        lastFirestoreError: config.lastFirestoreError || null,
+        lockedLots: adminTradingStrategyStore.getCalculatedLots(),
         updatedAt: config.updatedAt,
         webhookUrl: `${resolvedBase}/api/webhooks/tradingview`,
         chartUrl: TRADINGVIEW_CHART_URL,
@@ -6302,6 +6317,50 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Failed to load TradingView webhook status.',
+      });
+    }
+  });
+
+  // Admin-only dry-run webhook test: sends a real HTTP POST (text/plain, test: true) to /api/webhooks/tradingview
+  // using the server-side TV_WEBHOOK_SECRET without exposing the secret to the browser.
+  app.post('/api/admin/tradingview/send-test', async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      if (!admin || admin.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Admin access required.' });
+      }
+
+      const configuredSecret = await resolveConfiguredTradingViewSecret();
+      const target = String(req.body?.symbol || 'SENSEX').toUpperCase().trim();
+      const isMcx = target.includes('NATURALGAS') || target.includes('NATGAS');
+      const testPayload = JSON.stringify({
+        secret: configuredSecret || '',
+        symbol: isMcx ? 'NATURALGAS1!' : 'SENSEX',
+        exchange: isMcx ? 'MCX' : 'BFO',
+        action: 'BUY_CE',
+        strategy: 'Jay-Ganesh V3',
+        message: 'Test Webhook Ping · खरीद लो (Dry-Run)',
+        test: true,
+      });
+
+      const localResp = await fetch(`http://127.0.0.1:${PORT}/api/webhooks/tradingview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
+        body: testPayload,
+      });
+      const localJson = (await localResp.json().catch(() => ({}))) as Record<string, any>;
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(localResp.status).json({
+        ...localJson,
+        secretConfigured: Boolean(configuredSecret),
+        roundTripHttpStatus: localResp.status,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to send test webhook.',
       });
     }
   });

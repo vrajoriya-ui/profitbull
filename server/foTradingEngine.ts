@@ -8,6 +8,7 @@ import { profitLockMtmEngine } from './profitLockMtmEngine';
 import {
   assertStrategyModuleEnabled,
   isStrategyModuleEnabled,
+  isTradingViewJayGaneshRuleEnabled,
 } from './strategyModuleGate';
 import {
   calculateATMStrike,
@@ -3069,6 +3070,7 @@ class FOTradingEngine {
     requestedLots?: number;
     bypassValidSignalCheck?: boolean;
     forceExecutionMode?: 'PAPER_TRADING' | 'BROKER_LIVE';
+    source?: 'SCANNER' | 'MANUAL' | 'TRADINGVIEW_WEBHOOK';
   }): Promise<{
     trade: SubscriberTradeRecord;
     session: DailyTradingSessionSummary;
@@ -3091,7 +3093,18 @@ class FOTradingEngine {
 
     // 0. Centralized Strategy Module & Emergency Stop Guards
     if (!isForcedPaper) {
-      assertStrategyModuleEnabled('qualified_stocks_options');
+      if (params.source === 'TRADINGVIEW_WEBHOOK') {
+        if (!isTradingViewJayGaneshRuleEnabled()) {
+          const err: any = new Error(
+            'TradingView Webhook — Jay-Ganesh Multisignal V3 rule is disabled in Settings Console.'
+          );
+          err.statusCode = 409;
+          err.errorCode = 'TRADINGVIEW_RULE_DISABLED';
+          throw err;
+        }
+      } else {
+        assertStrategyModuleEnabled('qualified_stocks_options');
+      }
     }
     if (!isForcedPaper && config.emergencyStopActive) {
       const err: any = new Error(

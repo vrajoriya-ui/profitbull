@@ -379,6 +379,52 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "WebhookLog": {
+      "title": "TradingView Webhook Audit Log",
+      "description": "Audit log of every incoming TradingView webhook HTTP POST hit (logged before secret validation, rule checks, and Angel One SmartAPI execution). Written server-side only; Admin read-only via real-time onSnapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "timestampIso": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "createdAtMs": { "type": "number" },
+        "rawBody": { "type": "string", "maxLength": 1200 },
+        "signal": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 280 },
+        "rawMessage": { "type": "string", "maxLength": 280 },
+        "action": { "type": "string", "maxLength": 40 },
+        "mappedAction": { "type": "string", "enum": ["CE", "PE"] },
+        "symbol": { "type": "string", "maxLength": 48 },
+        "exchange": { "type": "string", "maxLength": 24 },
+        "strategy": { "type": "string", "maxLength": 64 },
+        "status": {
+          "type": "string",
+          "enum": ["RECEIVED", "REJECTED_SECRET", "SKIPPED_RULE", "ORDER_PLACED", "ORDER_FAILED", "TEST_OK", "LOG_ONLY", "EXECUTED", "PAPER_FILLED", "BLOCKED_DUPLICATE_CANDLE", "BLOCKED_POSITION_OPEN", "BLOCKED_RISK", "IGNORED_UNMAPPED", "ERROR"],
+          "maxLength": 40
+        },
+        "executionStatus": { "type": "string", "maxLength": 40 },
+        "errorReason": { "type": "string", "maxLength": 360 },
+        "rejectionReason": { "type": "string", "maxLength": 360 },
+        "tradingsymbol": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 80 },
+        "lots": { "type": "number" },
+        "executionMode": { "type": "string", "enum": ["LIVE", "PAPER", "DRY_RUN"], "maxLength": 16 },
+        "isTest": { "type": "boolean" },
+        "contentType": { "type": "string", "maxLength": 80 },
+        "liveExecutionEnabled": { "type": "boolean" },
+        "candleBucket": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "timestamp",
+        "createdAtMs",
+        "rawBody",
+        "signal",
+        "status"
+      ]
     }
   },
   "firestore": {
@@ -413,6 +459,10 @@
     "/users/{userId}/intradayProfitState/{tradeDate}": {
       "schema": { "$ref": "#/entities/IntradayProfitLockState" },
       "description": "Per-subscriber daily intraday profit lock state for real-time dashboard readouts and crash recovery."
+    },
+    "/webhook_logs/{logId}": {
+      "schema": { "$ref": "#/entities/WebhookLog" },
+      "description": "Real-time audit log of every incoming TradingView webhook alert (server Admin SDK writes only; Admin read-only)."
     }
   }
 }

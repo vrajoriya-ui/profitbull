@@ -7,11 +7,15 @@ import {
   User,
 } from 'firebase/auth';
 import {
+  collection,
   doc,
   getDoc,
   getDocFromServer,
   getFirestore,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -29,6 +33,7 @@ export const GLOBAL_SETTINGS_COLLECTION = 'app_config';
 export const GLOBAL_SETTINGS_DOC_ID = 'global_admin_settings';
 export const GLOBAL_SETTINGS_PATH = `${GLOBAL_SETTINGS_COLLECTION}/${GLOBAL_SETTINGS_DOC_ID}`;
 export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
+export const WEBHOOK_LOGS_COLLECTION = 'webhook_logs';
 
 export enum OperationType {
   CREATE = 'create',
@@ -1026,3 +1031,123 @@ export async function writeSubscriberExecutionStateFromAdmin(params: {
     return false;
   }
 }
+
+export interface RealtimeWebhookLogDoc {
+  id: string;
+  timestamp: string;
+  timestampIso: string;
+  createdAtMs: number;
+  rawBody: string;
+  signal: string;
+  message: string;
+  rawMessage: string;
+  action: string;
+  mappedAction: 'CE' | 'PE' | null;
+  symbol: string;
+  exchange: string;
+  strategy: string;
+  status: string;
+  executionStatus: string;
+  errorReason: string | null;
+  rejectionReason: string | null;
+  tradingsymbol: string | null;
+  orderId: string | null;
+  lots: number | null;
+  executionMode: 'LIVE' | 'PAPER' | 'DRY_RUN' | null;
+  isTest: boolean;
+  contentType: string;
+}
+
+/**
+ * Real-time Firestore `onSnapshot` listener for `webhook_logs` ordered newest-first (`createdAtMs desc`).
+ * Requires a verified Admin Firebase Auth session per `firestore.rules`.
+ */
+export function subscribeWebhookLogs(
+  onUpdate: (logs: RealtimeWebhookLogDoc[]) => void,
+  onError?: (error: Error) => void,
+  maxItems = 20
+): () => void {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(maxItems)));
+  const q = query(
+    collection(db, WEBHOOK_LOGS_COLLECTION),
+    orderBy('createdAtMs', 'desc'),
+    limit(safeLimit)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: RealtimeWebhookLogDoc[] = snapshot.docs.map((docSnap) => {
+        const d = (docSnap.data() || {}) as Record<string, any>;
+        const status = String(d.status || d.executionStatus || 'RECEIVED');
+        const errorReason = d.errorReason ?? d.rejectionReason ?? null;
+        const message = String(d.message || d.rawMessage || '');
+        const symbol = String(d.symbol || 'SENSEX');
+        const exchange = String(d.exchange || (symbol.includes('NATURALGAS') ? 'MCX' : 'BFO'));
+        const action = String(d.action || '');
+        const mappedAction =
+          d.mappedAction === 'CE' || d.mappedAction === 'PE' ? d.mappedAction : null;
+        const createdAtMs =
+          typeof d.createdAtMs === 'number' && Number.isFinite(d.createdAtMs)
+            ? d.createdAtMs
+            : d.createdAt instanceof Timestamp
+            ? d.createdAt.toMillis()
+            : 0;
+        const timestampIso =
+          typeof d.timestampIso === 'string' && d.timestampIso
+            ? d.timestampIso
+            : createdAtMs > 0
+            ? new Date(createdAtMs).toISOString()
+            : typeof d.timestamp === 'string'
+            ? d.timestamp
+            : '';
+
+        return {
+          id: docSnap.id,
+          timestamp: typeof d.timestamp === 'string' && d.timestamp ? d.timestamp : timestampIso,
+          timestampIso,
+          createdAtMs,
+          rawBody: String(d.rawBody || message),
+          signal:
+            String(d.signal || '').trim() ||
+            `${action || (mappedAction ? `BUY_${mappedAction}` : 'ALERT')} · ${symbol} (${exchange})`,
+          message,
+          rawMessage: message,
+          action,
+          mappedAction,
+          symbol,
+          exchange,
+          strategy: String(d.strategy || 'Jay-Ganesh V3'),
+          status,
+          executionStatus: status,
+          errorReason: errorReason ? String(errorReason) : null,
+          rejectionReason: errorReason ? String(errorReason) : null,
+          tradingsymbol: d.tradingsymbol ? String(d.tradingsymbol) : null,
+          orderId: d.orderId ? String(d.orderId) : null,
+          lots: typeof d.lots === 'number' && Number.isFinite(d.lots) ? d.lots : null,
+          executionMode:
+            d.executionMode === 'LIVE' ||
+            d.executionMode === 'PAPER' ||
+            d.executionMode === 'DRY_RUN'
+              ? d.executionMode
+              : null,
+          isTest: Boolean(d.isTest),
+          contentType: String(d.contentType || ''),
+        };
+      });
+      onUpdate(items);
+    },
+    (err) => {
+      const code = (err as any)?.code ? String((err as any).code) : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      onError?.(
+        new Error(
+          code
+            ? `Firestore webhook_logs listener error (${code}): ${rawMsg}`
+            : `Firestore webhook_logs listener error: ${rawMsg}`
+        )
+      );
+    }
+  );
+}
+
