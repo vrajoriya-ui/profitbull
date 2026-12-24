@@ -310,7 +310,6 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   ]);
 
   const isBrokerConnected = smartApiStatus === 'CONNECTED';
-  const isEmergencyStop = Boolean(foConfig?.emergencyStopActive);
   const isScannerOff = foConfig?.scannerEnabled === false;
   const dailyProfitTargetInr =
     foSession?.dailyTargetAmount ??
@@ -468,26 +467,49 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     };
   }, [authSession?.subscriberId]);
 
+  const isAnyMarketOpenNow = useMemo(() => {
+    if (scannerState?.marketStatus === 'OPEN') return true;
+    const now = new Date();
+    const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
+    const ist = new Date(istMs);
+    const day = ist.getUTCDay();
+    if (day === 0 || day === 6) return false;
+    const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+    const nseBfoOpen = mins >= 9 * 60 + 15 && mins < 15 * 60 + 30;
+    const mcxOpen = mins >= 9 * 60 && mins < 23 * 60 + 30;
+    return nseBfoOpen || mcxOpen;
+  }, [scannerState?.marketStatus, foDashboard?.istTime, scannerState?.istTime]);
+
   const marketLive = scannerState?.marketStatus === 'OPEN';
   const remainingTrades = foSession?.remainingTrades ?? 0;
 
-  const diag = foDashboard?.autoTradingDiagnostic;
-  const effectiveGlobalAutoEnabled =
-    realtimeGlobalAuto !== null
-      ? realtimeGlobalAuto.autoTradingEnabled
-      : Boolean(diag?.adminGlobalAutoEnabled ?? foConfig?.isAutoEnabled ?? false);
-  const effectiveSubscriberAutoEnabled =
-    realtimeSubExecution !== null
-      ? realtimeSubExecution.autoTradingEnabled
-      : Boolean(diag?.subscriberAutoEnabled ?? foConfig?.isAutoEnabled ?? true);
-
-  const isAdminAutoTradingOn = Boolean(
-    !isEmergencyStop && effectiveGlobalAutoEnabled && effectiveSubscriberAutoEnabled
+  // Never default emergencyStop to true on client side
+  const isEmergencyStop = Boolean(
+    foConfig?.emergencyStopActive === true || realtimeGlobalAuto?.emergencyStopActive === true
   );
+
+  // Read exact Firestore source fields via real-time onSnapshot:
+  //  - Master Auto-Trading: `app_config/global_admin_settings.auto_trading_enabled`
+  //  - Subscriber Auto-Trade: `subscriber_execution_state/{subscriberId}.autoTradingEnabled`
+  // Only show "AUTO-TRADING OFF (Admin Controlled)" when either flag is explicitly false.
+  const diag = foDashboard?.autoTradingDiagnostic;
+  const masterAutoExplicitlyFalse =
+    realtimeGlobalAuto !== null
+      ? realtimeGlobalAuto.isExplicitlyFalse
+      : diag?.adminGlobalAutoEnabled === false;
+  const subscriberAutoExplicitlyFalse =
+    realtimeSubExecution !== null
+      ? realtimeSubExecution.isExplicitlyFalse
+      : diag?.subscriberAutoEnabled === false;
+
+  const isAdminAutoTradingOn = !masterAutoExplicitlyFalse && !subscriberAutoExplicitlyFalse;
+  const isAutoTradingLiveNow = isAdminAutoTradingOn && !isEmergencyStop && isAnyMarketOpenNow;
+  const isAutoTradingArmedClosed =
+    isAdminAutoTradingOn && !isEmergencyStop && !isAnyMarketOpenNow;
 
   // Existing fail-closed safeguards: Broker API, Static IP, or market data failure keeps live auto-orders paused even when Admin enables Auto-Trading
   const failClosedPauseReason = useMemo(() => {
-    if (!isAdminAutoTradingOn) return null;
+    if (!isAdminAutoTradingOn || isEmergencyStop || !isAnyMarketOpenNow) return null;
     if (isProfitTargetAchieved) return 'Daily profit target achieved';
     if (smartApiStatus !== 'CONNECTED') return 'Broker API not connected';
     if (foDashboard?.apiHealth?.newTradesBlocked) {
@@ -499,6 +521,8 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     return null;
   }, [
     isAdminAutoTradingOn,
+    isEmergencyStop,
+    isAnyMarketOpenNow,
     isProfitTargetAchieved,
     smartApiStatus,
     foDashboard?.apiHealth?.newTradesBlocked,
@@ -1233,26 +1257,38 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             <span aria-hidden="true" className="text-slate-700">·</span>
             <span
               title={
-                isAdminAutoTradingOn
+                isEmergencyStop
+                  ? 'Emergency Stop is active. All automated entries are paused by Admin.'
+                  : !isAdminAutoTradingOn
+                  ? 'Auto-trading is explicitly turned OFF by Admin. Auto-trading is managed by Admin only.'
+                  : isAutoTradingLiveNow
                   ? failClosedPauseReason
                     ? `Enabled by Admin, currently paused by fail-closed safeguard: ${failClosedPauseReason}. Auto-trading is managed by Admin only.`
-                    : 'Auto-trading is enabled by Admin. Auto-trading is managed by Admin only.'
-                  : 'Auto-trading is disabled by Admin. Auto-trading is managed by Admin only.'
+                    : 'Master Auto-Trading and your subscriber toggle are ON. Market is open. Managed by Admin only.'
+                  : 'Master Auto-Trading and your subscriber toggle are ON. Waiting for NSE/BFO/MCX market hours to open. Managed by Admin only.'
               }
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold tracking-wide select-none ${
-                isAdminAutoTradingOn
+                isEmergencyStop
+                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                  : isAutoTradingLiveNow
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : isAutoTradingArmedClosed
+                  ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                   : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
               }`}
             >
               <Lock size={11} strokeWidth={2.2} className="shrink-0 opacity-85" />
               <span>
-                {isAdminAutoTradingOn
-                  ? 'AUTO-TRADING ON'
+                {isEmergencyStop
+                  ? 'EMERGENCY STOP ACTIVE'
+                  : isAutoTradingLiveNow
+                  ? 'AUTO-TRADING ON (Admin Controlled)'
+                  : isAutoTradingArmedClosed
+                  ? 'AUTO-TRADING ARMED (Market Closed)'
                   : 'AUTO-TRADING OFF (Admin Controlled)'}
               </span>
             </span>
-            {isAdminAutoTradingOn && failClosedPauseReason && (
+            {isAutoTradingLiveNow && failClosedPauseReason && (
               <span
                 title={`Fail-closed safeguard active: ${failClosedPauseReason}`}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-[10px] font-medium text-amber-300"
@@ -1413,6 +1449,8 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                       title={
                         !isAdminAutoTradingOn
                           ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                          : isAutoTradingArmedClosed
+                          ? 'AUTO-TRADING ARMED (Market Closed) — Waiting for NSE/BFO/MCX hours.'
                           : undefined
                       }
                       disabled={
@@ -2050,6 +2088,8 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                     title={
                       !isAdminAutoTradingOn
                         ? 'AUTO-TRADING OFF (Admin Controlled) — Auto-trading is managed by Admin only.'
+                        : isAutoTradingArmedClosed
+                        ? 'AUTO-TRADING ARMED (Market Closed) — Waiting for NSE/BFO/MCX hours.'
                         : undefined
                     }
                     disabled={

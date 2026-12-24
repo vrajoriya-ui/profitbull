@@ -905,13 +905,16 @@ export async function saveTradingViewWebhookToggleToFirestore(params: {
 
 export interface GlobalAutoTradingRealtimeSnapshot {
   autoTradingEnabled: boolean;
+  isExplicitlyFalse: boolean;
   globalTradingMode: GlobalTradingMode;
+  emergencyStopActive: boolean;
   updatedAt: string | null;
 }
 
 export interface SubscriberExecutionRealtimeSnapshot {
   subscriberId: string;
   autoTradingEnabled: boolean;
+  isExplicitlyFalse: boolean;
   globalAutoTradingEnabled: boolean;
   executionMode: GlobalTradingMode;
   updatedBy: string;
@@ -920,6 +923,7 @@ export interface SubscriberExecutionRealtimeSnapshot {
 
 /**
  * Real-time Firestore listener on `app_config/global_admin_settings` for Admin global Auto-Trading state.
+ * Reads the exact same `auto_trading_enabled` field written by MasterTradingControlPanel.
  * Fires immediately on every Admin Settings toggle without requiring a page reload.
  */
 export function subscribeGlobalAutoTradingState(
@@ -928,20 +932,35 @@ export function subscribeGlobalAutoTradingState(
   const ref = doc(db, GLOBAL_SETTINGS_COLLECTION, GLOBAL_SETTINGS_DOC_ID);
   return onSnapshot(
     ref,
+    { includeMetadataChanges: false },
     (snap) => {
       if (!snap.exists()) {
         onUpdate(null);
         return;
       }
       const data = snap.data() as Record<string, any>;
+      const rawFlag =
+        typeof data?.auto_trading_enabled === 'boolean'
+          ? data.auto_trading_enabled
+          : typeof data?.masterAutoTrading === 'boolean'
+          ? data.masterAutoTrading
+          : null;
+      const autoTradingEnabled = rawFlag === true;
+      const isExplicitlyFalse = rawFlag === false;
+      const emergencyStopActive =
+        data?.emergencyStop === true ||
+        data?.emergencyStopActive === true ||
+        data?.emergency_stop_active === true;
       onUpdate({
-        autoTradingEnabled: Boolean(data?.auto_trading_enabled ?? false),
+        autoTradingEnabled,
+        isExplicitlyFalse,
         globalTradingMode: data?.global_trading_mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        emergencyStopActive,
         updatedAt: toIsoTimestamp(data?.updatedAt),
       });
     },
     () => {
-      // Fail-closed: leave existing server-backed state intact on transient listener errors
+      // Non-fatal: preserve last known state on transient listener errors
     }
   );
 }
@@ -965,19 +984,26 @@ export function subscribeSubscriberExecutionState(
   const ref = doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, cleanId);
   return onSnapshot(
     ref,
+    { includeMetadataChanges: false },
     (snap) => {
       if (!snap.exists()) {
         onUpdate(null);
         return;
       }
       const data = snap.data() as Record<string, any>;
+      const rawSubFlag =
+        typeof data?.autoTradingEnabled === 'boolean' ? data.autoTradingEnabled : null;
       onUpdate({
         subscriberId: cleanId,
-        autoTradingEnabled: Boolean(data?.autoTradingEnabled ?? true),
+        autoTradingEnabled: rawSubFlag === false ? false : true,
+        isExplicitlyFalse: rawSubFlag === false,
         globalAutoTradingEnabled: Boolean(data?.globalAutoTradingEnabled ?? true),
         executionMode: data?.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
         updatedBy: String(data?.updatedBy || 'admin'),
-        updatedAt: typeof data?.updatedAt === 'string' ? data.updatedAt : toIsoTimestamp(data?.firestoreUpdatedAt),
+        updatedAt:
+          typeof data?.updatedAt === 'string'
+            ? data.updatedAt
+            : toIsoTimestamp(data?.firestoreUpdatedAt),
       });
     },
     () => {

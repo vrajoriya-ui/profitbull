@@ -7514,18 +7514,17 @@ class FOTradingEngine {
     const state = scannerState || this.lastScannerState;
     const globalConfig = this.getStrategyConfig();
     const config = this.getStrategyConfig(ctx?.role === 'SUBSCRIBER' ? subscriberId : undefined);
-    const adminGlobalAutoEnabled = Boolean(
-      globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive
-    );
+    const adminGlobalAutoEnabled = Boolean(globalConfig.isAutoEnabled);
     const subscriberAutoEnabled =
       ctx?.role === 'SUBSCRIBER'
-        ? Boolean(
-            config.isAutoEnabled &&
-              !config.emergencyStopActive &&
-              this.isSubscriberAutoTradingAllowedByAdmin(subscriberId, ctx?.subscriberEmail)
-          )
+        ? Boolean(this.isSubscriberAutoTradingAllowedByAdmin(subscriberId, ctx?.subscriberEmail))
         : adminGlobalAutoEnabled;
-    const effectiveAutoEnabled = adminGlobalAutoEnabled && subscriberAutoEnabled;
+    const effectiveAutoEnabled = Boolean(
+      adminGlobalAutoEnabled &&
+        subscriberAutoEnabled &&
+        !globalConfig.emergencyStopActive &&
+        !config.emergencyStopActive
+    );
     const sessionCtx = angelBrokerService.getSessionContextSummary(ctx);
     const brokerSessionVerified = sessionCtx.verified;
     const telemetry = angelBrokerService.getExecutionTelemetry(ctx);

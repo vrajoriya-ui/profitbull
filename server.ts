@@ -4239,14 +4239,18 @@ async function startServer() {
         });
       }
       const enabled = Boolean(req.body.enabled);
+      const sysMasterCfg = systemTradingConfigService.getConfig();
       const globalConfig = foTradingEngine.getStrategyConfig();
+      const masterAutoEnabled = Boolean(
+        sysMasterCfg?.auto_trading_enabled ?? globalConfig.isAutoEnabled
+      );
       const globalMode = tradingModeService.getMode();
 
       const result = await subscriptionService.setSubscriberAutoTradingByAdmin({
         actorEmail: session.email,
         approvedId: req.params.id,
         enabled,
-        globalAutoTradingEnabled: Boolean(globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive),
+        globalAutoTradingEnabled: masterAutoEnabled,
         executionMode: globalMode,
         ipAddress: req.ip,
       });
@@ -4264,7 +4268,7 @@ async function startServer() {
         record: result.record,
         subscriberId: result.subscriberId,
         autoTradingEnabled: enabled,
-        globalAutoTradingEnabled: Boolean(globalConfig.isAutoEnabled && !globalConfig.emergencyStopActive),
+        globalAutoTradingEnabled: masterAutoEnabled,
         executionMode: globalMode,
         firestoreSynced: result.firestoreSynced,
         dashboard: subscriptionService.getAdminDashboardData(),
