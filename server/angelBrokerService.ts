@@ -4,7 +4,10 @@ import http from 'http';
 import https from 'https';
 import os from 'os';
 import tls from 'tls';
-import { dispatchSmartApiThroughSubscriberProxyIfEnabled } from './subscriberProxyService';
+import {
+  dispatchSmartApiThroughSubscriberProxyIfEnabled,
+  isPinnedProxyClientCode,
+} from './subscriberProxyService';
 
 const ipv4DnsLookup: typeof dns.lookup = ((
   hostname: string,
@@ -278,6 +281,8 @@ export interface AngelOrderResult {
   reasonTag?: string;
   message: string;
   httpStatus?: number;
+  proxyIpUsed?: string | null;
+  clientCode?: string | null;
   requestPayload?: Record<string, string>;
   rawResponse?: any;
 }
@@ -3251,10 +3256,11 @@ export class AngelBrokerService {
       body?: string;
       timeoutMs?: number;
       subscriberEmail?: string | null;
+      clientCode?: string | null;
     },
     allowIpEchoHost = false,
     overrideProxyUrl?: URL | null
-  ): Promise<{ ok: boolean; status: number; rawText: string }> {
+  ): Promise<{ ok: boolean; status: number; rawText: string; outboundIpUsed?: string | null }> {
     const targetUrl = new URL(targetUrlStr);
     const allowedHosts = allowIpEchoHost
       ? new Set([
@@ -3282,10 +3288,12 @@ export class AngelBrokerService {
     const baseTimeoutMs = options.timeoutMs || 12000;
     const timeoutMs = isAngelHost ? Math.max(12000, baseTimeoutMs) : baseTimeoutMs;
 
-    // Minimal per-subscriber dedicated static IP proxy hook (fail-closed when proxy_enabled === true)
-    if (isAngelHost && options.subscriberEmail) {
+    // Minimal per-subscriber dedicated static IP proxy hook (strict fail-closed when proxy_enabled === true
+    // OR when clientCode is pinned, e.g. Lavi AABP960143 -> 82.38.233.67)
+    if (isAngelHost && (options.subscriberEmail || isPinnedProxyClientCode(options.clientCode))) {
       const subProxyRes = await dispatchSmartApiThroughSubscriberProxyIfEnabled({
         subscriberEmail: options.subscriberEmail,
+        clientCode: options.clientCode,
         targetUrl: targetUrlStr,
         method: options.method,
         headers: options.headers,
@@ -3297,6 +3305,7 @@ export class AngelBrokerService {
           ok: subProxyRes.ok,
           status: subProxyRes.status,
           rawText: subProxyRes.rawText,
+          outboundIpUsed: subProxyRes.outboundIpUsed,
         };
       }
     }
@@ -3573,8 +3582,11 @@ export class AngelBrokerService {
     rawText: string;
     unregisteredIp: string | null;
     formattedError: string | null;
+    proxyIpUsed: string | null;
   }> {
-    await this.ensureOutboundIpDetected();
+    if (!params.subscriberEmail && !isPinnedProxyClientCode(params.clientCode)) {
+      await this.ensureOutboundIpDetected();
+    }
     const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_LOGIN_URL, {
       method: 'POST',
       timeoutMs: params.timeoutMs || 12000,
@@ -3585,6 +3597,7 @@ export class AngelBrokerService {
         totp: params.totp.trim(),
       }),
       subscriberEmail: params.subscriberEmail,
+      clientCode: params.clientCode,
     });
 
     let json: any = null;
@@ -3600,10 +3613,10 @@ export class AngelBrokerService {
     const unregisteredIp = this.extractUnregisteredIp(rawMsg);
     let formattedError: string | null = null;
     if (json?.status === true && typeof json?.data?.jwtToken === 'string' && json.data.jwtToken.length > 20) {
-      if (!params.subscriberEmail) {
+      if (!params.subscriberEmail && !isPinnedProxyClientCode(params.clientCode)) {
         this.markOutboundIpAcceptedByBroker();
       }
-    } else if (!params.subscriberEmail && (unregisteredIp || this.isUnregisteredIpError(rawMsg))) {
+    } else if (!params.subscriberEmail && !isPinnedProxyClientCode(params.clientCode) && (unregisteredIp || this.isUnregisteredIpError(rawMsg))) {
       formattedError = this.formatUnregisteredIpMessage(rawMsg, unregisteredIp);
     }
 
@@ -3614,6 +3627,7 @@ export class AngelBrokerService {
       rawText: res.rawText,
       unregisteredIp,
       formattedError,
+      proxyIpUsed: res.outboundIpUsed ?? (params.subscriberEmail ? null : this.detectedPublicIp),
     };
   }
 
@@ -3707,13 +3721,7 @@ export class AngelBrokerService {
       lastFundsSyncTime: existing?.lastFundsSyncTime || '',
     };
     this.subscriberSessions.set(email, session);
-    // Successful Angel One SmartAPI login confirms the active outbound IP is accepted
-    this.ipCircuitBreakerTripped = false;
-    this.lastRejectedIp = null;
-    this.ipMismatchErrorDetails = null;
-    if (this.detectedPublicIp) {
-      this.staticIpVerificationStatus = 'VERIFIED';
-    }
+    // Keep Admin static IP (35.221.206.159) circuit breaker completely isolated from subscriber sessions
     // Reset stale pre-login error telemetry for this subscriber so diagnostic starts clean
     const subTel = this.getMutableTelemetry({ role: 'SUBSCRIBER', subscriberEmail: email });
     if (!subTel.lastApiResponse.status) {
@@ -3955,9 +3963,11 @@ export class AngelBrokerService {
     init: { method?: 'GET' | 'POST'; body?: string; timeoutMs?: number },
     ctx?: AngelBrokerSessionContext
   ): Promise<{ ok: boolean; status: number; json: any; rawText: string }> {
-    await this.ensureOutboundIpDetected();
+    if (ctx?.role !== 'SUBSCRIBER') {
+      await this.ensureOutboundIpDetected();
+    }
 
-    const runOnce = async (activeAuth: { apiKey: string; jwtToken: string | null }) => {
+    const runOnce = async (activeAuth: { apiKey: string; jwtToken: string | null; clientCode?: string }) => {
       const res = await this.httpRequestThroughOptionalProxy(url, {
         method: init.method || 'GET',
         timeoutMs: init.timeoutMs || 8000,
@@ -3967,6 +3977,7 @@ export class AngelBrokerService {
         }),
         body: init.body,
         subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
+        clientCode: ctx?.role === 'SUBSCRIBER' ? activeAuth.clientCode : undefined,
       });
       const rawText = res.rawText;
       let json: any = null;
@@ -3988,9 +3999,11 @@ export class AngelBrokerService {
 
     // Short-circuit immediately on Angel One Static IP whitelist rejection (never retry as rate limit)
     if (this.isUnregisteredIpError(errMsg)) {
-      const formatted = this.formatUnregisteredIpMessage(errMsg);
-      if (result.json && typeof result.json === 'object') {
-        result.json = { ...result.json, message: formatted };
+      if (auth.isAdmin) {
+        const formatted = this.formatUnregisteredIpMessage(errMsg);
+        if (result.json && typeof result.json === 'object') {
+          result.json = { ...result.json, message: formatted };
+        }
       }
       return result;
     }
@@ -5458,6 +5471,7 @@ export class AngelBrokerService {
           }),
           body: JSON.stringify({ refreshToken }),
           subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
+          clientCode: ctx?.role === 'SUBSCRIBER' ? auth.clientCode : undefined,
         });
         let json: any = null;
         if (res.rawText && res.rawText.trim().startsWith('{')) {
@@ -5990,7 +6004,9 @@ export class AngelBrokerService {
     };
 
     const dispatchOnce = async (payload: Record<string, string>) => {
-      await this.ensureOutboundIpDetected();
+      if (auth.isAdmin) {
+        await this.ensureOutboundIpDetected();
+      }
       const response = await this.httpRequestThroughOptionalProxy(SMARTAPI_PLACE_ORDER_URL, {
         method: 'POST',
         timeoutMs: 9000,
@@ -6000,6 +6016,7 @@ export class AngelBrokerService {
         }),
         body: JSON.stringify(payload),
         subscriberEmail: ctx?.role === 'SUBSCRIBER' ? ctx.subscriberEmail : undefined,
+        clientCode: ctx?.role === 'SUBSCRIBER' ? auth.clientCode : undefined,
       });
       const rawText = response.rawText;
       let json: any = null;
@@ -6029,11 +6046,23 @@ export class AngelBrokerService {
             : `HTTP ${response.status} order error`)
       );
       const isIpRejected = !succeeded && this.isUnregisteredIpError(rawErrMsg);
-      const errMsg = isIpRejected ? this.formatUnregisteredIpMessage(rawErrMsg) : rawErrMsg;
+      const errMsg =
+        isIpRejected && auth.isAdmin ? this.formatUnregisteredIpMessage(rawErrMsg) : rawErrMsg;
       if (isIpRejected && json && typeof json === 'object') {
         json = { ...json, message: errMsg };
       }
-      return { response, json, realOrderId, uniqueOrderId, succeeded, errCode, errMsg, isIpRejected };
+      const proxyIpUsed = response.outboundIpUsed ?? (auth.isAdmin ? this.detectedPublicIp : null);
+      return {
+        response,
+        json,
+        realOrderId,
+        uniqueOrderId,
+        succeeded,
+        errCode,
+        errMsg,
+        isIpRejected,
+        proxyIpUsed,
+      };
     };
 
     activeTel.lastApiRequest = {
@@ -6248,8 +6277,10 @@ export class AngelBrokerService {
 
       if (succeeded) {
         activeTel.lastOrderId = realOrderId;
-        this.lastSuccessfulApiConnectionAt = Date.now();
-        this.markOutboundIpAcceptedByBroker();
+        if (auth.isAdmin) {
+          this.lastSuccessfulApiConnectionAt = Date.now();
+          this.markOutboundIpAcceptedByBroker();
+        }
         this.upsertOrderIdempotency({
           idempotencyKey,
           actorEmail: actorEmailForIdem,
@@ -6337,6 +6368,8 @@ export class AngelBrokerService {
         httpStatus: response.status,
         errorCode: resolvedErrCode,
         reasonTag: resolvedReasonTag,
+        proxyIpUsed: attempt.proxyIpUsed || null,
+        clientCode: auth.clientCode || null,
         message: succeeded
           ? `Angel One SmartAPI Order Confirmed [${realOrderId}]: ${order.side} ${quantity} ${contract.tradingsymbol} (${contract.exchange}/${producttype}/${ordertype} @ ₹${(limitPrice || order.price || 0).toFixed(2)})`
           : `Angel One SmartAPI Order Rejected [${resolvedReasonTag || 'API_REJECTED_OTHER'}]: ${resolvedErrMsg} ${json?.errorcode ? `[${json.errorcode}]` : ''}`.trim(),
@@ -6360,9 +6393,9 @@ export class AngelBrokerService {
         this.recordApiErrorLog({
           operation: `PLACE_ORDER_${order.side}`,
           endpoint: SMARTAPI_PLACE_ORDER_URL,
-          activeIp: this.detectedPublicIp,
+          activeIp: null,
           errorCode: err.errorCode || 'SUBSCRIBER_PROXY_BLOCKED',
-          message: `${contract.tradingsymbol}: ${errMsg}`,
+          message: `[${auth.clientCode || 'SUBSCRIBER'}] ${contract.tradingsymbol}: ${errMsg}`,
           recoveryAction: 'BLOCKED_FAIL_CLOSED_NO_SHARED_IP_FALLBACK',
         });
         return {
@@ -6384,6 +6417,8 @@ export class AngelBrokerService {
           httpStatus: err.statusCode || 502,
           errorCode: err.errorCode || 'SUBSCRIBER_PROXY_BLOCKED',
           reasonTag: 'API_REJECTED_OTHER',
+          proxyIpUsed: null,
+          clientCode: auth.clientCode || null,
           message: errMsg,
         };
       }
@@ -6391,14 +6426,16 @@ export class AngelBrokerService {
       this.recordApiErrorLog({
         operation: `PLACE_ORDER_${order.side}`,
         endpoint: SMARTAPI_PLACE_ORDER_URL,
-        activeIp: this.detectedPublicIp,
+        activeIp: auth.isAdmin ? this.detectedPublicIp : null,
         errorCode: 'SMARTAPI_NETWORK_ERROR',
         message: `${contract.tradingsymbol}: ${errMsg}`,
         recoveryAction: 'AUTO_RECOVER_AND_VERIFY_ORDERBOOK_NO_DUPLICATE',
       });
 
-      // Trigger 5-step auto-recovery (checks outbound IP, network connectivity, session health)
-      await this.recoverSmartApiConnectivity('PLACE_ORDER_NETWORK_FAILURE').catch(() => null);
+      // Trigger 5-step auto-recovery ONLY for Admin (never disturb Admin static IP state on subscriber errors)
+      if (auth.isAdmin) {
+        await this.recoverSmartApiConnectivity('PLACE_ORDER_NETWORK_FAILURE').catch(() => null);
+      }
 
       // Verify existing Angel One Order Book before deciding status — NEVER blindly submit a duplicate order!
       const existingBrokerOrder = await this.findMatchingRecentBrokerOrder(

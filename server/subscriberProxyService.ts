@@ -13,6 +13,44 @@ import {
 
 const IPIFY_VERIFY_URL = 'https://api.ipify.org?format=json';
 const PROXY_CACHE_TTL_MS = 3000;
+const OUTBOUND_IP_VERIFY_CACHE_TTL_MS = 60_000;
+
+export const PINNED_SUBSCRIBER_PROXIES: Record<
+  string,
+  { expectedOutboundIp: string; label: string }
+> = {
+  AABP960143: {
+    expectedOutboundIp: '82.38.233.67',
+    label: 'Lavi',
+  },
+};
+
+export function normalizeClientCode(raw?: string | null): string {
+  return String(raw || '').trim().toUpperCase();
+}
+
+export function isPinnedProxyClientCode(clientCode?: string | null): boolean {
+  const cc = normalizeClientCode(clientCode);
+  return Boolean(cc && Object.prototype.hasOwnProperty.call(PINNED_SUBSCRIBER_PROXIES, cc));
+}
+
+export function getPinnedProxyExpectedIp(
+  clientCode?: string | null,
+  email?: string | null
+): string | null {
+  const cc = normalizeClientCode(clientCode);
+  if (cc && PINNED_SUBSCRIBER_PROXIES[cc]) {
+    return PINNED_SUBSCRIBER_PROXIES[cc].expectedOutboundIp;
+  }
+  const cleanEmail = normalizeEmail(email);
+  if (cleanEmail) {
+    const mappedCc = knownEmailToClientCode.get(cleanEmail) || lookupClientCodeFromSqliteByEmail(cleanEmail);
+    if (mappedCc && PINNED_SUBSCRIBER_PROXIES[mappedCc]) {
+      return PINNED_SUBSCRIBER_PROXIES[mappedCc].expectedOutboundIp;
+    }
+  }
+  return null;
+}
 
 export interface SubscriberProxyPublicView {
   proxy_host: string;
@@ -42,6 +80,7 @@ export interface SubscriberProxyVerifyResult {
 
 interface SubscriberProxyStoredRecord {
   docId: string;
+  client_code: string | null;
   proxy_protocol: 'http' | 'https';
   proxy_host: string;
   proxy_port: number | null;
@@ -56,6 +95,7 @@ export type SubscriberProxyErrorCode =
   | 'SUBSCRIBER_PROXY_INVALID'
   | 'SUBSCRIBER_PROXY_INCOMPLETE'
   | 'SUBSCRIBER_PROXY_CONNECTION_FAILED'
+  | 'SUBSCRIBER_PROXY_IP_MISMATCH'
   | 'SUBSCRIBER_PROXY_FIRESTORE_ERROR';
 
 export class SubscriberProxyError extends Error {
@@ -79,11 +119,63 @@ interface CachedSubscriberProxyEntry {
   record: SubscriberProxyStoredRecord;
 }
 
+interface CachedOutboundIpEntry {
+  verifiedAtMs: number;
+  outboundIp: string;
+}
+
 const subscriberProxyCache = new Map<string, CachedSubscriberProxyEntry>();
 const knownProxyEnabledEmails = new Set<string>();
+const knownProxyEnabledClientCodes = new Set<string>(Object.keys(PINNED_SUBSCRIBER_PROXIES));
+const knownEmailToClientCode = new Map<string, string>();
+const verifiedOutboundIpCache = new Map<string, CachedOutboundIpEntry>();
 
 function normalizeEmail(emailRaw?: string | null): string {
   return String(emailRaw || '').trim().toLowerCase();
+}
+
+function lookupClientCodeFromSqliteByEmail(emailRaw?: string | null): string | null {
+  const cleanEmail = normalizeEmail(emailRaw);
+  if (!cleanEmail) return null;
+  try {
+    const sqlite = getDb();
+    const row = sqlite
+      .prepare('SELECT client_code FROM Subscriber_Broker_APIs WHERE LOWER(email) = LOWER(?) LIMIT 1')
+      .get(cleanEmail) as { client_code?: string } | undefined;
+    const cc = normalizeClientCode(row?.client_code);
+    if (cc) {
+      knownEmailToClientCode.set(cleanEmail, cc);
+      return cc;
+    }
+  } catch {
+    // Non-fatal
+  }
+  return null;
+}
+
+function lookupEmailFromSqliteByClientCode(clientCodeRaw?: string | null): string | null {
+  const cc = normalizeClientCode(clientCodeRaw);
+  if (!cc) return null;
+  try {
+    const sqlite = getDb();
+    const row = sqlite
+      .prepare('SELECT email FROM Subscriber_Broker_APIs WHERE UPPER(client_code) = UPPER(?) LIMIT 1')
+      .get(cc) as { email?: string } | undefined;
+    const email = normalizeEmail(row?.email);
+    if (email) {
+      knownEmailToClientCode.set(email, cc);
+      return email;
+    }
+  } catch {
+    // Non-fatal
+  }
+  return null;
+}
+
+export function getSubscriberClientCodeByEmail(emailRaw?: string | null): string | null {
+  const cleanEmail = normalizeEmail(emailRaw);
+  if (!cleanEmail) return null;
+  return knownEmailToClientCode.get(cleanEmail) || lookupClientCodeFromSqliteByEmail(cleanEmail);
 }
 
 function sanitizeDocId(raw: string): string {
@@ -361,16 +453,24 @@ function parseStoredProxyFields(
   const cleanPass = typeof raw.proxy_pass === 'string' ? raw.proxy_pass.trim() : '';
   const hasAllFourFields = Boolean(cleanHost && parsedPort && cleanUser && cleanPass);
 
-  // Route through proxy whenever explicitly enabled OR all 4 proxy fields are saved without explicit false
-  const effectiveEnabled =
-    raw.proxy_enabled === true
-      ? true
-      : raw.proxy_enabled === false
-      ? false
-      : hasAllFourFields;
+  const rawClientCode = normalizeClientCode(
+    raw.client_code || raw.clientId || raw.angelClientId || raw.angel_client_id || ''
+  );
+
+  // Route through proxy whenever explicitly enabled, all 4 fields exist without explicit false,
+  // OR this subscriber matches a strictly pinned static proxy client ID (e.g. AABP960143 -> 82.38.233.67).
+  const isPinned = isPinnedProxyClientCode(rawClientCode);
+  const effectiveEnabled = isPinned
+    ? true
+    : raw.proxy_enabled === true
+    ? true
+    : raw.proxy_enabled === false
+    ? false
+    : hasAllFourFields;
 
   return {
     docId,
+    client_code: rawClientCode || null,
     proxy_protocol: proxyProtocol,
     proxy_host: cleanHost,
     proxy_port: parsedPort,
@@ -386,17 +486,27 @@ function parseStoredProxyFields(
 }
 
 /**
- * Resolves the canonical Firestore document reference for ONLY the authenticated subscriber.
- * Uses their existing `subscribers/{approvedId}` document when present, falling back to
- * an email lookup in `subscribers` or a deterministic per-email document ID.
+ * Resolves the canonical Firestore document reference for a subscriber by email and/or Angel One client code.
+ * Checks SQLite `Approved_Emails`, `Subscriber_Broker_APIs`, and Firestore `subscribers` by email and client ID.
  */
-async function resolveSubscriberFirestoreDocRef(emailRaw: string): Promise<{
+async function resolveSubscriberFirestoreDocRef(
+  emailRaw?: string | null,
+  clientCodeRaw?: string | null
+): Promise<{
   docId: string;
   docRef: DocumentReference;
+  resolvedEmail: string;
+  resolvedClientCode: string | null;
 }> {
-  const cleanEmail = normalizeEmail(emailRaw);
-  if (!cleanEmail) {
-    throw new SubscriberProxyError('Authenticated subscriber email is required.', {
+  const cleanClientCode =
+    normalizeClientCode(clientCodeRaw) || lookupClientCodeFromSqliteByEmail(emailRaw) || '';
+  let cleanEmail = normalizeEmail(emailRaw);
+  if (!cleanEmail && cleanClientCode) {
+    cleanEmail = lookupEmailFromSqliteByClientCode(cleanClientCode) || '';
+  }
+
+  if (!cleanEmail && !cleanClientCode) {
+    throw new SubscriberProxyError('Authenticated subscriber email or Angel One Client ID is required.', {
       statusCode: 401,
       errorCode: 'SUBSCRIBER_PROXY_INVALID',
     });
@@ -405,59 +515,121 @@ async function resolveSubscriberFirestoreDocRef(emailRaw: string): Promise<{
   const firestore = getAdminFirestore();
 
   // 1. Check local SQLite Approved_Emails mapping (matches `subscriptionService.buildFirestoreSubscriberDoc`)
-  try {
-    const sqlite = getDb();
-    const row = sqlite
-      .prepare('SELECT id FROM Approved_Emails WHERE LOWER(email) = LOWER(?) LIMIT 1')
-      .get(cleanEmail) as { id?: string } | undefined;
-    if (row?.id) {
-      const docId = sanitizeDocId(row.id);
+  if (cleanEmail) {
+    try {
+      const sqlite = getDb();
+      const row = sqlite
+        .prepare('SELECT id FROM Approved_Emails WHERE LOWER(email) = LOWER(?) LIMIT 1')
+        .get(cleanEmail) as { id?: string } | undefined;
+      if (row?.id) {
+        const docId = sanitizeDocId(row.id);
+        return {
+          docId,
+          docRef: firestore.collection(SUBSCRIBERS_COLLECTION).doc(docId),
+          resolvedEmail: cleanEmail,
+          resolvedClientCode: cleanClientCode || null,
+        };
+      }
+    } catch {
+      // Non-fatal: continue to Firestore lookup
+    }
+
+    // 2. Fallback: look up existing document by exact email match in Firestore `subscribers`
+    const byEmailSnap = await firestore
+      .collection(SUBSCRIBERS_COLLECTION)
+      .where('email', '==', cleanEmail)
+      .limit(1)
+      .get();
+
+    if (!byEmailSnap.empty) {
+      const existingDoc = byEmailSnap.docs[0];
+      const existingData = existingDoc.data() || {};
+      const docCc = normalizeClientCode(
+        existingData.client_code || existingData.clientId || existingData.angelClientId || cleanClientCode
+      );
       return {
-        docId,
-        docRef: firestore.collection(SUBSCRIBERS_COLLECTION).doc(docId),
+        docId: existingDoc.id,
+        docRef: existingDoc.ref,
+        resolvedEmail: cleanEmail,
+        resolvedClientCode: docCc || null,
       };
     }
-  } catch {
-    // Non-fatal: continue to Firestore lookup
   }
 
-  // 2. Fallback: look up existing document by exact email match in Firestore `subscribers`
-  const byEmailSnap = await firestore
-    .collection(SUBSCRIBERS_COLLECTION)
-    .where('email', '==', cleanEmail)
-    .limit(1)
-    .get();
-
-  if (!byEmailSnap.empty) {
-    const existingDoc = byEmailSnap.docs[0];
-    return {
-      docId: existingDoc.id,
-      docRef: existingDoc.ref,
-    };
+  // 3. Look up by Angel One Client ID in Firestore `subscribers` (supports pinned client routing e.g. AABP960143)
+  if (cleanClientCode) {
+    const clientFields = ['client_code', 'clientId', 'angelClientId', 'angel_client_id'];
+    for (const field of clientFields) {
+      const byClientSnap = await firestore
+        .collection(SUBSCRIBERS_COLLECTION)
+        .where(field, '==', cleanClientCode)
+        .limit(1)
+        .get();
+      if (!byClientSnap.empty) {
+        const existingDoc = byClientSnap.docs[0];
+        const existingData = existingDoc.data() || {};
+        const docEmail = normalizeEmail(existingData.email || cleanEmail);
+        return {
+          docId: existingDoc.id,
+          docRef: existingDoc.ref,
+          resolvedEmail: docEmail,
+          resolvedClientCode: cleanClientCode,
+        };
+      }
+    }
   }
 
-  // 3. Deterministic isolated doc ID scoped to this subscriber's email
-  const fallbackId = `sub_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 24)}`;
+  // 4. Deterministic isolated doc ID scoped to this subscriber's email or client code
+  const seed = cleanEmail || `client:${cleanClientCode}`;
+  const fallbackId = `sub_${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24)}`;
   return {
     docId: fallbackId,
     docRef: firestore.collection(SUBSCRIBERS_COLLECTION).doc(fallbackId),
+    resolvedEmail: cleanEmail,
+    resolvedClientCode: cleanClientCode || null,
   };
 }
 
 async function readSubscriberProxyFromFirestore(
-  emailRaw: string
+  emailRaw?: string | null,
+  clientCodeRaw?: string | null
 ): Promise<{ docRef: DocumentReference; record: SubscriberProxyStoredRecord }> {
-  const cleanEmail = normalizeEmail(emailRaw);
+  const initialEmail = normalizeEmail(emailRaw);
+  const initialCc = normalizeClientCode(clientCodeRaw) || lookupClientCodeFromSqliteByEmail(initialEmail);
   try {
-    const { docId, docRef } = await resolveSubscriberFirestoreDocRef(cleanEmail);
+    const { docId, docRef, resolvedEmail, resolvedClientCode } =
+      await resolveSubscriberFirestoreDocRef(initialEmail, initialCc);
     const snap = await docRef.get();
     const record = parseStoredProxyFields(docId, snap.exists ? snap.data() : undefined);
-    if (record.proxy_enabled) {
-      knownProxyEnabledEmails.add(cleanEmail);
-    } else {
-      knownProxyEnabledEmails.delete(cleanEmail);
+    const effectiveCc = normalizeClientCode(record.client_code || resolvedClientCode || initialCc);
+    if (effectiveCc) {
+      record.client_code = effectiveCc;
     }
-    subscriberProxyCache.set(cleanEmail, { fetchedAtMs: Date.now(), record });
+    const isPinned = isPinnedProxyClientCode(effectiveCc);
+    if (isPinned) {
+      record.proxy_enabled = true;
+      knownProxyEnabledClientCodes.add(effectiveCc);
+    }
+
+    const cacheKeyEmail = resolvedEmail || initialEmail;
+    if (cacheKeyEmail && effectiveCc) {
+      knownEmailToClientCode.set(cacheKeyEmail, effectiveCc);
+    }
+    if (record.proxy_enabled) {
+      if (cacheKeyEmail) knownProxyEnabledEmails.add(cacheKeyEmail);
+      if (effectiveCc) knownProxyEnabledClientCodes.add(effectiveCc);
+    } else if (!isPinned) {
+      if (cacheKeyEmail) knownProxyEnabledEmails.delete(cacheKeyEmail);
+      if (effectiveCc) knownProxyEnabledClientCodes.delete(effectiveCc);
+    }
+
+    const now = Date.now();
+    if (cacheKeyEmail) {
+      subscriberProxyCache.set(cacheKeyEmail, { fetchedAtMs: now, record });
+    }
+    if (effectiveCc) {
+      subscriberProxyCache.set(`cc:${effectiveCc}`, { fetchedAtMs: now, record });
+    }
     return { docRef, record };
   } catch (err: any) {
     if (err instanceof SubscriberProxyError) throw err;
@@ -485,11 +657,79 @@ async function readSubscriberProxyFromFirestore(
   }
 }
 
-export function invalidateSubscriberProxyCache(emailRaw?: string | null): void {
+export function invalidateSubscriberProxyCache(
+  emailRaw?: string | null,
+  clientCodeRaw?: string | null
+): void {
   const cleanEmail = normalizeEmail(emailRaw);
+  const cc = normalizeClientCode(clientCodeRaw) || (cleanEmail ? knownEmailToClientCode.get(cleanEmail) : null);
   if (cleanEmail) {
     subscriberProxyCache.delete(cleanEmail);
   }
+  if (cc) {
+    subscriberProxyCache.delete(`cc:${cc}`);
+  }
+  verifiedOutboundIpCache.clear();
+}
+
+async function verifyProxyOutboundIpCached(
+  record: SubscriberProxyStoredRecord,
+  httpsAgent: HttpsProxyAgent<string>,
+  expectedIp: string | null,
+  forceFresh = false
+): Promise<string> {
+  const cacheKey = `${record.proxy_host}:${record.proxy_port}:${record.proxy_user}:${expectedIp || 'ANY'}`;
+  if (!forceFresh) {
+    const cached = verifiedOutboundIpCache.get(cacheKey);
+    if (cached && Date.now() - cached.verifiedAtMs <= OUTBOUND_IP_VERIFY_CACHE_TTL_MS) {
+      if (expectedIp && cached.outboundIp !== expectedIp) {
+        throw new SubscriberProxyError(
+          `Dedicated static proxy returned outbound IP ${cached.outboundIp}, expected ${expectedIp}. Request blocked (fail-closed).`,
+          { statusCode: 502, errorCode: 'SUBSCRIBER_PROXY_IP_MISMATCH' }
+        );
+      }
+      return cached.outboundIp;
+    }
+  }
+
+  const secrets = [record.proxy_pass, record.proxy_user];
+  let outboundIp = '';
+  try {
+    const response = await axios.get(IPIFY_VERIFY_URL, {
+      httpsAgent,
+      proxy: false,
+      timeout: 12000,
+      maxRedirects: 0,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Profitbull-ProxyVerify/1.0',
+      },
+    });
+    outboundIp = String(response?.data?.ip || '').trim();
+  } catch (err: any) {
+    const cleanReason = describeProxyNetworkError(err, secrets);
+    throw new SubscriberProxyError(
+      `Dedicated Static Proxy outbound IP check failed (${cleanReason}). Request blocked (fail-closed — shared Cloud Run server IP fallback is disabled).`,
+      { statusCode: 502, errorCode: 'SUBSCRIBER_PROXY_CONNECTION_FAILED' }
+    );
+  }
+
+  if (!outboundIp || net.isIP(outboundIp) === 0) {
+    throw new SubscriberProxyError(
+      'Dedicated Static Proxy connected, but IP verification endpoint did not return a valid IPv4 address. Request blocked (fail-closed).',
+      { statusCode: 502, errorCode: 'SUBSCRIBER_PROXY_IP_MISMATCH' }
+    );
+  }
+
+  if (expectedIp && outboundIp !== expectedIp) {
+    throw new SubscriberProxyError(
+      `Strict Static Proxy IP mismatch: proxy egress returned ${outboundIp}, but subscriber requires dedicated static IP ${expectedIp}. Order/login blocked (fail-closed — no fallback to Cloud Run IP).`,
+      { statusCode: 502, errorCode: 'SUBSCRIBER_PROXY_IP_MISMATCH' }
+    );
+  }
+
+  verifiedOutboundIpCache.set(cacheKey, { verifiedAtMs: Date.now(), outboundIp });
+  return outboundIp;
 }
 
 export async function getSubscriberProxyPublic(
@@ -668,15 +908,18 @@ export async function verifySubscriberProxyIp(
 
 /**
  * Minimal outbound SmartAPI routing hook for subscribers.
- * - If subscriber has `proxy_enabled === true` in Firestore:
- *     - Routes the SmartAPI request through `HttpsProxyAgent` (`proxy: false`).
- *     - Fail-closed: if any of the 4 fields is missing/invalid or the proxy fails to connect,
- *       throws `SubscriberProxyError` and NEVER falls back to the shared Cloud Run IP.
- * - If `proxy_enabled` is false or not set:
+ * - Strictly fail-closed when `proxy_enabled === true` in Firestore OR when `clientCode`
+ *   matches a pinned dedicated proxy subscriber (e.g. Lavi `AABP960143` -> `82.38.233.67`):
+ *     - NEVER falls back to the shared Cloud Run subnet IP (`35.221.206.159`), even on cold start
+ *       or Firestore errors.
+ *     - Verifies live egress IP equals the pinned IP (`82.38.233.67`) before sending any login/order.
+ *     - Routes SmartAPI through `HttpsProxyAgent` (`proxy: false`).
+ * - For non-pinned subscribers with `proxy_enabled` false/unset:
  *     - Returns `{ handled: false }` so existing SmartAPI routing runs untouched.
  */
 export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
-  subscriberEmail: string;
+  subscriberEmail?: string | null;
+  clientCode?: string | null;
   targetUrl: string;
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
@@ -687,37 +930,77 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
   | { handled: true; ok: boolean; status: number; rawText: string; outboundIpUsed: string | null }
 > {
   const cleanEmail = normalizeEmail(params.subscriberEmail);
-  if (!cleanEmail) {
+  const explicitCc =
+    normalizeClientCode(params.clientCode) ||
+    (cleanEmail ? getSubscriberClientCodeByEmail(cleanEmail) : null) ||
+    '';
+
+  const isCallerPinned = isPinnedProxyClientCode(explicitCc);
+  const expectedIpFromCaller = isCallerPinned ? PINNED_SUBSCRIBER_PROXIES[explicitCc].expectedOutboundIp : null;
+
+  if (!cleanEmail && !explicitCc) {
     return { handled: false };
   }
 
+  const label = explicitCc ? `${explicitCc}${cleanEmail ? ` (${cleanEmail})` : ''}` : cleanEmail;
+
   let record: SubscriberProxyStoredRecord | null = null;
-  const cached = subscriberProxyCache.get(cleanEmail);
-  if (cached && Date.now() - cached.fetchedAtMs <= PROXY_CACHE_TTL_MS) {
+  const cachedByEmail = cleanEmail ? subscriberProxyCache.get(cleanEmail) : undefined;
+  const cachedByCc = explicitCc ? subscriberProxyCache.get(`cc:${explicitCc}`) : undefined;
+  const cached =
+    cachedByEmail && Date.now() - cachedByEmail.fetchedAtMs <= PROXY_CACHE_TTL_MS
+      ? cachedByEmail
+      : cachedByCc && Date.now() - cachedByCc.fetchedAtMs <= PROXY_CACHE_TTL_MS
+      ? cachedByCc
+      : undefined;
+
+  if (cached) {
     record = cached.record;
   } else {
     try {
-      const fresh = await readSubscriberProxyFromFirestore(cleanEmail);
+      const fresh = await readSubscriberProxyFromFirestore(cleanEmail, explicitCc);
       record = fresh.record;
     } catch (err: any) {
-      // Fail-closed if this subscriber is known to have static proxy enabled
-      if (knownProxyEnabledEmails.has(cleanEmail)) {
-        const msg =
-          'Your dedicated Static IP Proxy is enabled, but proxy settings could not be verified from Firestore. Order blocked (fail-closed — shared server IP fallback prevented).';
-        console.error(`[SUBSCRIBER_PROXY][FAIL_CLOSED] ${cleanEmail}: ${err?.message || msg}`);
+      // STRICT FAIL-CLOSED: Never fall back to default Cloud Run IP (35.221.206.159)
+      // for pinned clients (AABP960143) or any subscriber known to use a static proxy.
+      if (
+        isCallerPinned ||
+        (explicitCc && knownProxyEnabledClientCodes.has(explicitCc)) ||
+        (cleanEmail && knownProxyEnabledEmails.has(cleanEmail))
+      ) {
+        const msg = expectedIpFromCaller
+          ? `Strict static proxy (${expectedIpFromCaller}) required for ${label}, but proxy settings could not be loaded from Firestore (${err?.message || 'Firestore unavailable'}). Request/order blocked (fail-closed — fallback to shared server IP disabled).`
+          : `Your dedicated Static IP Proxy is enabled, but proxy settings could not be verified from Firestore. Order blocked (fail-closed — shared server IP fallback prevented).`;
+        console.error(`[SUBSCRIBER_PROXY][FAIL_CLOSED_FIRESTORE] ${label}: ${err?.message || msg}`);
         throw new SubscriberProxyError(msg, {
           statusCode: 503,
           errorCode: 'SUBSCRIBER_PROXY_FIRESTORE_ERROR',
         });
       }
-      // If Firestore is not accessible for a user without a configured static proxy,
-      // leave existing behavior untouched so current users aren't disrupted.
+      // Non-pinned subscriber without configured proxy: keep existing behavior untouched
       return { handled: false };
     }
   }
 
-  if (!record || record.proxy_enabled !== true) {
+  const resolvedCc = normalizeClientCode(record?.client_code || explicitCc);
+  const isPinned = isCallerPinned || isPinnedProxyClientCode(resolvedCc);
+  const expectedIp =
+    expectedIpFromCaller ||
+    (resolvedCc && PINNED_SUBSCRIBER_PROXIES[resolvedCc]
+      ? PINNED_SUBSCRIBER_PROXIES[resolvedCc].expectedOutboundIp
+      : null);
+
+  if (!isPinned && (!record || record.proxy_enabled !== true)) {
     return { handled: false };
+  }
+
+  if (!record) {
+    const msg = `Strict static proxy (${expectedIp || 'dedicated'}) required for ${label}, but no Firestore proxy configuration record was found. Request/order blocked (fail-closed).`;
+    console.error(`[SUBSCRIBER_PROXY][FAIL_CLOSED_MISSING_DOC] ${label}: ${msg}`);
+    throw new SubscriberProxyError(msg, {
+      statusCode: 400,
+      errorCode: 'SUBSCRIBER_PROXY_INCOMPLETE',
+    });
   }
 
   // Fail-closed check: all 4 fields must be present and valid
@@ -728,8 +1011,10 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
   if (!record.proxy_pass) missing.push('proxy_pass');
 
   if (missing.length > 0) {
-    const msg = `Static Proxy is enabled for your account, but required proxy fields are missing (${missing.join(', ')}). Order blocked to prevent fallback to shared server IP — update "My Static IP / Proxy Settings".`;
-    console.error(`[SUBSCRIBER_PROXY][BLOCKED_INCOMPLETE] ${cleanEmail}: ${msg}`);
+    const msg = `Static Proxy is strictly required for ${label}${
+      expectedIp ? ` (${expectedIp})` : ''
+    }, but required Firestore proxy fields are missing (${missing.join(', ')}). Order/login blocked (fail-closed — shared Cloud Run server IP fallback is disabled).`;
+    console.error(`[SUBSCRIBER_PROXY][BLOCKED_INCOMPLETE] ${label}: ${msg}`);
     throw new SubscriberProxyError(msg, {
       statusCode: 400,
       errorCode: 'SUBSCRIBER_PROXY_INCOMPLETE',
@@ -741,12 +1026,19 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
     await assertResolvedProxyHostIsPublic(record.proxy_host);
     httpsAgent = buildProxyAgentFromConfig(record);
   } catch (err: any) {
-    const msg = `Static Proxy configuration is invalid (${err?.message || 'invalid host/port'}). Order blocked to prevent fallback to shared server IP.`;
-    console.error(`[SUBSCRIBER_PROXY][BLOCKED_INVALID] ${cleanEmail}: ${msg}`);
+    const msg = `Static Proxy configuration is invalid (${err?.message || 'invalid host/port'}). Order/login blocked (fail-closed — shared server IP fallback prevented).`;
+    console.error(`[SUBSCRIBER_PROXY][BLOCKED_INVALID] ${label}: ${msg}`);
     throw new SubscriberProxyError(msg, {
       statusCode: 400,
       errorCode: 'SUBSCRIBER_PROXY_INCOMPLETE',
     });
+  }
+
+  // For pinned subscribers (e.g. Lavi AABP960143 -> 82.38.233.67), strictly verify actual egress IP
+  // matches expectedIp before dispatching ANY SmartAPI login/token/order call.
+  let verifiedOutboundIp: string | null = null;
+  if (expectedIp) {
+    verifiedOutboundIp = await verifyProxyOutboundIpCached(record, httpsAgent, expectedIp, false);
   }
 
   const requestHeaders: Record<string, string> = {
@@ -758,9 +1050,11 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
     requestHeaders[k] = v;
   }
 
-  // Align Angel One X-ClientPublicIP header with the subscriber's dedicated static IPv4 when known
+  // Align Angel One X-ClientPublicIP header strictly with the verified dedicated static IPv4
   const dedicatedIp =
-    record.proxy_verified_ip && net.isIP(record.proxy_verified_ip) === 4
+    verifiedOutboundIp && net.isIP(verifiedOutboundIp) === 4
+      ? verifiedOutboundIp
+      : record.proxy_verified_ip && net.isIP(record.proxy_verified_ip) === 4
       ? record.proxy_verified_ip
       : net.isIP(record.proxy_host) === 4
       ? record.proxy_host
@@ -798,11 +1092,194 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
     const cleanReason = describeProxyNetworkError(err, secrets);
     const msg = `Dedicated Static Proxy connection failed (${cleanReason}). Request/order blocked (fail-closed — shared Cloud Run server IP fallback is disabled).`;
     console.error(
-      `[SUBSCRIBER_PROXY][FAIL_CLOSED_CONNECT] ${cleanEmail} -> ${params.targetUrl}: ${cleanReason}`
+      `[SUBSCRIBER_PROXY][FAIL_CLOSED_CONNECT] ${label} -> ${params.targetUrl}: ${cleanReason}`
     );
     throw new SubscriberProxyError(msg, {
       statusCode: 502,
       errorCode: 'SUBSCRIBER_PROXY_CONNECTION_FAILED',
     });
   }
+}
+
+export interface SubscriberProxyReadinessReport {
+  ok: boolean;
+  subscriberId: string | null;
+  email: string;
+  clientId: string | null;
+  isPinned: boolean;
+  expectedIp: string | null;
+  proxyEnabled: boolean;
+  proxyHost: string | null;
+  proxyPort: number | null;
+  proxyUserMasked: string | null;
+  hasPassword: boolean;
+  proxyIpUsed: string | null;
+  ipMatch: boolean;
+  firestoreReadable: boolean;
+  firestoreError: string | null;
+  autoTradingEnabled: boolean;
+  globalAutoTradingEnabled: boolean;
+  executionMode: string;
+  autoTradingSynced: boolean;
+  proxyError: string | null;
+  checkedAtIst: string;
+}
+
+function maskProxyUser(user: string): string | null {
+  const s = String(user || '').trim();
+  if (!s) return null;
+  if (s.length <= 4) return '***';
+  return `${s.slice(0, 2)}***${s.slice(-2)}`;
+}
+
+/**
+ * Admin diagnostic check for a subscriber's dedicated static proxy & execution sync.
+ * Strictly reads Firestore proxy fields (never returns `proxy_pass`), performs a fresh
+ * outbound IP check via `https://api.ipify.org?format=json` through the proxy, verifies
+ * IP matches any pinned IP (e.g. `AABP960143 -> 82.38.233.67`), and checks
+ * `subscriber_execution_state/{subscriberId}` alignment.
+ */
+export async function testSubscriberProxyAndReadiness(params: {
+  subscriberId: string | null;
+  email: string;
+  clientCode: string | null;
+  fallbackAutoTradingEnabled?: boolean;
+  fallbackGlobalAutoEnabled?: boolean;
+  fallbackExecutionMode?: string;
+}): Promise<SubscriberProxyReadinessReport> {
+  const cleanEmail = normalizeEmail(params.email);
+  const cleanCc =
+    normalizeClientCode(params.clientCode) || getSubscriberClientCodeByEmail(cleanEmail) || null;
+  const isPinned = isPinnedProxyClientCode(cleanCc);
+  const expectedIp =
+    cleanCc && PINNED_SUBSCRIBER_PROXIES[cleanCc]
+      ? PINNED_SUBSCRIBER_PROXIES[cleanCc].expectedOutboundIp
+      : null;
+
+  const checkedAtIst =
+    new Date().toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }) + ' IST';
+
+  let firestoreReadable = false;
+  let firestoreError: string | null = null;
+  let record: SubscriberProxyStoredRecord | null = null;
+  let docRef: DocumentReference | null = null;
+
+  try {
+    const res = await readSubscriberProxyFromFirestore(cleanEmail, cleanCc);
+    record = res.record;
+    docRef = res.docRef;
+    firestoreReadable = true;
+  } catch (err: any) {
+    firestoreError = err?.message || 'Failed to read subscriber proxy config from Firestore.';
+  }
+
+  let autoTradingEnabled = Boolean(params.fallbackAutoTradingEnabled);
+  let globalAutoTradingEnabled = Boolean(params.fallbackGlobalAutoEnabled);
+  let executionMode = String(params.fallbackExecutionMode || 'PAPER').toUpperCase();
+  let autoTradingSynced = false;
+
+  if (params.subscriberId) {
+    try {
+      const firestore = getAdminFirestore();
+      const execSnap = await firestore
+        .collection('subscriber_execution_state')
+        .doc(sanitizeDocId(params.subscriberId))
+        .get();
+      if (execSnap.exists) {
+        const d = execSnap.data() || {};
+        autoTradingEnabled = d.autoTradingEnabled === true;
+        globalAutoTradingEnabled = d.globalAutoTradingEnabled === true;
+        executionMode = String(d.executionMode || executionMode).toUpperCase();
+        autoTradingSynced = true;
+      }
+    } catch {
+      // Keep fallback state; surface clearly in report
+    }
+  }
+
+  let proxyIpUsed: string | null = null;
+  let ipMatch = false;
+  let proxyError: string | null = null;
+
+  if (record) {
+    const missing: string[] = [];
+    if (!record.proxy_host) missing.push('proxy_host');
+    if (!record.proxy_port) missing.push('proxy_port');
+    if (!record.proxy_user) missing.push('proxy_user');
+    if (!record.proxy_pass) missing.push('proxy_pass');
+
+    if (missing.length > 0) {
+      proxyError = `Missing Firestore proxy fields: ${missing.join(', ')}.`;
+    } else {
+      try {
+        await assertResolvedProxyHostIsPublic(record.proxy_host);
+        const httpsAgent = buildProxyAgentFromConfig(record);
+        proxyIpUsed = await verifyProxyOutboundIpCached(record, httpsAgent, expectedIp, true);
+        ipMatch = expectedIp ? proxyIpUsed === expectedIp : Boolean(proxyIpUsed);
+        if (docRef && proxyIpUsed && ipMatch) {
+          await docRef
+            .set(
+              {
+                proxy_verified_ip: proxyIpUsed,
+                proxy_updated_at: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+            .catch(() => {});
+          invalidateSubscriberProxyCache(cleanEmail, cleanCc);
+        }
+      } catch (err: any) {
+        proxyError = err?.message || 'Proxy verification failed.';
+        const ipInMsg = String(proxyError).match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
+        if (ipInMsg && err?.errorCode === 'SUBSCRIBER_PROXY_IP_MISMATCH') {
+          proxyIpUsed = ipInMsg[0];
+        }
+        ipMatch = false;
+      }
+    }
+  } else if (!proxyError) {
+    proxyError = firestoreError || 'Subscriber proxy document could not be loaded from Firestore.';
+  }
+
+  const effectiveExpectedIp = expectedIp || record?.proxy_verified_ip || (record && net.isIP(record.proxy_host) === 4 ? record.proxy_host : null);
+
+  return {
+    ok: Boolean(
+      firestoreReadable &&
+        !proxyError &&
+        ipMatch &&
+        autoTradingEnabled &&
+        globalAutoTradingEnabled &&
+        executionMode === 'LIVE'
+    ),
+    subscriberId: params.subscriberId,
+    email: cleanEmail,
+    clientId: cleanCc || record?.client_code || null,
+    isPinned,
+    expectedIp: effectiveExpectedIp,
+    proxyEnabled: Boolean(record?.proxy_enabled || isPinned),
+    proxyHost: record?.proxy_host || null,
+    proxyPort: record?.proxy_port || null,
+    proxyUserMasked: record?.proxy_user ? maskProxyUser(record.proxy_user) : null,
+    hasPassword: Boolean(record?.proxy_pass),
+    proxyIpUsed,
+    ipMatch,
+    firestoreReadable,
+    firestoreError,
+    autoTradingEnabled,
+    globalAutoTradingEnabled,
+    executionMode,
+    autoTradingSynced,
+    proxyError,
+    checkedAtIst,
+  };
 }

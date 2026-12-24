@@ -12,6 +12,7 @@ import {
   LogOut,
   Plus,
   Search,
+  ShieldCheck,
   Target,
   UserCheck,
   UserX,
@@ -153,6 +154,58 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   const [profitLockModalMode, setProfitLockModalMode] = useState<'SUBSCRIBER' | 'GLOBAL'>('GLOBAL');
   const [profitLockTargetSub, setProfitLockTargetSub] =
     useState<AdminProfitLockTargetSubscriber | null>(null);
+
+  // Admin "Test Proxy & 1-Lot Verification" modal state
+  const [proxyTestResult, setProxyTestResult] = useState<{
+    open: boolean;
+    loading: boolean;
+    targetLabel: string;
+    data: any | null;
+    error: string | null;
+  }>({ open: false, loading: false, targetLabel: '', data: null, error: null });
+
+  const handleTestProxyAndOneLot = async (rec: ApprovedEmailRecord) => {
+    const label = rec.fullName || rec.mobileNumber || rec.email;
+    setProxyTestResult({
+      open: true,
+      loading: true,
+      targetLabel: label,
+      data: null,
+      error: null,
+    });
+    setBusyId(`proxy-test-${rec.id}`);
+    try {
+      const res = await authFetch(
+        `/api/admin/subscribers/${encodeURIComponent(rec.id)}/test-proxy-and-1lot`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ symbol: 'NIFTY' }),
+        }
+      );
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Proxy & 1-lot check failed.');
+      }
+      setProxyTestResult({
+        open: true,
+        loading: false,
+        targetLabel: label,
+        data: json,
+        error: null,
+      });
+    } catch (err: any) {
+      setProxyTestResult({
+        open: true,
+        loading: false,
+        targetLabel: label,
+        data: null,
+        error: err?.message || 'Could not reach proxy verification endpoint.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const openGlobalProfitLockModal = () => {
     setProfitLockTargetSub(null);
@@ -1130,6 +1183,16 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                               <Target size={12} />
                               <span>Target / TSL</span>
                             </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `proxy-test-${rec.id}`}
+                              onClick={() => handleTestProxyAndOneLot(rec)}
+                              title="Verify dedicated static IP proxy egress & 1-lot execution readiness (dry-run)"
+                              className="px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                            >
+                              <ShieldCheck size={12} />
+                              <span>{busyId === `proxy-test-${rec.id}` ? 'Testing...' : 'Test Proxy & 1-Lot'}</span>
+                            </button>
                             {rec.subscriberId && (
                               <button
                                 type="button"
@@ -1298,6 +1361,166 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+        )}
+
+        {/* Dedicated Static Proxy & 1-Lot Verification Modal */}
+        {proxyTestResult.open && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+            <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0B1220] shadow-2xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-sky-400" />
+                  <h3 className="text-sm font-bold text-white">
+                    Proxy &amp; 1-Lot Verification — {proxyTestResult.targetLabel}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setProxyTestResult({
+                      open: false,
+                      loading: false,
+                      targetLabel: '',
+                      data: null,
+                      error: null,
+                    })
+                  }
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-4 space-y-3 text-xs">
+                {proxyTestResult.loading ? (
+                  <div className="py-6 text-center text-slate-300">
+                    Checking Firestore proxy settings, outbound IP egress, live session &amp; 1-lot contract...
+                  </div>
+                ) : proxyTestResult.error ? (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-200">
+                    {proxyTestResult.error}
+                  </div>
+                ) : proxyTestResult.data ? (
+                  <>
+                    <div
+                      className={`rounded-lg border px-3 py-2 font-semibold ${
+                        proxyTestResult.data.ready
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                      }`}
+                    >
+                      {proxyTestResult.data.ready
+                        ? 'READY: Strict proxy IP verified, live session active, auto-trading synced & 1-lot contract valid.'
+                        : 'NOT READY (Fail-Closed): Review the failed checks below before live trading.'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">Client ID</div>
+                        <div className="text-white font-bold">
+                          {proxyTestResult.data.clientId || 'Not Linked'}
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">Expected Static IP</div>
+                        <div className="text-sky-300 font-bold">
+                          {proxyTestResult.data.expectedIp || 'Any Verified'}
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">Actual Proxy Egress IP</div>
+                        <div
+                          className={`font-bold ${
+                            proxyTestResult.data.ipMatch ? 'text-emerald-300' : 'text-rose-300'
+                          }`}
+                        >
+                          {proxyTestResult.data.proxyIpUsed || 'BLOCKED'}
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">Proxy Host / Port</div>
+                        <div className="text-slate-200">
+                          {proxyTestResult.data.proxyHost
+                            ? `${proxyTestResult.data.proxyHost}:${proxyTestResult.data.proxyPort || '—'}`
+                            : 'Missing'}
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">Auto-Trade Sync</div>
+                        <div
+                          className={
+                            proxyTestResult.data.autoTradingEnabled &&
+                            proxyTestResult.data.globalAutoTradingEnabled &&
+                            proxyTestResult.data.executionMode === 'LIVE'
+                              ? 'text-emerald-300 font-semibold'
+                              : 'text-amber-300 font-semibold'
+                          }
+                        >
+                          sub={String(proxyTestResult.data.autoTradingEnabled)} · global=
+                          {String(proxyTestResult.data.globalAutoTradingEnabled)} ·{' '}
+                          {proxyTestResult.data.executionMode}
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070D19] border border-slate-800 p-2">
+                        <div className="text-slate-500">SmartAPI Session / RMS</div>
+                        <div
+                          className={
+                            proxyTestResult.data.sessionLive ? 'text-emerald-300 font-semibold' : 'text-rose-300 font-semibold'
+                          }
+                        >
+                          {proxyTestResult.data.sessionLive ? 'LIVE' : 'NOT LIVE'}
+                          {typeof proxyTestResult.data.rmsAvailable === 'number'
+                            ? ` · ₹${proxyTestResult.data.rmsAvailable.toLocaleString('en-IN')}`
+                            : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#070D19] border border-slate-800 p-2 text-[11px]">
+                      <div className="text-slate-500">1-Lot Scrip Master Check (Dry-Run)</div>
+                      <div
+                        className={
+                          proxyTestResult.data.oneLotReady ? 'text-emerald-300 font-mono' : 'text-rose-300'
+                        }
+                      >
+                        {proxyTestResult.data.oneLotReady
+                          ? proxyTestResult.data.oneLotContract
+                          : proxyTestResult.data.oneLotError || 'Unavailable'}
+                      </div>
+                    </div>
+                    {(proxyTestResult.data.proxyError ||
+                      proxyTestResult.data.firestoreError ||
+                      proxyTestResult.data.rmsError) && (
+                      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-200 space-y-1">
+                        {proxyTestResult.data.proxyError && <div>Proxy: {proxyTestResult.data.proxyError}</div>}
+                        {proxyTestResult.data.firestoreError && (
+                          <div>Firestore: {proxyTestResult.data.firestoreError}</div>
+                        )}
+                        {proxyTestResult.data.rmsError && <div>RMS: {proxyTestResult.data.rmsError}</div>}
+                      </div>
+                    )}
+                    <div className="text-[10px] text-slate-500 font-mono">
+                      Checked at {proxyTestResult.data.checkedAtIst} · Dry-run check only (no order placed). Password is never displayed.
+                    </div>
+                  </>
+                ) : null}
+                <div className="flex justify-end pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProxyTestResult({
+                        open: false,
+                        loading: false,
+                        targetLabel: '',
+                        data: null,
+                        error: null,
+                      })
+                    }
+                    className="h-8 px-4 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         )}

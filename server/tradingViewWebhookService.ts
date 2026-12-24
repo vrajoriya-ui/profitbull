@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { getDb } from './db';
-import { APP_CONFIG_COLLECTION, getAdminFirestore } from './firebaseAdminFirestore';
+import {
+  APP_CONFIG_COLLECTION,
+  SUBSCRIBER_EXECUTION_STATE_COLLECTION,
+  getAdminFirestore,
+} from './firebaseAdminFirestore';
+import { getPinnedProxyExpectedIp } from './subscriberProxyService';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
@@ -61,6 +66,9 @@ export type WebhookExecutionStatus =
 export interface WebhookAccountExecutionResult {
   account: string;
   role: 'ADMIN' | 'SUBSCRIBER';
+  clientId?: string | null;
+  proxyIpUsed?: string | null;
+  orderStatus?: string | null;
   status: 'ORDER_PLACED' | 'ORDER_FAILED';
   orderId: string | null;
   tradingsymbol: string | null;
@@ -625,12 +633,14 @@ export function normalizeWebhookInstrument(
     };
   }
 
-  // PART C.6: NSE:BANKNIFTY / BANKNIFTY & NSE:NIFTY / NIFTY / NIFTY50 -> NFO CE/PE option chain
-  if (
+  // PART C.6: NSE:BANKNIFTY / NFO:BANKNIFTY / BANKNIFTY1! & NSE:NIFTY / NFO:NIFTY / NIFTY50 / NIFTY1! -> NFO CE/PE option chain
+  const isBankNiftyAlias =
     strippedContinuous === 'BANKNIFTY' ||
     strippedContinuous === 'BANK_NIFTY' ||
-    strippedContinuous === 'NIFTYBANK'
-  ) {
+    strippedContinuous === 'NIFTYBANK' ||
+    strippedContinuous === 'BANK NIFTY' ||
+    (exchPart === 'NFO' && /^BANKNIFTY[\w\d]*$/.test(strippedContinuous));
+  if (isBankNiftyAlias) {
     if (exchPart && exchPart !== 'NFO' && exchPart !== 'NSE' && exchPart !== 'AUTO') {
       return {
         supported: false,
@@ -650,12 +660,13 @@ export function normalizeWebhookInstrument(
     };
   }
 
-  if (
+  const isNiftyAlias =
     strippedContinuous === 'NIFTY' ||
     strippedContinuous === 'NIFTY50' ||
     strippedContinuous === 'NIFTY_50' ||
-    strippedContinuous === 'NIFTY 50'
-  ) {
+    strippedContinuous === 'NIFTY 50' ||
+    (exchPart === 'NFO' && /^NIFTY(?!BANK|FIN|MID|NEXT)[\w\d]*$/.test(strippedContinuous));
+  if (isNiftyAlias) {
     if (exchPart && exchPart !== 'NFO' && exchPart !== 'NSE' && exchPart !== 'AUTO') {
       return {
         supported: false,
@@ -1024,12 +1035,17 @@ function getTodayAdminRiskMetrics(dateStr: string): {
 
 interface EligibleWebhookAccount {
   account: string; // Masked/short identifier for logs (email or "admin")
+  subscriberId: string | null;
   subscriberEmail: string | null;
+  clientCode: string | null;
   role: 'ADMIN' | 'SUBSCRIBER';
   ctx: AngelBrokerSessionContext;
 }
 
-function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
+async function getEligibleExecutionAccountsFresh(
+  globalAutoTradingEnabled: boolean,
+  globalTradingMode: 'LIVE' | 'PAPER'
+): Promise<EligibleWebhookAccount[]> {
   const adminEmail = String(process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com')
     .trim()
     .toLowerCase();
@@ -1037,7 +1053,9 @@ function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
   const accounts: EligibleWebhookAccount[] = [
     {
       account: adminEmail || 'admin',
+      subscriberId: null,
       subscriberEmail: null,
+      clientCode: null,
       role: 'ADMIN',
       ctx: {
         subscriberEmail: null,
@@ -1046,11 +1064,59 @@ function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
     },
   ];
 
+  // Read live subscriber execution states from Firestore (`subscriber_execution_state` and fallback `subscriber_execution_status`)
+  const firestoreStateById = new Map<
+    string,
+    {
+      autoTradingEnabled: boolean;
+      globalAutoTradingEnabled: boolean;
+      executionMode: string;
+    }
+  >();
+  try {
+    const firestore = getAdminFirestore();
+    const stateSnap = await firestore.collection(SUBSCRIBER_EXECUTION_STATE_COLLECTION).get();
+    for (const docSnap of stateSnap.docs) {
+      const d = docSnap.data() || {};
+      firestoreStateById.set(docSnap.id, {
+        autoTradingEnabled: d.autoTradingEnabled === true,
+        globalAutoTradingEnabled:
+          typeof d.globalAutoTradingEnabled === 'boolean'
+            ? d.globalAutoTradingEnabled
+            : globalAutoTradingEnabled,
+        executionMode: String(d.executionMode || globalTradingMode).toUpperCase(),
+      });
+    }
+    if (firestoreStateById.size === 0) {
+      const altSnap = await firestore.collection('subscriber_execution_status').get().catch(() => null);
+      if (altSnap && !altSnap.empty) {
+        for (const docSnap of altSnap.docs) {
+          const d = docSnap.data() || {};
+          firestoreStateById.set(docSnap.id, {
+            autoTradingEnabled: d.autoTradingEnabled === true,
+            globalAutoTradingEnabled:
+              typeof d.globalAutoTradingEnabled === 'boolean'
+                ? d.globalAutoTradingEnabled
+                : globalAutoTradingEnabled,
+            executionMode: String(d.executionMode || globalTradingMode).toUpperCase(),
+          });
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn(
+      `[TV_WEBHOOK][FIRESTORE_EXEC_STATE_WARN] Could not read subscriber_execution_state: ${
+        err?.message || err
+      }`
+    );
+  }
+
   try {
     const db = getDb();
     const rows = db
       .prepare(
-        `SELECT DISTINCT a.email, a.status, a.is_active, a.auto_trading_enabled, b.connection_status
+        `SELECT DISTINCT a.id, a.email, a.status, a.is_active, a.auto_trading_enabled,
+                b.connection_status, b.client_code
          FROM Approved_Emails a
          INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(a.email)
          LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(a.email) AND adm.is_active = 1
@@ -1058,11 +1124,13 @@ function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
            AND LOWER(a.email) != LOWER(?)
            AND a.status = 'APPROVED'
            AND COALESCE(a.is_active, 1) = 1
-           AND COALESCE(a.auto_trading_enabled, 1) = 1
            AND b.connection_status = 'CONNECTED'`
       )
       .all(adminEmail) as Array<{
+      id: string;
       email: string;
+      auto_trading_enabled: number | null;
+      client_code: string | null;
     }>;
 
     const seen = new Set<string>([adminEmail]);
@@ -1070,9 +1138,30 @@ function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
       const cleanEmail = String(r.email || '').trim().toLowerCase();
       if (!cleanEmail || seen.has(cleanEmail)) continue;
       seen.add(cleanEmail);
+
+      const cleanCc = r.client_code ? String(r.client_code).trim().toUpperCase() : null;
+      const fsState = firestoreStateById.get(r.id);
+
+      const subAutoEnabled = fsState
+        ? fsState.autoTradingEnabled
+        : r.auto_trading_enabled !== 0;
+      const effectiveGlobalAuto = fsState
+        ? fsState.globalAutoTradingEnabled
+        : globalAutoTradingEnabled;
+      const effectiveMode = fsState ? fsState.executionMode : globalTradingMode;
+
+      if (!subAutoEnabled || !effectiveGlobalAuto || effectiveMode !== 'LIVE') {
+        console.log(
+          `[TV_WEBHOOK][SUBSCRIBER_SKIPPED] ${cleanCc || cleanEmail} (autoTradingEnabled=${subAutoEnabled}, globalAutoTradingEnabled=${effectiveGlobalAuto}, executionMode=${effectiveMode})`
+        );
+        continue;
+      }
+
       accounts.push({
         account: cleanEmail,
+        subscriberId: r.id,
         subscriberEmail: cleanEmail,
+        clientCode: cleanCc,
         role: 'SUBSCRIBER',
         ctx: {
           subscriberEmail: cleanEmail,
@@ -2222,20 +2311,34 @@ export async function handleIncomingTradingViewWebhook(params: {
     }
   }
 
-  // STEP 8: Multi-Account Subscriber Fan-Out (isolated per-account try/catch; preserves proxy/static IP routing)
-  const eligibleAccounts = getEligibleExecutionAccounts();
+  // STEP 8: Multi-Account Subscriber Fan-Out (isolated per-account try/catch; strict proxy/static IP routing)
+  const eligibleAccounts = await getEligibleExecutionAccountsFresh(
+    gateState.masterAutoTrading,
+    gateState.globalTradingMode
+  );
   const accountResults: WebhookAccountExecutionResult[] = [];
   const placedOrderIds: string[] = [];
 
   for (const acct of eligibleAccounts) {
+    const pinnedIp =
+      acct.role === 'SUBSCRIBER'
+        ? getPinnedProxyExpectedIp(acct.clientCode, acct.subscriberEmail)
+        : null;
     try {
-      // Ensure subscriber SmartAPI JWT session is live before ordering (preserves static IP / proxy)
+      // Ensure subscriber SmartAPI JWT session is live before ordering (strict proxy / static IP enforced)
       if (
         acct.role === 'SUBSCRIBER' &&
         acct.subscriberEmail &&
         !angelBrokerService.hasVerifiedSubscriberSession(acct.subscriberEmail)
       ) {
-        await angelBrokerService.ensureSubscriberSessionLive(acct.subscriberEmail).catch(() => false);
+        await angelBrokerService.ensureSubscriberSessionLive(acct.subscriberEmail).catch((err) => {
+          console.error(
+            `[TV_WEBHOOK][SUBSCRIBER_SESSION_ERROR] ${acct.clientCode || acct.account}: ${
+              err?.message || err
+            }`
+          );
+          return false;
+        });
       }
 
       const orderRes = await angelBrokerService.placeOrderLive(
@@ -2256,11 +2359,19 @@ export async function handleIncomingTradingViewWebhook(params: {
         acct.ctx
       );
 
+      const resolvedClientId =
+        orderRes.clientCode || acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null);
+      const resolvedProxyIpUsed =
+        orderRes.proxyIpUsed || (acct.role === 'SUBSCRIBER' && !orderRes.success ? null : pinnedIp);
+
       if (orderRes.success && orderRes.orderId) {
         placedOrderIds.push(orderRes.orderId);
         accountResults.push({
           account: acct.account,
           role: acct.role,
+          clientId: resolvedClientId,
+          proxyIpUsed: resolvedProxyIpUsed,
+          orderStatus: 'ORDER_PLACED',
           status: 'ORDER_PLACED',
           orderId: orderRes.orderId,
           tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
@@ -2268,34 +2379,66 @@ export async function handleIncomingTradingViewWebhook(params: {
           errorCode: null,
           message: null,
         });
+        console.log(
+          `[TV_WEBHOOK][ORDER_PLACED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
+            resolvedProxyIpUsed || 'DEFAULT'
+          } orderStatus=ORDER_PLACED orderid=${orderRes.orderId} symbol=${
+            orderRes.tradingsymbol || resolvedContract.tradingsymbol
+          }`
+        );
       } else {
+        const errCode = orderRes.errorCode || 'BROKER_REJECTED';
+        const errMsg = sanitizeText(
+          orderRes.message || 'Angel One SmartAPI rejected the order.',
+          220
+        );
         accountResults.push({
           account: acct.account,
           role: acct.role,
+          clientId: resolvedClientId,
+          proxyIpUsed: resolvedProxyIpUsed,
+          orderStatus: 'ORDER_FAILED',
           status: 'ORDER_FAILED',
           orderId: null,
           tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
           quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
-          errorCode: orderRes.errorCode || 'BROKER_REJECTED',
-          message: sanitizeText(
-            orderRes.message || 'Angel One SmartAPI rejected the order.',
-            200
-          ),
+          errorCode: errCode,
+          message: errMsg,
         });
+        console.error(
+          `[TV_WEBHOOK][ORDER_FAILED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
+            resolvedProxyIpUsed || 'BLOCKED'
+          } orderStatus=ORDER_FAILED errorCode=${errCode} msg=${errMsg}`
+        );
       }
     } catch (err: any) {
+      const errCode = err?.errorCode || 'EXECUTION_EXCEPTION';
+      const errMsg = sanitizeText(err?.message || 'Unexpected SmartAPI execution error.', 220);
       accountResults.push({
         account: acct.account,
         role: acct.role,
+        clientId: acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null),
+        proxyIpUsed: null,
+        orderStatus: 'ORDER_FAILED',
         status: 'ORDER_FAILED',
         orderId: null,
         tradingsymbol: resolvedContract.tradingsymbol,
         quantity: resolvedContract.totalUnitsDisplay,
-        errorCode: 'EXECUTION_EXCEPTION',
-        message: sanitizeText(err?.message || 'Unexpected SmartAPI execution error.', 200),
+        errorCode: errCode,
+        message: errMsg,
       });
+      console.error(
+        `[TV_WEBHOOK][ORDER_EXCEPTION] clientId=${acct.clientCode || acct.account} proxyIpUsed=BLOCKED errorCode=${errCode} msg=${errMsg}`
+      );
     }
   }
+
+  const formatAccountTag = (r: WebhookAccountExecutionResult) => {
+    const idLabel = r.clientId || (r.role === 'ADMIN' ? 'ADMIN' : r.account);
+    const ipLabel = r.proxyIpUsed ? `ip=${r.proxyIpUsed}` : 'ip=blocked';
+    const outcome = r.orderId ? `orderid=${r.orderId}` : `[${r.errorCode || 'ERR'}] ${r.message || 'Rejected'}`;
+    return `${idLabel} (${ipLabel}, ${r.orderStatus || r.status}): ${outcome}`.trim();
+  };
 
   const successCount = placedOrderIds.length;
   const failedResults = accountResults.filter((r) => r.status === 'ORDER_FAILED');
@@ -2308,12 +2451,11 @@ export async function handleIncomingTradingViewWebhook(params: {
       : 'MARKET fallback';
 
   if (successCount > 0) {
-    const partialNote =
+    const dispatchSummary = accountResults.map(formatAccountTag).join(' | ');
+    const summaryText =
       failedResults.length > 0
-        ? `Partial: ${successCount}/${accountResults.length} placed (${limitNote}). Failures: ${failedResults
-            .map((f) => `${f.account}: ${f.errorCode || 'ERR'} ${f.message || ''}`.trim())
-            .join(' | ')}`
-        : `${successCount}/${accountResults.length} placed · ${limitNote} · ${resolvedContract.quantityLabel}`;
+        ? `Partial: ${successCount}/${accountResults.length} placed (${limitNote}) · ${dispatchSummary}`
+        : `${successCount}/${accountResults.length} placed · ${limitNote} · ${resolvedContract.quantityLabel} · ${dispatchSummary}`;
 
     return finalize(200, true, {
       status: 'ORDER_PLACED',
@@ -2324,20 +2466,13 @@ export async function handleIncomingTradingViewWebhook(params: {
       tradingsymbol: resolvedContract.tradingsymbol,
       orderId: combinedOrderId,
       accountResults,
-      errorReason: sanitizeText(partialNote, 350),
+      errorReason: sanitizeText(summaryText, 480),
     });
   }
 
   const combinedErr =
     failedResults.length > 0
-      ? failedResults
-          .map(
-            (f) =>
-              `${f.role === 'ADMIN' ? 'ADMIN' : f.account}: [${f.errorCode || 'ERR'}] ${
-                f.message || 'Rejected'
-              }`
-          )
-          .join(' | ')
+      ? failedResults.map(formatAccountTag).join(' | ')
       : 'No eligible Angel One SmartAPI accounts available for live execution.';
 
   return finalize(200, false, {
@@ -2349,7 +2484,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     tradingsymbol: resolvedContract.tradingsymbol,
     orderId: null,
     accountResults,
-    errorReason: sanitizeText(combinedErr, 350),
+    errorReason: sanitizeText(combinedErr, 480),
   });
 }
 

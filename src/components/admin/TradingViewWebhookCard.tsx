@@ -134,6 +134,9 @@ interface WebhookLogItem {
   accountResults?: Array<{
     account: string;
     role: 'ADMIN' | 'SUBSCRIBER';
+    clientId?: string | null;
+    proxyIpUsed?: string | null;
+    orderStatus?: string | null;
     status: 'ORDER_PLACED' | 'ORDER_FAILED';
     orderId: string | null;
     tradingsymbol: string | null;
@@ -756,8 +759,10 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
                           log.accountResults
                             .map(
                               (a) =>
-                                `${a.role} (${a.account}): ${a.status}${
-                                  a.orderId ? ` #${a.orderId}` : ''
+                                `${a.role} [${a.clientId || a.account}] · ip=${
+                                  a.proxyIpUsed || (a.role === 'SUBSCRIBER' ? 'blocked' : 'default')
+                                } · ${a.orderStatus || a.status}${
+                                  a.orderId ? ` · orderid=${a.orderId}` : ''
                                 }${a.errorCode ? ` [${a.errorCode}]` : ''}${
                                   a.message ? ` ${a.message}` : ''
                                 }`
@@ -765,10 +770,22 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
                             .join('\n')
                         : '';
 
+                    const acctBadgesInline =
+                      Array.isArray(log.accountResults) && log.accountResults.length > 0
+                        ? log.accountResults
+                            .map(
+                              (a) =>
+                                `${a.clientId || a.role} (${a.proxyIpUsed || 'blocked'}): ${
+                                  a.orderId ? `#${a.orderId}` : a.errorCode || a.status
+                                }`
+                            )
+                            .join(' | ')
+                        : '';
+
                     const displayDetail =
                       statusVal === 'ORDER_PLACED'
-                        ? [orderSummary, reasonVal].filter(Boolean).join(' · ')
-                        : reasonVal || orderSummary || '—';
+                        ? [orderSummary, reasonVal || acctBadgesInline].filter(Boolean).join(' · ')
+                        : reasonVal || acctBadgesInline || orderSummary || '—';
 
                     return (
                       <tr key={log.id} className="hover:bg-[#0F182B]/50">

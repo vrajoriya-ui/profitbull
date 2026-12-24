@@ -1087,6 +1087,9 @@ export interface RealtimeWebhookLogDoc {
   accountResults?: Array<{
     account: string;
     role: 'ADMIN' | 'SUBSCRIBER';
+    clientId?: string | null;
+    proxyIpUsed?: string | null;
+    orderStatus?: string | null;
     status: 'ORDER_PLACED' | 'ORDER_FAILED';
     orderId: string | null;
     tradingsymbol: string | null;

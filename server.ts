@@ -63,6 +63,7 @@ import {
 import {
   getSubscriberProxyPublic,
   saveSubscriberProxy,
+  testSubscriberProxyAndReadiness,
   verifySubscriberProxyIp,
 } from './server/subscriberProxyService.ts';
 import {
@@ -4291,6 +4292,146 @@ async function startServer() {
         success: false,
         errorCode: err?.errorCode || 'SUBSCRIBER_AUTO_TRADING_UPDATE_FAILED',
         error: err?.message || 'Failed to update subscriber auto-trading permission.',
+      });
+    }
+  });
+
+  // Admin-only dedicated static proxy verification & 1-lot execution readiness check
+  app.post('/api/admin/subscribers/:id/test-proxy-and-1lot', requireAdmin, async (req, res) => {
+    try {
+      const targetId = String(req.params.id || '').trim();
+      if (!targetId) {
+        return res.status(400).json({
+          success: false,
+          error: 'Subscriber ID is required.',
+        });
+      }
+
+      const db = getDb();
+      const row = db
+        .prepare(
+          `SELECT a.id, a.email, a.full_name, a.auto_trading_enabled,
+                  b.client_code, b.connection_status
+           FROM Approved_Emails a
+           LEFT JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(a.email)
+           WHERE a.id = ? OR LOWER(a.email) = LOWER(?)
+           LIMIT 1`
+        )
+        .get(targetId, targetId) as
+        | {
+            id: string;
+            email: string;
+            full_name: string | null;
+            auto_trading_enabled: number | null;
+            client_code: string | null;
+            connection_status: string | null;
+          }
+        | undefined;
+
+      if (!row) {
+        return res.status(404).json({
+          success: false,
+          error: 'Subscriber record not found.',
+        });
+      }
+
+      const sysMasterCfg = systemTradingConfigService.getConfig();
+      const globalConfig = foTradingEngine.getStrategyConfig();
+      const masterAutoEnabled = Boolean(
+        sysMasterCfg?.auto_trading_enabled ?? globalConfig.isAutoEnabled
+      );
+      const globalMode = tradingModeService.getMode();
+
+      const report = await testSubscriberProxyAndReadiness({
+        subscriberId: row.id,
+        email: row.email,
+        clientCode: row.client_code || null,
+        fallbackAutoTradingEnabled: row.auto_trading_enabled !== 0,
+        fallbackGlobalAutoEnabled: masterAutoEnabled,
+        fallbackExecutionMode: globalMode,
+      });
+
+      let sessionLive = angelBrokerService.hasVerifiedSubscriberSession(row.email);
+      let rmsAvailable: number | null = null;
+      let rmsError: string | null = null;
+
+      // Only attempt live session / RMS check through proxy if proxy IP check passed!
+      if (report.ipMatch && !report.proxyError) {
+        if (!sessionLive && row.connection_status === 'CONNECTED') {
+          sessionLive = await angelBrokerService
+            .ensureSubscriberSessionLive(row.email)
+            .catch(() => false);
+        }
+        if (sessionLive) {
+          try {
+            const rms = await angelBrokerService.fetchRMSBalance({
+              subscriberEmail: row.email,
+              role: 'SUBSCRIBER',
+            });
+            rmsAvailable =
+              typeof rms?.availableLimitMargin === 'number' && Number.isFinite(rms.availableLimitMargin)
+                ? rms.availableLimitMargin
+                : typeof rms?.net === 'number' && Number.isFinite(rms.net)
+                ? rms.net
+                : null;
+          } catch (err: any) {
+            rmsError = String(err?.message || 'RMS fetch failed via proxy.').slice(0, 220);
+          }
+        }
+      }
+
+      // Check 1-lot Scrip Master readiness (dry-run — does NOT place a live order)
+      const requestedSymbol = String(req.body?.symbol || 'NIFTY').trim().toUpperCase();
+      let oneLotReady = false;
+      let oneLotContract: string | null = null;
+      let oneLotError: string | null = null;
+      try {
+        await angelBrokerService.ensureScripMasterLoaded().catch(() => {});
+        const sampleSym =
+          requestedSymbol === 'BANKNIFTY'
+            ? 'BANKNIFTY FUT'
+            : requestedSymbol === 'SENSEX'
+            ? 'SENSEX'
+            : 'NIFTY FUT';
+        const sampleExch = requestedSymbol === 'SENSEX' ? 'BFO' : 'NFO';
+        const resolved = await angelBrokerService.resolveContractToken(
+          sampleSym,
+          sampleExch,
+          undefined,
+          { subscriberEmail: null, role: 'ADMIN' }
+        );
+        if (resolved && resolved.resolved && resolved.tradingsymbol) {
+          oneLotReady = true;
+          oneLotContract = `${resolved.tradingsymbol} (${sampleExch}, lot=${resolved.lotsize || 'std'})`;
+        } else {
+          oneLotError =
+            resolved && !resolved.resolved
+              ? resolved.error
+              : `Could not resolve 1-lot contract for ${requestedSymbol}.`;
+        }
+      } catch (err: any) {
+        oneLotError = String(err?.message || 'Scrip Master 1-lot check failed.').slice(0, 200);
+      }
+
+      const overallReady = Boolean(report.ok && sessionLive && oneLotReady && !rmsError);
+
+      return res.json({
+        success: true,
+        ready: overallReady,
+        subscriberName: row.full_name || row.email,
+        ...report,
+        sessionLive,
+        rmsAvailable,
+        rmsError,
+        oneLotReady,
+        oneLotContract,
+        oneLotError,
+        dryRunOnly: true,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to run proxy & 1-lot verification check.',
       });
     }
   });

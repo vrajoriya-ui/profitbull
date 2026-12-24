@@ -6637,14 +6637,23 @@ class SubscriptionService {
             .fetchRMSBalance({ subscriberEmail: cleanEmail, role: 'SUBSCRIBER' })
             .catch(() => {});
           console.log(
-            `[SubscriptionService] Auto-restored live Angel One session for subscriber ${row.client_code}.`
+            `[SubscriptionService] Auto-restored live Angel One session for subscriber ${row.client_code} (proxyIpUsed=${loginRes.proxyIpUsed || 'default'}).`
           );
           return true;
         }
 
+        const loginErrMsg = String(json?.message || loginRes.formattedError || `HTTP ${loginRes.status}`).slice(0, 260);
+        console.warn(
+          `[SubscriptionService] Failed to auto-restore Angel One session for ${row.client_code} (proxyIpUsed=${loginRes.proxyIpUsed || 'none'}): ${loginErrMsg}`
+        );
         this.subscriberSessionRestoreFailedUntil.set(cleanEmail, Date.now() + 30_000);
         return false;
-      } catch {
+      } catch (err: any) {
+        const errCode = err?.errorCode ? `[${err.errorCode}] ` : '';
+        const errMsg = String(err?.message || err || 'Unknown session restore error').slice(0, 300);
+        console.error(
+          `[SubscriptionService] Subscriber session restore error for ${cleanEmail}: ${errCode}${errMsg}`
+        );
         this.subscriberSessionRestoreFailedUntil.set(cleanEmail, Date.now() + 30_000);
         return false;
       }
