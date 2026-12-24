@@ -22,6 +22,13 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService';
+import { notifyEngineTradeClosed } from './enginePerformanceService';
 import type {
   DirectionalCheckItem,
   DirectionalMarketStructure,
@@ -1721,15 +1728,46 @@ class DirectionalMomentumEngine {
       // Profit-Protection Trailing Mode on Target Achievement (DO NOT auto-exit on target activation tick):
       // Lock targetPrice as the mandatory minimum trailing SL floor and trail dynamically upward,
       // while strictly exiting whenever price retraces to or below the raised trailing SL on subsequent ticks.
-      let effectiveActiveSl = evalSl.activeTrailingSl;
+      // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL + Breakeven Auto-Lock (+0.5% unrealized profit)
+      const riskProtCfg = getGlobalRiskProtectionConfig();
+      const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+        {
+          side: 'LONG',
+          entryPrice: pos.entryPrice,
+          currentPrice: currentPremium,
+          highWaterMark: evalSl.highestPremium,
+          currentStopLoss: pos.activeTrailingSl,
+          chargesBufferInr: charges,
+          quantity: pos.quantity,
+        },
+        riskProtCfg
+      );
+
+      let effectiveActiveSl = Math.max(evalSl.activeTrailingSl, universalEval.nextStopLoss);
       let justArmedTargetFloor = false;
       if (currentPremium >= pos.targetPrice) {
         justArmedTargetFloor = pos.activeTrailingSl < pos.targetPrice;
         const trailStep = Number(Math.min(10, Math.max(1, evalSl.highestPremium * 0.035)).toFixed(2));
         effectiveActiveSl = Number(
-          Math.max(evalSl.activeTrailingSl, pos.targetPrice, evalSl.highestPremium - trailStep).toFixed(2)
+          Math.max(effectiveActiveSl, pos.targetPrice, evalSl.highestPremium - trailStep).toFixed(2)
         );
       }
+
+      // PART A.3: Mandatory Daily Hard Square-Off (15:15 IST)
+      const hardSqDir = isPostHardSquareOffBlockedIst(new Date(), riskProtCfg);
+      if (hardSqDir.blocked) {
+        await this.exitTradeInternal(
+          pos,
+          currentPremium,
+          effectiveActiveSl,
+          Math.max(evalSl.highestPremium, universalEval.nextHighWaterMark),
+          'SQUARED_OFF',
+          `Mandatory Daily Hard Square-Off at ${hardSqDir.cutoffTimeIst} IST`
+        );
+        exited.push(pos.id);
+        continue;
+      }
+
       const shouldExitNow = !justArmedTargetFloor && currentPremium <= effectiveActiveSl;
 
       db.prepare(
@@ -1903,6 +1941,13 @@ class DirectionalMomentumEngine {
       finalExitPrice,
       exitReason,
       pos.id
+    );
+
+    // PART B.5 & PART D.10: Dynamically update Engine Performance History, Auto-Pause & 2-SL Cooldown
+    notifyEngineTradeClosed(
+      'directional_momentum',
+      netPnl,
+      netPnl < 0
     );
 
     const updated = db

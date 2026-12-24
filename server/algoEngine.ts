@@ -21,6 +21,16 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule.ts';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService.ts';
+import {
+  notifyEngineTradeClosed,
+  registerAlgoEngineHistoryGetter,
+} from './enginePerformanceService.ts';
 
 const DEFAULT_DAILY_PROFIT_TARGET_INR = DEFAULT_DAILY_TARGET_AMOUNT_INR;
 
@@ -110,6 +120,14 @@ export class AlgoTradingEngine {
       this.tradeHistory.splice(existingIdx, 1);
     }
     this.tradeHistory.unshift(order);
+    // PART B.5 & PART D.10: Dynamically notify Engine Performance & Cooldown trackers
+    if (order.status !== 'OPEN') {
+      notifyEngineTradeClosed(
+        'algo_engine',
+        Number(order.pnl || 0),
+        order.status === 'SL_HIT' || Number(order.pnl || 0) < 0
+      );
+    }
   }
 
   private dedupeOrders(orders: AlgoTradeOrder[]): AlgoTradeOrder[] {
@@ -125,6 +143,16 @@ export class AlgoTradingEngine {
 
   constructor() {
     this.seedInitialHistory();
+    // PART B: Register closed history reader for unified Engine Performance dashboard
+    registerAlgoEngineHistoryGetter(() =>
+      this.tradeHistory
+        .filter((t) => t.status !== 'OPEN')
+        .map((t) => ({
+          pnl: Number(t.pnl || 0),
+          tsMs: t.exitTime ? Date.parse(t.exitTime) || Date.now() : Date.now(),
+          tsLabel: t.exitTime || null,
+        }))
+    );
   }
 
   private seedInitialHistory() {
@@ -610,6 +638,32 @@ export class AlgoTradingEngine {
               `Holding runner with hard SL floor locked at ₹${pos.premiumStopLoss} (LTP ₹${liveOptionPrem}).`
             );
           }
+        }
+
+        // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL + Breakeven Auto-Lock (+0.5% unrealized profit)
+        const riskProtCfg = getGlobalRiskProtectionConfig();
+        const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+          {
+            side: 'LONG',
+            entryPrice: entryPrem,
+            currentPrice: liveOptionPrem,
+            highWaterMark: pos.trailingHighWaterMark ?? entryPrem,
+            currentStopLoss: pos.premiumStopLoss ?? entryPrem * 0.85,
+            quantity: Math.max(1, pos.quantity),
+          },
+          riskProtCfg
+        );
+        pos.trailingHighWaterMark = universalEval.nextHighWaterMark;
+        if (!pos.premiumStopLoss || universalEval.nextStopLoss > pos.premiumStopLoss) {
+          pos.premiumStopLoss = universalEval.nextStopLoss;
+          if (universalEval.breakevenLocked) pos.trailingStopActivated = true;
+        }
+
+        // PART A.3: Mandatory Daily Hard Square-Off (15:15 IST) forces close of all positions
+        const hardSqAlgo = isPostHardSquareOffBlockedIst(new Date(), riskProtCfg);
+        if (hardSqAlgo.blocked) {
+          void this.squareOffAll(currentTimeStr);
+          continue;
         }
 
         // Stop-Loss Check (Premium SL or Spot SL — includes target-protected trailing floor)

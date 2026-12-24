@@ -21,7 +21,8 @@ import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
 const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
 
-type TemplateInstrument = 'SENSEX' | 'NATURALGAS';
+// PART C.7: Preserve BSE:SENSEX (BFO) and MCX:NATURALGAS1! verbatim; add NSE:BANKNIFTY (NFO) and NSE:NIFTY (NFO)
+type TemplateInstrument = 'SENSEX' | 'NATURALGAS' | 'BANKNIFTY' | 'NIFTY';
 
 const TEMPLATES: Record<
   TemplateInstrument,
@@ -60,6 +61,44 @@ const TEMPLATES: Record<
       secret: '<TV_WEBHOOK_SECRET>',
       symbol: 'NATURALGAS1!',
       exchange: 'MCX',
+      action: 'BUY_PE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'बेच दो',
+    }),
+  },
+  BANKNIFTY: {
+    label: 'NSE:BANKNIFTY (NFO)',
+    buy: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'BANKNIFTY',
+      exchange: 'NFO',
+      action: 'BUY_CE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'खरीद लो',
+    }),
+    sell: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'BANKNIFTY',
+      exchange: 'NFO',
+      action: 'BUY_PE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'बेच दो',
+    }),
+  },
+  NIFTY: {
+    label: 'NSE:NIFTY (NFO)',
+    buy: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'NIFTY',
+      exchange: 'NFO',
+      action: 'BUY_CE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'खरीद लो',
+    }),
+    sell: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'NIFTY',
+      exchange: 'NFO',
       action: 'BUY_PE',
       strategy: 'Jay-Ganesh V3',
       message: 'बेच दो',
@@ -135,7 +174,7 @@ function statusBadgeClass(status: string): string {
   }
   if (
     normalized.startsWith('BLOCKED_') ||
-    normalized === 'SKIPPED_RULE' ||
+    normalized.startsWith('SKIPPED_') ||
     normalized === 'LOG_ONLY' ||
     normalized === 'IGNORED_UNMAPPED'
   ) {
@@ -335,7 +374,14 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: templateInstrument === 'NATURALGAS' ? 'NATURALGAS1!' : 'SENSEX',
+          symbol:
+            templateInstrument === 'NATURALGAS'
+              ? 'NATURALGAS1!'
+              : templateInstrument === 'BANKNIFTY'
+              ? 'BANKNIFTY'
+              : templateInstrument === 'NIFTY'
+              ? 'NIFTY'
+              : 'SENSEX',
         }),
       });
       const json = await safeJsonResponse(res);
@@ -571,13 +617,13 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
             <span className="text-[11px] font-semibold text-slate-300">
               Single-Line Alert JSON Templates (add <span className="font-mono text-blue-300">&quot;dryRun&quot;:true</span> for safe testing)
             </span>
-            <div className="inline-flex rounded-lg border border-slate-800 bg-[#050914] p-0.5 text-[10px] font-semibold">
-              {(['SENSEX', 'NATURALGAS'] as TemplateInstrument[]).map((inst) => (
+            <div className="inline-flex flex-wrap rounded-lg border border-slate-800 bg-[#050914] p-0.5 text-[10px] font-semibold">
+              {(['SENSEX', 'NATURALGAS', 'BANKNIFTY', 'NIFTY'] as TemplateInstrument[]).map((inst) => (
                 <button
                   key={inst}
                   type="button"
                   onClick={() => setTemplateInstrument(inst)}
-                  className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${
+                  className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors whitespace-nowrap ${
                     templateInstrument === inst
                       ? 'bg-orange-500/20 text-orange-200 border border-orange-500/35'
                       : 'text-slate-400 hover:text-slate-200'

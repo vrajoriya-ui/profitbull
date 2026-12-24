@@ -25,6 +25,13 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService';
+import { notifyEngineTradeClosed } from './enginePerformanceService';
 import type {
   HighVolumeOptionAction,
   HighVolumeOptionPosition,
@@ -1181,7 +1188,6 @@ class HighVolumeOptionsEngine {
         trailingSlPoints: pos.trailingSlPoints,
       });
 
-      const slRaisedCount = pos.slRaisedCount + (evaluation.slRaised ? 1 : 0);
       const grossPnl = Number(((currentPremium - pos.entryPrice) * pos.quantity).toFixed(2));
       const charges = estimateOptionChargesInr(pos.entryPrice, currentPremium, pos.quantity);
       const netPnl = Number((grossPnl - charges).toFixed(2));
@@ -1190,6 +1196,43 @@ class HighVolumeOptionsEngine {
           ? Number((((currentPremium - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2))
           : 0;
 
+      // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL + Breakeven Auto-Lock (+0.5% unrealized profit)
+      const riskProtCfg = getGlobalRiskProtectionConfig();
+      const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+        {
+          side: 'LONG',
+          entryPrice: pos.entryPrice,
+          currentPrice: currentPremium,
+          highWaterMark: evaluation.highestPremium,
+          currentStopLoss: pos.activeTrailingSl,
+          chargesBufferInr: charges,
+          quantity: pos.quantity,
+        },
+        riskProtCfg
+      );
+      const effectiveTrailSl = roundToOptionTick(
+        Math.max(evaluation.activeTrailingSl, universalEval.nextStopLoss)
+      );
+      const effectiveHighest = Math.max(evaluation.highestPremium, universalEval.nextHighWaterMark);
+      const slRaisedCount =
+        pos.slRaisedCount + (evaluation.slRaised || effectiveTrailSl > pos.activeTrailingSl ? 1 : 0);
+
+      // PART A.3: Mandatory Daily Hard Square-Off (15:15 IST)
+      const hardSqHv = isPostHardSquareOffBlockedIst(new Date(), riskProtCfg);
+      if (hardSqHv.blocked) {
+        await this.exitPositionInternal(
+          pos,
+          currentPremium,
+          effectiveTrailSl,
+          effectiveHighest,
+          slRaisedCount,
+          'SQUARED_OFF',
+          `Mandatory Daily Hard Square-Off at ${hardSqHv.cutoffTimeIst} IST`
+        );
+        exited.push(pos.id);
+        continue;
+      }
+
       db.prepare(
         `UPDATE High_Volume_Options_Trades SET
           current_premium = ?, highest_premium = ?, active_trailing_sl = ?,
@@ -1197,8 +1240,8 @@ class HighVolumeOptionsEngine {
          WHERE id = ? AND status = 'OPEN'`
       ).run(
         currentPremium,
-        evaluation.highestPremium,
-        evaluation.activeTrailingSl,
+        effectiveHighest,
+        effectiveTrailSl,
         slRaisedCount,
         grossPnl,
         netPnl,
@@ -1207,12 +1250,12 @@ class HighVolumeOptionsEngine {
       );
       updated += 1;
 
-      if (evaluation.shouldExit) {
-        const exitReason = `Automatic Trailing SL hit at ₹${currentPremium.toFixed(2)} (Active SL ₹${evaluation.activeTrailingSl.toFixed(2)}, High ₹${evaluation.highestPremium.toFixed(2)}, Trail ${evaluation.trailingSlPoints} pts)`;
+      if (evaluation.shouldExit || currentPremium <= effectiveTrailSl) {
+        const exitReason = `Automatic Trailing SL hit at ₹${currentPremium.toFixed(2)} (Active SL ₹${effectiveTrailSl.toFixed(2)}, High ₹${effectiveHighest.toFixed(2)}, Trail ${evaluation.trailingSlPoints} pts)`;
         await this.exitPositionInternal(
           pos,
           currentPremium,
-          evaluation.activeTrailingSl,
+          effectiveTrailSl,
           evaluation.highestPremium,
           slRaisedCount,
           'TRAILING_SL_EXIT',
@@ -1366,6 +1409,13 @@ class HighVolumeOptionsEngine {
       finalExitPrice,
       exitReason,
       pos.id
+    );
+
+    // PART B.5 & PART D.10: Dynamically update Engine Performance History, Auto-Pause & 2-SL Cooldown
+    notifyEngineTradeClosed(
+      'high_vol_options_trail_sl',
+      netPnl,
+      netPnl < 0
     );
 
     const updatedRow = db

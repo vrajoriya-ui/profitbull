@@ -43,6 +43,17 @@ import {
 } from './server/firebaseAdminFirestore.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
+// PART A, PART B & PART D: Global Risk Protection & Engine Performance History / Auto-Pause
+import {
+  getGlobalRiskProtectionConfig,
+  updateGlobalRiskProtectionConfig,
+} from './server/globalRiskProtectionService.ts';
+import {
+  getEnginePerformanceSummary,
+  setAutoPauseWeakEnginesEnabled,
+  setEngineModeByAdmin,
+  type EngineKey,
+} from './server/enginePerformanceService.ts';
 import {
   createRateLimiter,
   encryptSensitivePayload,
@@ -6350,10 +6361,20 @@ async function startServer() {
       const configuredSecret = await resolveConfiguredTradingViewSecret();
       const target = String(req.body?.symbol || 'SENSEX').toUpperCase().trim();
       const isMcx = target.includes('NATURALGAS') || target.includes('NATGAS');
+      const isBankNifty = target.includes('BANKNIFTY');
+      const isNifty = !isBankNifty && target.includes('NIFTY');
+      const testSymbol = isMcx
+        ? 'NATURALGAS1!'
+        : isBankNifty
+        ? 'BANKNIFTY'
+        : isNifty
+        ? 'NIFTY'
+        : 'SENSEX';
+      const testExchange = isMcx ? 'MCX' : isBankNifty || isNifty ? 'NFO' : 'BFO';
       const testPayload = JSON.stringify({
         secret: configuredSecret || '',
-        symbol: isMcx ? 'NATURALGAS1!' : 'SENSEX',
-        exchange: isMcx ? 'MCX' : 'BFO',
+        symbol: testSymbol,
+        exchange: testExchange,
         action: 'BUY_CE',
         strategy: 'Jay-Ganesh V3',
         message: 'Test Webhook Ping · खरीद लो (Dry-Run)',
@@ -6379,6 +6400,106 @@ async function startServer() {
       return res.status(500).json({
         success: false,
         error: err?.message || 'Failed to send test webhook.',
+      });
+    }
+  });
+
+  // PART B: Non-PII Engine-by-Engine Performance History (used by both Main Page & Admin Page)
+  app.get('/api/performance/engines', (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const summary = getEnginePerformanceSummary({ applyAutoPause: true });
+      const riskConfig = getGlobalRiskProtectionConfig();
+      return res.json({
+        success: true,
+        ...summary,
+        riskConfig,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to compute engine performance history.',
+      });
+    }
+  });
+
+  // PART A & PART D: Admin-only Global Risk Protection & Auto-Pause Settings
+  app.get('/api/admin/risk-protection', requireAdmin, (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        config: getGlobalRiskProtectionConfig(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load risk protection config.',
+      });
+    }
+  });
+
+  app.post('/api/admin/risk-protection', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const patch = req.body && typeof req.body === 'object' ? req.body : {};
+      const updated = updateGlobalRiskProtectionConfig(patch, admin?.email || 'admin');
+      const summary = getEnginePerformanceSummary({ applyAutoPause: updated.autoPauseWeakEngines });
+      return res.json({
+        success: true,
+        config: updated,
+        summary,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update risk protection config.',
+      });
+    }
+  });
+
+  // PART B.5: Admin-only Manual LIVE/PAPER toggle for an individual engine (re-enable auto-paused engine)
+  const ALLOWED_ENGINE_KEYS = new Set<EngineKey>([
+    'qualified_stocks_options',
+    'sensex_options_scalping',
+    'precision_rules_engine',
+    'directional_momentum',
+    'high_vol_options_trail_sl',
+    'nifty50_sector_options',
+    'algo_engine',
+    'tradingview_jay_ganesh_v3',
+  ]);
+  app.post('/api/admin/engines/:engineKey/mode', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const engineKey = String(req.params.engineKey || '').trim() as EngineKey;
+      if (!ALLOWED_ENGINE_KEYS.has(engineKey)) {
+        return res.status(400).json({ success: false, error: `Unknown engine key: ${engineKey}` });
+      }
+      const modeRaw = String(req.body?.executionMode || '').toUpperCase();
+      if (modeRaw !== 'LIVE' && modeRaw !== 'PAPER') {
+        return res.status(400).json({ success: false, error: 'executionMode must be LIVE or PAPER.' });
+      }
+      const summary = setEngineModeByAdmin(engineKey, modeRaw, admin?.email || 'admin');
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update engine execution mode.',
+      });
+    }
+  });
+
+  app.post('/api/admin/engines/auto-pause-toggle', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const enabled = Boolean(req.body?.autoPauseWeakEngines);
+      const summary = setAutoPauseWeakEnginesEnabled(enabled, admin?.email || 'admin');
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to toggle auto-pause weak engines.',
       });
     }
   });

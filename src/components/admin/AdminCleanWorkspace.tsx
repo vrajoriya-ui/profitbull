@@ -38,6 +38,8 @@ import {
 import { alertSoundManager } from '../../utils/audioAlert';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { OfflineIndicator } from '../OfflineIndicator';
+// PART B & PART D: Engine-by-Engine Performance History + Auto-Pause Weak Engines + Risk Filters
+import { EnginePerformanceHistoryCard } from '../EnginePerformanceHistoryCard';
 import { ProfitBullLogo } from '../ProfitBullLogo';
 import {
   AdminConfirmDialog,
@@ -767,11 +769,16 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
           {/* 1. 24/7 AUTO TRADING */}
           {activeSection === 'autonomous-trading' && (
-            <ErrorBoundary compact sectionTitle="24/7 Auto Trading">
-              <Suspense fallback={<AdminSectionFallback />}>
-                <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
-              </Suspense>
-            </ErrorBoundary>
+            <div className="space-y-4">
+              <ErrorBoundary compact sectionTitle="Engine-by-Engine Performance History">
+                <EnginePerformanceHistoryCard isAdmin onNotify={notify} />
+              </ErrorBoundary>
+              <ErrorBoundary compact sectionTitle="24/7 Auto Trading">
+                <Suspense fallback={<AdminSectionFallback />}>
+                  <AdminAutonomousTradingPanel onNotify={notify} onConfirm={openConfirm} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
           )}
 
           {/* 2–3. SUBSCRIBER MANAGEMENT (includes merged Approvals) & PLANS */}
@@ -802,13 +809,19 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           {(activeSection === 'live-trading' ||
             activeSection === 'trade-history' ||
             activeSection === 'settings') && (
-            <ErrorBoundary
-              compact
-              sectionTitle={
-                activeSection === 'settings' ? 'Settings · Rules, API & Configurations' : activeSectionTitle
-              }
-            >
-              <Suspense fallback={<AdminSectionFallback />}>
+            <div className="space-y-4">
+              {activeSection === 'trade-history' && (
+                <ErrorBoundary compact sectionTitle="Engine-by-Engine Performance History">
+                  <EnginePerformanceHistoryCard isAdmin onNotify={notify} />
+                </ErrorBoundary>
+              )}
+              <ErrorBoundary
+                compact
+                sectionTitle={
+                  activeSection === 'settings' ? 'Settings · Rules, API & Configurations' : activeSectionTitle
+                }
+              >
+                <Suspense fallback={<AdminSectionFallback />}>
                 <AdminTradingAndSystemViews
                   section={activeSection}
                   initialSettingsSubTab={settingsSubTab}
@@ -832,8 +845,9 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   sessionMode={scannerState?.mode || 'LIVE'}
                   onSetSessionMode={onSetSessionMode}
                 />
-              </Suspense>
-            </ErrorBoundary>
+                </Suspense>
+              </ErrorBoundary>
+            </div>
           )}
         </main>
       </div>

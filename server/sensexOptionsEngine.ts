@@ -26,6 +26,13 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService';
+import { notifyEngineTradeClosed } from './enginePerformanceService';
 import type {
   SensexAdminConfig,
   SensexAuditLogEntry,
@@ -3170,6 +3177,13 @@ class SensexOptionsEngine {
       this.lastSlHitBySubscriber.set(trade.subscriberId, Date.now());
     }
 
+    // PART B.5 & PART D.10: Dynamically update Engine Performance History, Auto-Pause & 2-SL Cooldown
+    notifyEngineTradeClosed(
+      'sensex_options_scalping',
+      netPnl,
+      exitStatus === 'SL_HIT' || (exitStatus === 'TRAILING_SL_HIT' && netPnl < 0)
+    );
+
     db.prepare(
       `UPDATE Sensex_Options_Trades
        SET current_premium = ?,
@@ -3398,14 +3412,67 @@ class SensexOptionsEngine {
         tick: 0.05,
       });
 
-      const nextHighest = Math.max(monotonicEval.nextHighestPremium, legacyTrail.highestPremium);
+      // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL (1.5x ATR / fallback 1% or 20 pts)
+      // + Cost-to-Cost Breakeven Auto-Lock (+0.5% unrealized profit -> Entry + charges buffer)
+      const riskProtCfg = getGlobalRiskProtectionConfig();
+      const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+        {
+          side: 'LONG',
+          entryPrice: pos.entryPrice,
+          currentPrice: currentPremium,
+          highWaterMark: Math.max(pos.highestPremiumSeen, monotonicEval.nextHighestPremium),
+          currentStopLoss: pos.stopLossPrice,
+          chargesBufferInr: estimateChargesInr(pos.entryPrice, currentPremium, remainingQty),
+          quantity: remainingQty,
+        },
+        riskProtCfg
+      );
+
+      const nextHighest = Math.max(
+        monotonicEval.nextHighestPremium,
+        legacyTrail.highestPremium,
+        universalEval.nextHighWaterMark
+      );
       const effectiveSl = this.config.trailingStopLossEnabled
-        ? roundToTick(Math.max(pos.stopLossPrice, monotonicEval.nextStopLoss, legacyTrail.activeTrailingSl), 0.05)
+        ? roundToTick(
+            Math.max(
+              pos.stopLossPrice,
+              monotonicEval.nextStopLoss,
+              legacyTrail.activeTrailingSl,
+              universalEval.nextStopLoss
+            ),
+            0.05
+          )
         : pos.stopLossPrice;
       const effectiveTrailing =
-        pos.trailingSlActive || (this.config.trailingStopLossEnabled && effectiveSl > pos.stopLossPrice);
+        pos.trailingSlActive ||
+        (this.config.trailingStopLossEnabled && effectiveSl > pos.stopLossPrice) ||
+        universalEval.breakevenLocked;
       const justArmedTargetFloor =
         currentPremium >= pos.targetPrice && pos.stopLossPrice < pos.targetPrice;
+
+      // PART A.3: Mandatory Daily Hard Square-Off (15:15 IST) — forcefully closes ALL open positions including profitable trades
+      const hardSqSensex = isPostHardSquareOffBlockedIst(new Date(), riskProtCfg);
+      if (hardSqSensex.blocked) {
+        const sysActorSq: SensexActorContext = {
+          subscriberId: pos.subscriberId,
+          email: pos.subscriberEmail,
+          fullName: pos.subscriberName,
+          role: 'ADMIN',
+        };
+        try {
+          await this.closePosition(
+            sysActorSq,
+            pos.id,
+            `Mandatory Daily Hard Square-Off at ${hardSqSensex.cutoffTimeIst} IST`,
+            'SQUARED_OFF',
+            currentPremium
+          );
+        } catch {
+          // Recorded in audit log
+        }
+        continue;
+      }
 
       const grossPnl = Number(((currentPremium - pos.entryPrice) * remainingQty).toFixed(2));
       const chargesInr = estimateChargesInr(pos.entryPrice, currentPremium, remainingQty);

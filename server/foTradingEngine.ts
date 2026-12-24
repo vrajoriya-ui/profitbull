@@ -39,6 +39,13 @@ import {
   recordFoSkippedSignalDiagnostic,
   sanitizeFoEntryConfluenceConfig,
 } from './foEntryConfluenceRules';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService';
+import { notifyEngineTradeClosed } from './enginePerformanceService';
 import type {
   AdminFOMonitorOverview,
   AdminSubscriberFOMonitorRow,
@@ -3271,9 +3278,11 @@ class FOTradingEngine {
         }
       } else {
         const sqMins = parseSquareOffMinutes(config.squareOffTime);
-        if (ist.minutesFromMidnight >= sqMins && ist.minutesFromMidnight < 15 * 60 + 35) {
+        // PART A.3: Block any new entries strictly at/after 15:15 IST until next trading session
+        const hardSqCheck = isPostHardSquareOffBlockedIst();
+        if (hardSqCheck.blocked || (ist.minutesFromMidnight >= sqMins && ist.minutesFromMidnight < 15 * 60 + 35)) {
           const err: any = new Error(
-            `Intraday window closed after ${config.squareOffTime} IST auto square-off cutoff.`
+            `Intraday window closed after ${hardSqCheck.cutoffTimeIst || config.squareOffTime} IST mandatory hard square-off cutoff.`
           );
           err.statusCode = 409;
           err.errorCode = 'SQUARE_OFF_CUTOFF_PASSED';
@@ -4910,6 +4919,40 @@ class FOTradingEngine {
         }
       }
 
+      // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL (1.5x ATR / fallback 1% or 20 pts)
+      // + Cost-to-Cost Breakeven Auto-Lock (+0.5% unrealized profit -> Entry + charges buffer)
+      const riskProtCfg = getGlobalRiskProtectionConfig();
+      if (!preState.wasProtectionActive) {
+        const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+          {
+            side: side === 'BUY' ? 'LONG' : 'SHORT',
+            entryPrice,
+            currentPrice: val.currentPrice,
+            highWaterMark: Number(meta.trailingHighWaterMark ?? entryPrice),
+            currentStopLoss: stopLossPrice,
+            atr: typeof meta.atr === 'number' ? meta.atr : null,
+            chargesBufferInr: Number(val.chargesTotal || 0),
+            quantity: Number(r.quantity || 1),
+          },
+          riskProtCfg
+        );
+        meta.trailingHighWaterMark = universalEval.nextHighWaterMark;
+        meta.breakevenLocked = universalEval.breakevenLocked;
+        meta.tslTrailSource = universalEval.trailSource;
+        const improvedSl =
+          side === 'BUY'
+            ? universalEval.nextStopLoss > stopLossPrice
+            : universalEval.nextStopLoss < stopLossPrice;
+        if (improvedSl) {
+          stopLossPrice = universalEval.nextStopLoss;
+          meta.stopLossPrice = stopLossPrice;
+          meta.trailingStopActivated = true;
+          if (side === 'BUY' && r.execution_mode === 'BROKER_LIVE') {
+            this.syncPositionTrailingSlWithBroker(r, meta, stopLossPrice, ist.dateStr);
+          }
+        }
+      }
+
       const prevPrem = Number(meta.currentOptionPremium ?? entryPrice);
       const prevNetPnl = Number(meta.netPnl ?? 0);
 
@@ -4943,21 +4986,32 @@ class FOTradingEngine {
         );
       }
 
-      // Queue standard individual Target / SL exits only when NOT already in Daily Profit Protection Mode
+      // Queue exits only when NOT already in Daily Profit Protection Mode
       if (!preState.wasProtectionActive) {
-        const isTarget =
-          (side === 'BUY' && val.currentPrice >= targetPrice) ||
-          (side === 'SELL' && val.currentPrice <= targetPrice);
-        if (isTarget) {
-          pendingIndividualExits.push({ row: r, exitPrice: val.currentPrice, status: 'TARGET_HIT' });
-          continue;
+        // PART A.2: NO UPSIDE PROFIT CAP — Disable fixed Take-Profit auto-exits when uncappedWinnersEnabled is ON.
+        // Profitable trades stay open until TSL / Breakeven SL triggers OR mandatory 15:15 IST hard square-off.
+        if (!riskProtCfg.uncappedWinnersEnabled) {
+          const isTarget =
+            (side === 'BUY' && val.currentPrice >= targetPrice) ||
+            (side === 'SELL' && val.currentPrice <= targetPrice);
+          if (isTarget) {
+            pendingIndividualExits.push({ row: r, exitPrice: val.currentPrice, status: 'TARGET_HIT' });
+            continue;
+          }
         }
 
         const isSl =
           (side === 'BUY' && val.currentPrice <= stopLossPrice) ||
           (side === 'SELL' && val.currentPrice >= stopLossPrice);
         if (isSl) {
-          pendingIndividualExits.push({ row: r, exitPrice: val.currentPrice, status: 'SL_HIT' });
+          // If TSL / Breakeven locked a profit above entry, classify cleanly without losing profit tracking
+          const isProfitProtected =
+            Boolean(meta.trailingStopActivated || meta.breakevenLocked) && val.netPnl > 0;
+          pendingIndividualExits.push({
+            row: r,
+            exitPrice: val.currentPrice,
+            status: isProfitProtected ? 'TARGET_HIT' : 'SL_HIT',
+          });
           continue;
         }
       }
@@ -5068,6 +5122,17 @@ class FOTradingEngine {
       // and Daily Profit Protection Mode keeps open positions running under trailing SL.
       const globalCfgForTick = this.getStrategyConfig();
       const sqCutoffMins = parseSquareOffMinutes(globalCfgForTick.squareOffTime);
+      // PART A.3: Mandatory 15:15 IST Hard Square-Off forcefully closes ALL open positions (including profitable trades)
+      const hardSqTick = isPostHardSquareOffBlockedIst();
+      if (hardSqTick.blocked) {
+        void this.squareOffSubscriberOpenPositions(
+          subId,
+          ist.dateStr,
+          `Mandatory Daily Hard Square-Off at ${hardSqTick.cutoffTimeIst} IST (all open positions closed including profitable trades).`
+        );
+        continue;
+      }
+
       const mustForceLiquidateOpenTrades =
         globalCfgForTick.emergencyStopActive ||
         summary.status === 'DAILY LOSS LIMIT' ||
@@ -6064,6 +6129,13 @@ class FOTradingEngine {
       });
 
       this.autoExitCooldownUntil.delete(row.id);
+
+      // PART B.5 & PART D.10: Dynamically update Engine Performance History, Auto-Pause & 2-SL Cooldown
+      notifyEngineTradeClosed(
+        'qualified_stocks_options',
+        netPnl,
+        status === 'SL_HIT' || netPnl < 0
+      );
 
       // Unified Post-SL 15-Min Symbol/Strike Cooldown & Daily Kill-Switch (2.5% capital loss OR 2 consecutive SLs -> auto-pause Live -> Paper)
       try {

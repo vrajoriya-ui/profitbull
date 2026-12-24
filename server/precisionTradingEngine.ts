@@ -39,6 +39,12 @@ import {
   sanitizeProfitLockConfig,
   type ProfitLockRuleConfig,
 } from './profitLockTslRule';
+// PART A, PART B & PART D: Global Risk Protection, Breakeven Auto-Lock & Performance Sync
+import {
+  evaluateUniversalMonotonicTslAndBreakeven,
+  getGlobalRiskProtectionConfig,
+} from './globalRiskProtectionService';
+import { notifyEngineTradeClosed } from './enginePerformanceService';
 import {
   DEFAULT_FO_ENTRY_CONFLUENCE_CONFIG,
   evaluateFoEntryConfluence,
@@ -3877,6 +3883,31 @@ class PrecisionTradingEngine {
       }
     }
 
+    // PART A.1 & PART D.8: Universal Monotonic Dynamic TSL (1.5x ATR / fallback 1% or 20 pts)
+    // + Cost-to-Cost Breakeven Auto-Lock (+0.5% unrealized profit -> Entry + charges buffer)
+    const riskProtCfg = getGlobalRiskProtectionConfig();
+    const universalEval = evaluateUniversalMonotonicTslAndBreakeven(
+      {
+        side: 'LONG',
+        entryPrice: trade.entryPrice,
+        currentPrice: ltp,
+        highWaterMark: trade.highestPremium,
+        currentStopLoss: trade.activeStopLoss,
+        atr:
+          typeof params.currentAtr14_5m === 'number' && params.currentAtr14_5m > 0
+            ? params.currentAtr14_5m * 0.55
+            : trade.atr14AtEntry > 0
+            ? trade.atr14AtEntry * 0.55
+            : null,
+        quantity: Math.max(1, trade.remainingQuantity || trade.initialQuantity),
+      },
+      riskProtCfg
+    );
+    if (universalEval.nextStopLoss > trade.activeStopLoss) {
+      trade.activeStopLoss = universalEval.nextStopLoss;
+      slModifiedOnTick = true;
+    }
+
     // Sync broker-side protective SL order whenever SL or open quantity changed
     if (slModifiedOnTick && trade.remainingQuantity > 0) {
       await syncBrokerProtectiveSl(trade.activeStopLoss, trade.remainingQuantity, trade.remainingLots);
@@ -3915,8 +3946,9 @@ class PrecisionTradingEngine {
       }
     }
 
-    // 1. Time-Based Stagnation Exit (Theta Shield): 3–4 candles (15–20 min on 5m chart) without progress toward target
-    if (!shouldExit && cfg.time_exit_enabled && !trade.reachedHalfR) {
+    // 1. Time-Based Stagnation Exit (Theta Shield): 3–4 candles without progress toward target
+    // PART A.2: Never prematurely close a winning trade that is above breakeven (+0.5%); let TSL/15:15 IST manage winners.
+    if (!shouldExit && cfg.time_exit_enabled && !trade.reachedHalfR && ltp <= universalEval.breakevenFloor) {
       const thetaEval = evaluateThetaShieldStagnation({
         entryPrice: trade.entryPrice,
         highestPremium: trade.highestPremium,
@@ -4090,6 +4122,9 @@ class PrecisionTradingEngine {
     const nextTradesCompleted = Number(row.trades_completed || 0) + 1;
     const isSlHit = trade.status === 'SL_EXIT' || trade.totalPnl < 0;
     const nextConsecLosses = isSlHit ? Number(row.consecutive_losses || 0) + 1 : 0;
+
+    // PART B.5 & PART D.10: Dynamically update Engine Performance History, Auto-Pause & 2-SL Cooldown
+    notifyEngineTradeClosed('precision_rules_engine', Number(trade.totalPnl || 0), isSlHit);
 
     const { rawMap } = this.parseCooldowns(row.cooldowns_json);
     let portfolioCooldownUntil: string | null = row.portfolio_cooldown_until

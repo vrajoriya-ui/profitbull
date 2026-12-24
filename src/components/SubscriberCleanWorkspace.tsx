@@ -38,6 +38,8 @@ import {
 import type { AppTab } from './Header';
 import { authFetch, safeJsonResponse } from '../utils/authClient';
 import { CombinedEnginePnlCard } from './CombinedEnginePnlCard';
+// PART B: Synced read-only Engine-by-Engine Performance History on Main Page
+import { EnginePerformanceHistoryCard } from './EnginePerformanceHistoryCard';
 import { DailyProfitLockSettingsCard } from './DailyProfitLockSettingsCard';
 import { SubscriberProxySettingsCard } from './SubscriberProxySettingsCard';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -1740,6 +1742,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
 
             {/* Active Positions */}
             {renderPositionsSection(true)}
+
+            {/* PART B: Engine-by-Engine Performance History (Synced with Admin Page) */}
+            <ErrorBoundary compact sectionTitle="Engine-by-Engine Performance History">
+              <EnginePerformanceHistoryCard isAdmin={false} />
+            </ErrorBoundary>
 
             {/* Upgraded Precision Auto-Trading Rules Engine Live Dashboard Summary */}
             <Suspense fallback={<PanelLoadingFallback />}>

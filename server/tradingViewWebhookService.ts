@@ -10,6 +10,15 @@ import {
   setTradingViewJayGaneshRuleEnabled,
 } from './strategyModuleGate';
 import { calculateATMStrike, getOptionLotSize } from '../src/utils/optionUtils';
+// PART A, PART B, PART C & PART D: Risk Protection, Auto-Pause, NFO Symbols & Anti-Loss Filters
+import {
+  checkDailyMaxLossKillSwitch,
+  checkOptionSlippageGuard,
+  checkWebhookNoTradeZoneAndTrend,
+  getEngineCooldownStatus,
+  isPostHardSquareOffBlockedIst,
+} from './globalRiskProtectionService';
+import { isEnginePausedToPaper } from './enginePerformanceService';
 
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
@@ -30,6 +39,12 @@ export type WebhookExecutionStatus =
   | 'BLOCKED_ADMIN_OFF'
   | 'BLOCKED_MARKET_CLOSED'
   | 'BLOCKED_DUPLICATE'
+  | 'BLOCKED_AFTER_HARD_SQUAREOFF'
+  | 'BLOCKED_NO_TRADE_ZONE'
+  | 'BLOCKED_TREND_FILTER'
+  | 'BLOCKED_DAILY_KILL_SWITCH'
+  | 'BLOCKED_ENGINE_COOLDOWN'
+  | 'SKIPPED_HIGH_SLIPPAGE'
   | `BLOCKED_RULE_${string}`
   // Legacy statuses kept for backward compatibility with existing logs
   | 'REJECTED_SECRET'
@@ -106,6 +121,15 @@ export interface TradingViewWebhookPayload {
   dryRun?: unknown;
   dryrun?: unknown;
   dry_run?: unknown;
+  // PART D.9 & D.11: Optional signal price & trend confirmation metadata
+  price?: unknown;
+  signalPrice?: unknown;
+  signal_price?: unknown;
+  entryPrice?: unknown;
+  close?: unknown;
+  adx?: unknown;
+  vwap?: unknown;
+  trend?: unknown;
 }
 
 export interface ParsedWebhookRequest {
@@ -519,7 +543,7 @@ export function mapTradingViewSignalDirection(
 
 export interface NormalizedWebhookTarget {
   supported: boolean;
-  route: 'SENSEX_BFO' | 'MCX_FO' | 'UNSUPPORTED';
+  route: 'SENSEX_BFO' | 'NFO_INDEX' | 'MCX_FO' | 'UNSUPPORTED';
   rawSymbol: string;
   symbol: string;
   exchange: string;
@@ -601,13 +625,63 @@ export function normalizeWebhookInstrument(
     };
   }
 
+  // PART C.6: NSE:BANKNIFTY / BANKNIFTY & NSE:NIFTY / NIFTY / NIFTY50 -> NFO CE/PE option chain
+  if (
+    strippedContinuous === 'BANKNIFTY' ||
+    strippedContinuous === 'BANK_NIFTY' ||
+    strippedContinuous === 'NIFTYBANK'
+  ) {
+    if (exchPart && exchPart !== 'NFO' && exchPart !== 'NSE' && exchPart !== 'AUTO') {
+      return {
+        supported: false,
+        route: 'UNSUPPORTED',
+        rawSymbol: cleanedSym || 'BANKNIFTY',
+        symbol: 'BANKNIFTY',
+        exchange: exchPart,
+        reason: `Unsupported exchange "${exchPart}" for received symbol "${cleanedSym || 'BANKNIFTY'}". Use NFO or NSE.`,
+      };
+    }
+    return {
+      supported: true,
+      route: 'NFO_INDEX',
+      rawSymbol: cleanedSym || 'BANKNIFTY',
+      symbol: 'BANKNIFTY',
+      exchange: 'NFO',
+    };
+  }
+
+  if (
+    strippedContinuous === 'NIFTY' ||
+    strippedContinuous === 'NIFTY50' ||
+    strippedContinuous === 'NIFTY_50' ||
+    strippedContinuous === 'NIFTY 50'
+  ) {
+    if (exchPart && exchPart !== 'NFO' && exchPart !== 'NSE' && exchPart !== 'AUTO') {
+      return {
+        supported: false,
+        route: 'UNSUPPORTED',
+        rawSymbol: cleanedSym || 'NIFTY',
+        symbol: 'NIFTY',
+        exchange: exchPart,
+        reason: `Unsupported exchange "${exchPart}" for received symbol "${cleanedSym || 'NIFTY'}". Use NFO or NSE.`,
+      };
+    }
+    return {
+      supported: true,
+      route: 'NFO_INDEX',
+      rawSymbol: cleanedSym || 'NIFTY',
+      symbol: 'NIFTY',
+      exchange: 'NFO',
+    };
+  }
+
   return {
     supported: false,
     route: 'UNSUPPORTED',
     rawSymbol: cleanedSym || 'UNKNOWN',
     symbol: strippedContinuous || 'UNKNOWN',
     exchange: exchPart || 'UNKNOWN',
-    reason: `Unsupported webhook target (${exchPart || 'UNKNOWN'}:${cleanedSym || 'UNKNOWN'}). Supported targets: SENSEX (BFO) and NATURALGAS1! (MCX).`,
+    reason: `Unsupported webhook symbol "${cleanedSym || 'UNKNOWN'}" (exchange: "${exchPart || 'UNKNOWN'}"). Supported targets: SENSEX (BFO), BANKNIFTY (NFO), NIFTY / NIFTY50 (NFO), and NATURALGAS1! (MCX).`,
   };
 }
 
@@ -1014,7 +1088,7 @@ function getEligibleExecutionAccounts(): EligibleWebhookAccount[] {
 }
 
 interface ResolvedWebhookContract {
-  exchange: 'BFO' | 'MCX';
+  exchange: 'BFO' | 'NFO' | 'MCX';
   tradingsymbol: string;
   symboltoken: string;
   lotSize: number;
@@ -1076,6 +1150,71 @@ async function resolveWebhookSmartApiContract(params: {
         exchange: 'BFO',
         tradingsymbol: validation.tradingsymbol,
         symboltoken: validation.symboltoken,
+        lotSize,
+        tickSize,
+        orderQuantityForApi: totalUnits,
+        totalUnitsDisplay: totalUnits,
+        quantityLabel: `${params.lockedLots} Lots (${totalUnits} qty)`,
+        limitPrice,
+        ltp,
+      },
+    };
+  }
+
+  // PART C.6: NFO Index Option Chain Resolution (BANKNIFTY & NIFTY / NIFTY50)
+  if (params.target.route === 'NFO_INDEX') {
+    const futContract = await angelBrokerService.resolveContractToken(
+      `${params.target.symbol} FUT`,
+      'NFO',
+      undefined,
+      adminCtx
+    );
+    let underlyingSpot = 0;
+    if (futContract.resolved && futContract.symboltoken) {
+      const liveFutLtp = await angelBrokerService
+        .fetchLiveLtp('NFO', futContract.tradingsymbol, futContract.symboltoken, adminCtx)
+        .catch(() => null);
+      if (liveFutLtp && Number.isFinite(liveFutLtp) && liveFutLtp > 0) {
+        underlyingSpot = Number(liveFutLtp);
+      }
+    }
+    if (underlyingSpot <= 0) {
+      return {
+        ok: false,
+        error: `NFO spot/futures LTP lookup failed for ${params.target.symbol}. Cannot compute ATM ${params.mappedAction} strike.`,
+      };
+    }
+
+    const atmStrike = calculateATMStrike(underlyingSpot, params.target.symbol);
+    const optQuery = `${params.target.symbol} ${atmStrike} ${params.mappedAction}`;
+    const optContract = await angelBrokerService
+      .resolveContractToken(optQuery, 'NFO', undefined, adminCtx)
+      .catch(() => null);
+    if (!optContract || !optContract.resolved || !optContract.symboltoken) {
+      return {
+        ok: false,
+        error: `NFO Scrip Master lookup failed for ${optQuery}: ${
+          optContract && !optContract.resolved ? optContract.error : 'No active option contract found.'
+        }`,
+      };
+    }
+
+    const fallbackLot = getOptionLotSize(params.target.symbol, underlyingSpot);
+    const lotSize = optContract.lotsize && optContract.lotsize > 0 ? optContract.lotsize : fallbackLot;
+    const tickSize = optContract.tickSize && optContract.tickSize >= 0.01 ? optContract.tickSize : 0.05;
+    const totalUnits = lotSize * params.lockedLots;
+    const liveLtp = await angelBrokerService
+      .fetchLiveLtp('NFO', optContract.tradingsymbol, optContract.symboltoken, adminCtx)
+      .catch(() => null);
+    const ltp = liveLtp && Number.isFinite(liveLtp) && liveLtp > 0 ? Number(liveLtp) : null;
+    const limitPrice = ltp ? roundToTick(ltp * (1 + params.limitBufferPct), tickSize) : 0;
+
+    return {
+      ok: true,
+      contract: {
+        exchange: 'NFO',
+        tradingsymbol: optContract.tradingsymbol,
+        symboltoken: optContract.symboltoken,
         lotSize,
         tickSize,
         orderQuantityForApi: totalUnits,
@@ -1686,9 +1825,14 @@ export async function handleIncomingTradingViewWebhook(params: {
   const strategy =
     sanitizeText(payload?.strategy || 'Jay-Ganesh V3', 64) || 'Jay-Ganesh V3';
 
+  const inferredDefaultExchange = rawSymbolInput.includes('NATURALGAS')
+    ? 'MCX'
+    : /BANKNIFTY|NIFTY/.test(rawSymbolInput)
+    ? 'NFO'
+    : 'BFO';
   const normalizedTarget = normalizeWebhookInstrument(
     rawSymbolInput || 'SENSEX',
-    rawExchangeInput || (rawSymbolInput.includes('NATURALGAS') ? 'MCX' : 'BFO')
+    rawExchangeInput || inferredDefaultExchange
   );
   const mappedAction = mapTradingViewSignalDirection(
     action,
@@ -1830,9 +1974,24 @@ export async function handleIncomingTradingViewWebhook(params: {
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
         normalizedTarget.reason ||
-        `Unsupported webhook target (${normalizedTarget.exchange}:${normalizedTarget.rawSymbol}).`,
+        `Unsupported webhook symbol "${normalizedTarget.rawSymbol}" (exchange: "${normalizedTarget.exchange}").`,
     });
   }
+
+  // PART D.9: Extract optional signalPrice, ADX, VWAP, trend metadata for anti-loss filters
+  const toOptNum = (v: unknown): number | null => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const incomingSignalPrice =
+    toOptNum(payload?.signalPrice) ??
+    toOptNum(payload?.signal_price) ??
+    toOptNum(payload?.entryPrice) ??
+    toOptNum(payload?.price) ??
+    toOptNum(payload?.close);
+  const incomingAdx = toOptNum(payload?.adx);
+  const incomingVwap = toOptNum(payload?.vwap);
+  const incomingTrend = sanitizeText(payload?.trend, 24) || null;
 
   // STEP 3 — GATE 1: Master Switch (`masterAutoTrading === true`)
   if (!gateState.masterAutoTrading) {
@@ -1845,7 +2004,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     });
   }
 
-  // STEP 4 — GATE 2: Market Hours (IST Mon–Fri: BFO 09:15–15:30, MCX 09:00–23:30)
+  // STEP 4 — GATE 2: Market Hours (IST Mon–Fri: BFO/NFO 09:15–15:30, MCX 09:00–23:30)
   const marketStatus = isExchangeMarketOpenIST(normalizedTarget.exchange, now);
   if (!marketStatus.open) {
     return finalize(200, false, {
@@ -1853,6 +2012,38 @@ export async function handleIncomingTradingViewWebhook(params: {
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: gateState.lockedLots,
       errorReason: marketStatus.reason,
+    });
+  }
+
+  // PART A.3: Block new NSE/NFO/BFO entries strictly at/after Daily Hard Square-Off (15:15 IST)
+  if (normalizedTarget.exchange === 'NFO' || normalizedTarget.exchange === 'BFO') {
+    const hardSqCheck = isPostHardSquareOffBlockedIst(now);
+    if (hardSqCheck.blocked) {
+      return finalize(200, false, {
+        status: 'BLOCKED_AFTER_HARD_SQUAREOFF',
+        liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+        lots: gateState.lockedLots,
+        errorReason: `New ${normalizedTarget.exchange} entry blocked after mandatory ${hardSqCheck.cutoffTimeIst} IST daily hard square-off (now ${hardSqCheck.currentTimeIst} IST).`,
+      });
+    }
+  }
+
+  // PART D.9: No-Trade Zones (09:15–09:25 IST, optional 12:00–13:15 IST) & Trend Confirmation (ADX > 20 / VWAP)
+  const zoneAndTrend = checkWebhookNoTradeZoneAndTrend({
+    now,
+    exchange: normalizedTarget.exchange,
+    mappedAction,
+    adx: incomingAdx,
+    vwap: incomingVwap,
+    signalPrice: incomingSignalPrice,
+    trend: incomingTrend,
+  });
+  if (!zoneAndTrend.allowed) {
+    return finalize(200, false, {
+      status: zoneAndTrend.status || 'BLOCKED_NO_TRADE_ZONE',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      lots: gateState.lockedLots,
+      errorReason: zoneAndTrend.reason || 'Blocked by time-of-day / sideways market filter.',
     });
   }
 
@@ -1941,6 +2132,42 @@ export async function handleIncomingTradingViewWebhook(params: {
     });
   }
 
+  // PART B.5: Respect Admin / Auto-Pause weak-engine PAPER mode
+  if (isEnginePausedToPaper('tradingview_jay_ganesh_v3')) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_PAPER_MODE',
+      executionMode: 'PAPER',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason:
+        'TradingView Jay-Ganesh V3 engine is currently in PAPER mode (auto-paused or manually paused in Engine Performance panel).',
+    });
+  }
+
+  // PART D.10: Daily Max Loss Kill Switch (default 2% of configured capital)
+  const killSwitch = checkDailyMaxLossKillSwitch({
+    realizedDailyPnl: riskMetrics.realizedDailyPnl,
+  });
+  if (killSwitch.breached) {
+    return finalize(200, false, {
+      status: 'BLOCKED_DAILY_KILL_SWITCH',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: `Daily Max Loss Kill Switch triggered (${killSwitch.pct}% of ₹${killSwitch.capitalInr.toLocaleString('en-IN')} = -₹${killSwitch.maxLossInr}; realized today: ₹${riskMetrics.realizedDailyPnl}). All new entries halted for the day.`,
+    });
+  }
+
+  // PART D.10: 2 Consecutive Stop-Losses -> 20-minute Engine Cooldown
+  const engineCooldown = getEngineCooldownStatus('tradingview_jay_ganesh_v3');
+  if (engineCooldown.isCoolingDown) {
+    return finalize(200, false, {
+      status: 'BLOCKED_ENGINE_COOLDOWN',
+      liveExecutionEnabled: true,
+      lots: gateState.lockedLots,
+      errorReason: `TradingView engine is in ${engineCooldown.remainingMinutes}-min cooldown after ${engineCooldown.consecutiveLosses} consecutive stop-losses.`,
+    });
+  }
+
   // STEP 7: Resolve Dynamic Angel One SmartAPI Contract, Quantity & Protective LIMIT Price
   let resolvedContract: ResolvedWebhookContract;
   try {
@@ -1971,6 +2198,28 @@ export async function handleIncomingTradingViewWebhook(params: {
         320
       ),
     });
+  }
+
+  // PART D.11: Options Slippage & Spread Guard for NFO/BFO contracts
+  if (
+    (resolvedContract.exchange === 'NFO' || resolvedContract.exchange === 'BFO') &&
+    incomingSignalPrice !== null &&
+    resolvedContract.ltp !== null
+  ) {
+    const slippageCheck = checkOptionSlippageGuard({
+      signalPrice: incomingSignalPrice,
+      liveLtp: resolvedContract.ltp,
+    });
+    if (!slippageCheck.ok) {
+      return finalize(200, false, {
+        status: 'SKIPPED_HIGH_SLIPPAGE',
+        executionMode: 'LIVE',
+        liveExecutionEnabled: true,
+        lots: gateState.lockedLots,
+        tradingsymbol: resolvedContract.tradingsymbol,
+        errorReason: slippageCheck.reason || `SKIPPED_HIGH_SLIPPAGE (signal ₹${incomingSignalPrice}, live ₹${resolvedContract.ltp})`,
+      });
+    }
   }
 
   // STEP 8: Multi-Account Subscriber Fan-Out (isolated per-account try/catch; preserves proxy/static IP routing)
