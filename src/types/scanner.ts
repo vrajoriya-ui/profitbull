@@ -783,6 +783,8 @@ export type SubscriberLanguageCode = 'en' | 'hi' | 'mr' | 'gu' | 'ta';
 export interface SubscriptionSessionResponse {
   authenticated: boolean;
   subscriberId?: string | null;
+  approvedId?: string | null;
+  brokerClientCode?: string | null;
   role: 'ADMIN' | 'SUBSCRIBER';
   accessLevel: UserAccessLevel;
   email: string;

@@ -23,6 +23,7 @@ export const GLOBAL_ADMIN_SETTINGS_DOC_ID = 'global_admin_settings';
 export const ADMIN_CONSOLE_STATE_DOC_ID = 'admin_console_state';
 export const SUBSCRIBERS_COLLECTION = 'subscribers';
 export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
+export const SUBSCRIBER_EXECUTION_STATUS_COLLECTION = 'subscriber_execution_status';
 
 const MAX_SUBSCRIBERS_QUERY_LIMIT = 1000;
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -955,23 +956,27 @@ export async function upsertSubscriberExecutionStateInFirestore(
 ): Promise<void> {
   const docId = sanitizeDocId(record.subscriberId);
   const path = `${SUBSCRIBER_EXECUTION_STATE_COLLECTION}/${docId}`;
+  const payload = {
+    subscriberId: docId,
+    autoTradingEnabled: Boolean(record.autoTradingEnabled),
+    globalAutoTradingEnabled: Boolean(record.globalAutoTradingEnabled),
+    executionMode: record.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
+    updatedBy: String(record.updatedBy || 'admin').slice(0, 160),
+    updatedAt: record.updatedAt || new Date().toISOString(),
+    firestoreUpdatedAt: FieldValue.serverTimestamp(),
+  };
   try {
     const db = getAdminFirestore();
     await db
       .collection(SUBSCRIBER_EXECUTION_STATE_COLLECTION)
       .doc(docId)
-      .set(
-        {
-          subscriberId: docId,
-          autoTradingEnabled: Boolean(record.autoTradingEnabled),
-          globalAutoTradingEnabled: Boolean(record.globalAutoTradingEnabled),
-          executionMode: record.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
-          updatedBy: String(record.updatedBy || 'admin').slice(0, 160),
-          updatedAt: record.updatedAt || new Date().toISOString(),
-          firestoreUpdatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      .set(payload, { merge: true });
+    // Keep legacy/alternate `subscriber_execution_status` collection mirrored so mobile UI & webhook engine always match
+    await db
+      .collection(SUBSCRIBER_EXECUTION_STATUS_COLLECTION)
+      .doc(docId)
+      .set(payload, { merge: true })
+      .catch(() => {});
   } catch (err) {
     throw classifyFirestoreError(err, 'write', path);
   }

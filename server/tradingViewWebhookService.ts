@@ -1064,48 +1064,72 @@ async function getEligibleExecutionAccountsFresh(
     },
   ];
 
-  // Read live subscriber execution states from Firestore (`subscriber_execution_state` and fallback `subscriber_execution_status`)
-  const firestoreStateById = new Map<
-    string,
-    {
-      autoTradingEnabled: boolean;
-      globalAutoTradingEnabled: boolean;
-      executionMode: string;
+  // Read live subscriber execution states from BOTH `subscriber_execution_state` and `subscriber_execution_status`
+  // keeping the freshest document per ID so webhook execution & mobile UI always agree across appr_/usr_/clientId.
+  type ParsedExecDoc = {
+    source: string;
+    autoTradingEnabled: boolean;
+    globalAutoTradingEnabled: boolean;
+    executionMode: string;
+    updatedAtMs: number;
+  };
+  const firestoreStateById = new Map<string, ParsedExecDoc>();
+  const toExecMillis = (d: Record<string, any>): number => {
+    if (d.firestoreUpdatedAt && typeof d.firestoreUpdatedAt.toMillis === 'function') {
+      try {
+        return d.firestoreUpdatedAt.toMillis();
+      } catch {
+        // fallback below
+      }
     }
-  >();
-  try {
-    const firestore = getAdminFirestore();
-    const stateSnap = await firestore.collection(SUBSCRIBER_EXECUTION_STATE_COLLECTION).get();
-    for (const docSnap of stateSnap.docs) {
-      const d = docSnap.data() || {};
-      firestoreStateById.set(docSnap.id, {
+    if (typeof d.updatedAt === 'string' && d.updatedAt) {
+      const ms = Date.parse(d.updatedAt);
+      if (Number.isFinite(ms)) return ms;
+    }
+    return 0;
+  };
+  const recordExecDoc = (colName: string, docId: string, d: Record<string, any>) => {
+    const cleanId = String(docId || '').trim();
+    if (!cleanId) return;
+    const ms = toExecMillis(d);
+    const existing = firestoreStateById.get(cleanId);
+    if (!existing || ms >= existing.updatedAtMs) {
+      firestoreStateById.set(cleanId, {
+        source: `${colName}/${cleanId}`,
         autoTradingEnabled: d.autoTradingEnabled === true,
         globalAutoTradingEnabled:
           typeof d.globalAutoTradingEnabled === 'boolean'
             ? d.globalAutoTradingEnabled
             : globalAutoTradingEnabled,
         executionMode: String(d.executionMode || globalTradingMode).toUpperCase(),
+        updatedAtMs: ms,
       });
     }
-    if (firestoreStateById.size === 0) {
-      const altSnap = await firestore.collection('subscriber_execution_status').get().catch(() => null);
-      if (altSnap && !altSnap.empty) {
-        for (const docSnap of altSnap.docs) {
-          const d = docSnap.data() || {};
-          firestoreStateById.set(docSnap.id, {
-            autoTradingEnabled: d.autoTradingEnabled === true,
-            globalAutoTradingEnabled:
-              typeof d.globalAutoTradingEnabled === 'boolean'
-                ? d.globalAutoTradingEnabled
-                : globalAutoTradingEnabled,
-            executionMode: String(d.executionMode || globalTradingMode).toUpperCase(),
-          });
+  };
+  try {
+    const firestore = getAdminFirestore();
+    for (const colName of [SUBSCRIBER_EXECUTION_STATE_COLLECTION, 'subscriber_execution_status']) {
+      const snap = await firestore.collection(colName).get().catch(() => null);
+      if (!snap || snap.empty) continue;
+      for (const docSnap of snap.docs) {
+        const d = (docSnap.data() || {}) as Record<string, any>;
+        recordExecDoc(colName, docSnap.id, d);
+        // Also index by explicit fields if present inside the document (subscriberId / clientId / clientCode)
+        const embeddedSubId = String(d.subscriberId || '').trim();
+        const embeddedClientId = String(d.clientId || d.clientCode || d.angelClientId || '')
+          .trim()
+          .toUpperCase();
+        if (embeddedSubId && embeddedSubId !== docSnap.id) {
+          recordExecDoc(colName, embeddedSubId, d);
+        }
+        if (embeddedClientId && embeddedClientId !== docSnap.id) {
+          recordExecDoc(colName, embeddedClientId, d);
         }
       }
     }
   } catch (err: any) {
     console.warn(
-      `[TV_WEBHOOK][FIRESTORE_EXEC_STATE_WARN] Could not read subscriber_execution_state: ${
+      `[TV_WEBHOOK][FIRESTORE_EXEC_STATE_WARN] Could not read subscriber execution state: ${
         err?.message || err
       }`
     );
@@ -1116,9 +1140,13 @@ async function getEligibleExecutionAccountsFresh(
     const rows = db
       .prepare(
         `SELECT DISTINCT a.id, a.email, a.status, a.is_active, a.auto_trading_enabled,
-                b.connection_status, b.client_code
+                u.id AS user_id, b.connection_status, b.client_code
          FROM Approved_Emails a
          INNER JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(a.email)
+         LEFT JOIN Users u ON (
+           LOWER(u.email) = LOWER(a.email)
+           OR (a.mobile_number IS NOT NULL AND a.mobile_number != '' AND u.phone = a.mobile_number)
+         )
          LEFT JOIN Admin_Users adm ON LOWER(adm.email) = LOWER(a.email) AND adm.is_active = 1
          WHERE adm.id IS NULL
            AND LOWER(a.email) != LOWER(?)
@@ -1129,6 +1157,7 @@ async function getEligibleExecutionAccountsFresh(
       .all(adminEmail) as Array<{
       id: string;
       email: string;
+      user_id: string | null;
       auto_trading_enabled: number | null;
       client_code: string | null;
     }>;
@@ -1140,7 +1169,17 @@ async function getEligibleExecutionAccountsFresh(
       seen.add(cleanEmail);
 
       const cleanCc = r.client_code ? String(r.client_code).trim().toUpperCase() : null;
-      const fsState = firestoreStateById.get(r.id);
+      // Match across ALL canonical subscriber identifiers: appr_..., usr_..., and Angel One clientCode (e.g. AABP960143)
+      const candidates = [r.id, r.user_id, cleanCc].filter(
+        (v): v is string => Boolean(v && v.trim())
+      );
+      let fsState: ParsedExecDoc | undefined;
+      for (const cid of candidates) {
+        const hit = firestoreStateById.get(cid);
+        if (hit && (!fsState || hit.updatedAtMs >= fsState.updatedAtMs)) {
+          fsState = hit;
+        }
+      }
 
       const subAutoEnabled = fsState
         ? fsState.autoTradingEnabled
@@ -1152,14 +1191,22 @@ async function getEligibleExecutionAccountsFresh(
 
       if (!subAutoEnabled || !effectiveGlobalAuto || effectiveMode !== 'LIVE') {
         console.log(
-          `[TV_WEBHOOK][SUBSCRIBER_SKIPPED] ${cleanCc || cleanEmail} (autoTradingEnabled=${subAutoEnabled}, globalAutoTradingEnabled=${effectiveGlobalAuto}, executionMode=${effectiveMode})`
+          `[TV_WEBHOOK][SUBSCRIBER_SKIPPED] ${cleanCc || cleanEmail} matchedDoc=${
+            fsState?.source || 'SQLITE_FALLBACK'
+          } (autoTradingEnabled=${subAutoEnabled}, globalAutoTradingEnabled=${effectiveGlobalAuto}, executionMode=${effectiveMode})`
         );
         continue;
       }
 
+      console.log(
+        `[TV_WEBHOOK][SUBSCRIBER_ELIGIBLE] ${cleanCc || cleanEmail} matchedDoc=${
+          fsState?.source || 'SQLITE_FALLBACK'
+        } (autoTradingEnabled=true, globalAutoTradingEnabled=true, executionMode=LIVE)`
+      );
+
       accounts.push({
         account: cleanEmail,
-        subscriberId: r.id,
+        subscriberId: r.user_id || r.id,
         subscriberEmail: cleanEmail,
         clientCode: cleanCc,
         role: 'SUBSCRIBER',

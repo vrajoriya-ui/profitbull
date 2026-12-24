@@ -33,6 +33,7 @@ export const GLOBAL_SETTINGS_COLLECTION = 'app_config';
 export const GLOBAL_SETTINGS_DOC_ID = 'global_admin_settings';
 export const GLOBAL_SETTINGS_PATH = `${GLOBAL_SETTINGS_COLLECTION}/${GLOBAL_SETTINGS_DOC_ID}`;
 export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
+export const SUBSCRIBER_EXECUTION_STATUS_COLLECTION = 'subscriber_execution_status';
 export const WEBHOOK_LOGS_COLLECTION = 'webhook_logs';
 
 export enum OperationType {
@@ -966,56 +967,124 @@ export function subscribeGlobalAutoTradingState(
 }
 
 /**
- * Real-time Firestore listener on `subscriber_execution_state/{subscriberId}` for Admin-controlled
- * per-subscriber Auto-Trading permission. Read-only for subscribers; writes are Admin-only in rules.
+ * Real-time Firestore listener on `subscriber_execution_state` and `subscriber_execution_status`
+ * across all canonical subscriber IDs (`usr_...`, `appr_...`, and Angel One `clientId` like `AABP960143`).
+ * Picks the freshest existing snapshot so missing docs or partial permissions never override an active state.
  */
 export function subscribeSubscriberExecutionState(
-  subscriberId: string | null | undefined,
+  subscriberIds: string | Array<string | null | undefined> | null | undefined,
   onUpdate: (snapshot: SubscriberExecutionRealtimeSnapshot | null) => void
 ): () => void {
-  const cleanId = String(subscriberId || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 128);
-  if (!cleanId) {
+  const rawList = Array.isArray(subscriberIds) ? subscriberIds : [subscriberIds];
+  const cleanIds = Array.from(
+    new Set(
+      rawList
+        .map((id) =>
+          String(id || '')
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 128)
+        )
+        .filter(Boolean)
+    )
+  );
+  if (cleanIds.length === 0) {
     onUpdate(null);
     return () => {};
   }
-  const ref = doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, cleanId);
-  return onSnapshot(
-    ref,
-    { includeMetadataChanges: false },
-    (snap) => {
-      if (!snap.exists()) {
-        onUpdate(null);
-        return;
+
+  const latestBySource = new Map<
+    string,
+    { updatedAtMs: number; snap: SubscriberExecutionRealtimeSnapshot }
+  >();
+  const emitBest = () => {
+    let best: { updatedAtMs: number; snap: SubscriberExecutionRealtimeSnapshot } | null = null;
+    for (const entry of latestBySource.values()) {
+      if (!best || entry.updatedAtMs >= best.updatedAtMs) {
+        best = entry;
       }
-      const data = snap.data() as Record<string, any>;
-      const rawSubFlag =
-        typeof data?.autoTradingEnabled === 'boolean' ? data.autoTradingEnabled : null;
-      onUpdate({
-        subscriberId: cleanId,
-        autoTradingEnabled: rawSubFlag === false ? false : true,
-        isExplicitlyFalse: rawSubFlag === false,
-        globalAutoTradingEnabled: Boolean(data?.globalAutoTradingEnabled ?? true),
-        executionMode: data?.executionMode === 'LIVE' ? 'LIVE' : 'PAPER',
-        updatedBy: String(data?.updatedBy || 'admin'),
-        updatedAt:
-          typeof data?.updatedAt === 'string'
-            ? data.updatedAt
-            : toIsoTimestamp(data?.firestoreUpdatedAt),
-      });
-    },
-    () => {
-      // Non-fatal: fallback to server-provided diagnostic state
     }
-  );
+    onUpdate(best ? best.snap : null);
+  };
+
+  const collections = [
+    SUBSCRIBER_EXECUTION_STATUS_COLLECTION,
+    SUBSCRIBER_EXECUTION_STATE_COLLECTION,
+  ];
+  const unsubs: Array<() => void> = [];
+
+  for (const colName of collections) {
+    for (const cleanId of cleanIds) {
+      const sourceKey = `${colName}/${cleanId}`;
+      const ref = doc(db, colName, cleanId);
+      const unsub = onSnapshot(
+        ref,
+        { includeMetadataChanges: false },
+        (snap) => {
+          if (!snap.exists()) {
+            latestBySource.delete(sourceKey);
+            emitBest();
+            return;
+          }
+          const data = snap.data() as Record<string, any>;
+          const rawSubFlag =
+            typeof data?.autoTradingEnabled === 'boolean' ? data.autoTradingEnabled : null;
+          const rawGlobalFlag =
+            typeof data?.globalAutoTradingEnabled === 'boolean'
+              ? data.globalAutoTradingEnabled
+              : null;
+          const updatedAtIso =
+            typeof data?.updatedAt === 'string'
+              ? data.updatedAt
+              : toIsoTimestamp(data?.firestoreUpdatedAt);
+          const updatedAtMs = (() => {
+            if (data?.firestoreUpdatedAt instanceof Timestamp) {
+              return data.firestoreUpdatedAt.toMillis();
+            }
+            if (updatedAtIso) {
+              const parsed = Date.parse(updatedAtIso);
+              if (Number.isFinite(parsed)) return parsed;
+            }
+            return 0;
+          })();
+          latestBySource.set(sourceKey, {
+            updatedAtMs,
+            snap: {
+              subscriberId: cleanId,
+              autoTradingEnabled: rawSubFlag === false ? false : true,
+              isExplicitlyFalse: rawSubFlag === false,
+              globalAutoTradingEnabled: rawGlobalFlag === null ? true : rawGlobalFlag,
+              executionMode:
+                String(data?.executionMode || '').toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER',
+              updatedBy: String(data?.updatedBy || 'admin'),
+              updatedAt: updatedAtIso,
+            },
+          });
+          emitBest();
+        },
+        () => {
+          // Non-fatal: keep any valid state received from other candidate doc IDs/collections
+        }
+      );
+      unsubs.push(unsub);
+    }
+  }
+
+  return () => {
+    for (const fn of unsubs) {
+      try {
+        fn();
+      } catch {
+        // ignore unsubscribe errors
+      }
+    }
+  };
 }
 
 /**
- * Admin-only client Firestore write for `subscriber_execution_state/{subscriberId}` so
- * per-subscriber toggles push immediately to connected subscriber dashboards when Admin
- * is signed in with verified Google Auth.
+ * Admin-only client Firestore write for `subscriber_execution_state/{subscriberId}` (mirrored to
+ * `subscriber_execution_status/{subscriberId}`) so per-subscriber toggles push immediately to
+ * connected subscriber dashboards when Admin is signed in with verified Google Auth.
  */
 export async function writeSubscriberExecutionStateFromAdmin(params: {
   subscriberIds: string[];
@@ -1041,8 +1110,7 @@ export async function writeSubscriberExecutionStateFromAdmin(params: {
   try {
     await user.getIdToken(true);
     for (const id of uniqueIds) {
-      const ref = doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, id);
-      await setDoc(ref, {
+      const payload = {
         subscriberId: id,
         autoTradingEnabled: Boolean(params.autoTradingEnabled),
         globalAutoTradingEnabled: Boolean(params.globalAutoTradingEnabled),
@@ -1050,7 +1118,9 @@ export async function writeSubscriberExecutionStateFromAdmin(params: {
         updatedBy: String(params.updatedBy || user.email || 'admin').slice(0, 160),
         updatedAt: nowIso,
         firestoreUpdatedAt: serverTimestamp(),
-      });
+      };
+      await setDoc(doc(db, SUBSCRIBER_EXECUTION_STATE_COLLECTION, id), payload);
+      await setDoc(doc(db, SUBSCRIBER_EXECUTION_STATUS_COLLECTION, id), payload).catch(() => {});
     }
     return true;
   } catch {

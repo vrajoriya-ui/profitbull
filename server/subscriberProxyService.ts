@@ -1187,23 +1187,49 @@ export async function testSubscriberProxyAndReadiness(params: {
   let executionMode = String(params.fallbackExecutionMode || 'PAPER').toUpperCase();
   let autoTradingSynced = false;
 
-  if (params.subscriberId) {
-    try {
-      const firestore = getAdminFirestore();
-      const execSnap = await firestore
-        .collection('subscriber_execution_state')
-        .doc(sanitizeDocId(params.subscriberId))
-        .get();
-      if (execSnap.exists) {
-        const d = execSnap.data() || {};
-        autoTradingEnabled = d.autoTradingEnabled === true;
-        globalAutoTradingEnabled = d.globalAutoTradingEnabled === true;
-        executionMode = String(d.executionMode || executionMode).toUpperCase();
-        autoTradingSynced = true;
+  try {
+    const candidateIds = new Set<string>();
+    if (params.subscriberId) candidateIds.add(sanitizeDocId(params.subscriberId));
+    if (cleanCc) candidateIds.add(sanitizeDocId(cleanCc));
+    if (cleanEmail) {
+      try {
+        const sqlite = getDb();
+        const uRow = sqlite
+          .prepare('SELECT id FROM Users WHERE LOWER(email) = LOWER(?) LIMIT 1')
+          .get(cleanEmail) as { id?: string } | undefined;
+        if (uRow?.id) candidateIds.add(sanitizeDocId(uRow.id));
+        const aRow = sqlite
+          .prepare('SELECT id FROM Approved_Emails WHERE LOWER(email) = LOWER(?) LIMIT 1')
+          .get(cleanEmail) as { id?: string } | undefined;
+        if (aRow?.id) candidateIds.add(sanitizeDocId(aRow.id));
+      } catch {
+        // Non-fatal
       }
-    } catch {
-      // Keep fallback state; surface clearly in report
     }
+
+    const firestore = getAdminFirestore();
+    let bestTs = -1;
+    for (const colName of ['subscriber_execution_status', 'subscriber_execution_state']) {
+      for (const cid of candidateIds) {
+        const execSnap = await firestore.collection(colName).doc(cid).get().catch(() => null);
+        if (!execSnap || !execSnap.exists) continue;
+        const d = execSnap.data() || {};
+        const tsRaw = d.firestoreUpdatedAt?.toMillis?.() ?? (d.updatedAt ? Date.parse(String(d.updatedAt)) : 0);
+        const ts = Number.isFinite(tsRaw) ? tsRaw : 0;
+        if (!autoTradingSynced || ts >= bestTs) {
+          bestTs = ts;
+          autoTradingEnabled = d.autoTradingEnabled === true;
+          globalAutoTradingEnabled =
+            typeof d.globalAutoTradingEnabled === 'boolean'
+              ? d.globalAutoTradingEnabled
+              : globalAutoTradingEnabled;
+          executionMode = String(d.executionMode || executionMode).toUpperCase();
+          autoTradingSynced = true;
+        }
+      }
+    }
+  } catch {
+    // Keep fallback state; surface clearly in report
   }
 
   let proxyIpUsed: string | null = null;

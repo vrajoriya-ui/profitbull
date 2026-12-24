@@ -456,18 +456,37 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
   const [realtimeSubExecution, setRealtimeSubExecution] =
     useState<SubscriberExecutionRealtimeSnapshot | null>(null);
 
+  // Candidate Firestore document IDs matching webhook execution & Admin sync (usr_..., appr_..., clientId e.g. AABP960143)
+  const subscriberExecutionIdsKey = useMemo(() => {
+    const ids = [
+      authSession?.subscriberId,
+      authSession?.approvedId,
+      authSession?.brokerClientCode,
+      authSession?.brokerApiConfig?.clientCode,
+    ]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean);
+    return Array.from(new Set(ids)).join('|');
+  }, [
+    authSession?.subscriberId,
+    authSession?.approvedId,
+    authSession?.brokerClientCode,
+    authSession?.brokerApiConfig?.clientCode,
+  ]);
+
   useEffect(() => {
     const unsubGlobal = subscribeGlobalAutoTradingState((snap) => {
       setRealtimeGlobalAuto(snap);
     });
-    const unsubSub = subscribeSubscriberExecutionState(authSession?.subscriberId, (snap) => {
+    const candidateIds = subscriberExecutionIdsKey ? subscriberExecutionIdsKey.split('|') : [];
+    const unsubSub = subscribeSubscriberExecutionState(candidateIds, (snap) => {
       setRealtimeSubExecution(snap);
     });
     return () => {
       unsubGlobal();
       unsubSub();
     };
-  }, [authSession?.subscriberId]);
+  }, [subscriberExecutionIdsKey]);
 
   const isAnyMarketOpenNow = useMemo(() => {
     if (scannerState?.marketStatus === 'OPEN') return true;
@@ -490,13 +509,21 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
     foConfig?.emergencyStopActive === true || realtimeGlobalAuto?.emergencyStopActive === true
   );
 
-  // Read exact Firestore source fields via real-time onSnapshot:
-  //  - Master Auto-Trading: `app_config/global_admin_settings.auto_trading_enabled`
-  //  - Subscriber Auto-Trade: `subscriber_execution_state/{subscriberId}.autoTradingEnabled`
-  // Only show "AUTO-TRADING OFF (Admin Controlled)" when either flag is explicitly false.
+  // Unified Firestore source fields via real-time onSnapshot across BOTH `subscriber_execution_status`
+  // and `subscriber_execution_state` (using usr_..., appr_..., and clientId candidates):
+  // Only show "AUTO-TRADING OFF (Admin Controlled)" when explicitly disabled by Admin.
   const diag = foDashboard?.autoTradingDiagnostic;
+  const effectiveExecutionMode: 'LIVE' | 'PAPER' =
+    realtimeSubExecution?.executionMode === 'LIVE' ||
+    realtimeGlobalAuto?.globalTradingMode === 'LIVE' ||
+    scannerState?.globalTradingMode === 'LIVE' ||
+    foConfig?.executionMode === 'BROKER_LIVE'
+      ? 'LIVE'
+      : 'PAPER';
   const masterAutoExplicitlyFalse =
-    realtimeGlobalAuto !== null
+    realtimeSubExecution !== null
+      ? realtimeSubExecution.globalAutoTradingEnabled === false
+      : realtimeGlobalAuto !== null
       ? realtimeGlobalAuto.isExplicitlyFalse
       : diag?.adminGlobalAutoEnabled === false;
   const subscriberAutoExplicitlyFalse =
@@ -1254,7 +1281,11 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             </span>
             <span aria-hidden="true" className="text-slate-700">·</span>
             <span className="font-mono tabular-nums text-slate-300">
-              {foDashboard?.istTime || scannerState?.istTime || '—'} IST
+              {(() => {
+                const rawTime = String(foDashboard?.istTime || scannerState?.istTime || '').trim();
+                if (!rawTime) return '—';
+                return `${rawTime.replace(/\s+IST$/i, '').trim()} IST`;
+              })()}
             </span>
             <span aria-hidden="true" className="text-slate-700">·</span>
             <span
@@ -1266,8 +1297,8 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                   : isAutoTradingLiveNow
                   ? failClosedPauseReason
                     ? `Enabled by Admin, currently paused by fail-closed safeguard: ${failClosedPauseReason}. Auto-trading is managed by Admin only.`
-                    : 'Master Auto-Trading and your subscriber toggle are ON. Market is open. Managed by Admin only.'
-                  : 'Master Auto-Trading and your subscriber toggle are ON. Waiting for NSE/BFO/MCX market hours to open. Managed by Admin only.'
+                    : `Master Auto-Trading and your subscriber toggle are ON (${effectiveExecutionMode}). Market is open. Managed by Admin only.`
+                  : `Master Auto-Trading and your subscriber toggle are ON (${effectiveExecutionMode}). Waiting for NSE/BFO/MCX market hours to open. Managed by Admin only.`
               }
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold tracking-wide select-none ${
                 isEmergencyStop
@@ -1275,7 +1306,9 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                   : isAutoTradingLiveNow
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                   : isAutoTradingArmedClosed
-                  ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                  ? effectiveExecutionMode === 'LIVE'
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                   : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
               }`}
             >
@@ -1284,9 +1317,13 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
                 {isEmergencyStop
                   ? 'EMERGENCY STOP ACTIVE'
                   : isAutoTradingLiveNow
-                  ? 'AUTO-TRADING ON (Admin Controlled)'
+                  ? effectiveExecutionMode === 'LIVE'
+                    ? 'AUTO-TRADING ON (LIVE)'
+                    : 'AUTO-TRADING ON (PAPER)'
                   : isAutoTradingArmedClosed
-                  ? 'AUTO-TRADING ARMED (Market Closed)'
+                  ? effectiveExecutionMode === 'LIVE'
+                    ? 'AUTO-TRADING ON (LIVE)'
+                    : 'AUTO-TRADING ARMED (Market Closed)'
                   : 'AUTO-TRADING OFF (Admin Controlled)'}
               </span>
             </span>
@@ -1305,11 +1342,7 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             </span>
             <span aria-hidden="true" className="text-slate-700">·</span>
             <TradingModeBadge
-              mode={
-                realtimeGlobalAuto?.globalTradingMode ||
-                scannerState?.globalTradingMode ||
-                foConfig?.executionMode
-              }
+              mode={effectiveExecutionMode}
               compact
             />
           </div>

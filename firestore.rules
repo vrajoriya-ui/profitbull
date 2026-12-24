@@ -800,6 +800,24 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(subscriberId) && isAdmin();
     }
 
+    // Mirrored non-PII Per-Subscriber Execution Status (keeps mobile dashboard & webhook engine synced)
+    match /subscriber_execution_status/{subscriberId} {
+      allow get: if isValidId(subscriberId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriberExecutionState(incoming(), subscriberId) &&
+        incoming().firestoreUpdatedAt == request.time &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidId(subscriberId) &&
+        isValidSubscriberExecutionState(incoming(), subscriberId) &&
+        incoming().subscriberId == existing().subscriberId &&
+        incoming().firestoreUpdatedAt == request.time &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidId(subscriberId) && isAdmin();
+    }
+
     function isValidTradeDate(d) {
       return d is string && d.size() == 10 && d.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
     }

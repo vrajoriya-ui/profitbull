@@ -1969,8 +1969,18 @@ class SubscriptionService {
           updatedAt: nowIso,
         });
       }
+      const brokerRow = db
+        .prepare('SELECT client_code FROM Subscriber_Broker_APIs WHERE LOWER(email) = LOWER(?) LIMIT 1')
+        .get(row.email) as { client_code?: string | null } | undefined;
+      const clientCodeId = brokerRow?.client_code
+        ? String(brokerRow.client_code).trim().toUpperCase()
+        : null;
       const targetDocIds = Array.from(
-        new Set([resolvedSubscriberId, row.id].filter((v): v is string => Boolean(v && v.trim())))
+        new Set(
+          [resolvedSubscriberId, row.id, clientCodeId].filter(
+            (v): v is string => Boolean(v && v.trim())
+          )
+        )
       );
       for (const docId of targetDocIds) {
         await upsertSubscriberExecutionStateInFirestore({
@@ -2030,9 +2040,11 @@ class SubscriptionService {
     const db = getDb();
     const rows = db
       .prepare(
-        `SELECT a.id, a.email, a.mobile_number, a.auto_trading_enabled, u.id AS user_id
+        `SELECT a.id, a.email, a.mobile_number, a.auto_trading_enabled,
+                u.id AS user_id, b.client_code AS client_code
          FROM Approved_Emails a
-         LEFT JOIN Users u ON LOWER(u.email) = LOWER(a.email)
+         LEFT JOIN Users u ON (LOWER(u.email) = LOWER(a.email) OR (a.mobile_number IS NOT NULL AND a.mobile_number != '' AND u.phone = a.mobile_number))
+         LEFT JOIN Subscriber_Broker_APIs b ON LOWER(b.email) = LOWER(a.email)
          WHERE LOWER(a.email) != LOWER(?)`
       )
       .all(DEFAULT_ADMIN_EMAIL) as Array<{
@@ -2041,6 +2053,7 @@ class SubscriptionService {
       mobile_number?: string | null;
       auto_trading_enabled?: number | null;
       user_id?: string | null;
+      client_code?: string | null;
     }>;
 
     const nowIso = new Date().toISOString();
@@ -2050,8 +2063,11 @@ class SubscriptionService {
         r.auto_trading_enabled === undefined || r.auto_trading_enabled === null
           ? true
           : Boolean(r.auto_trading_enabled);
+      const clientCodeId = r.client_code ? String(r.client_code).trim().toUpperCase() : null;
       const docIds = Array.from(
-        new Set([r.user_id, r.id].filter((v): v is string => Boolean(v && v.trim())))
+        new Set(
+          [r.user_id, r.id, clientCodeId].filter((v): v is string => Boolean(v && v.trim()))
+        )
       );
       for (const docId of docIds) {
         await upsertSubscriberExecutionStateInFirestore({
@@ -2904,9 +2920,15 @@ class SubscriptionService {
             .get(resolvedMobile) as any)
         : null;
 
+    const brokerApiConfig = this.getSubscriberBrokerApi(cleanEmail);
+
     return {
       authenticated: true,
       subscriberId: userRow?.id || null,
+      approvedId: approved?.id || null,
+      brokerClientCode: brokerApiConfig?.clientCode
+        ? String(brokerApiConfig.clientCode).trim().toUpperCase()
+        : null,
       role: isAdmin ? 'ADMIN' : 'SUBSCRIBER',
       accessLevel,
       email: cleanEmail,
@@ -2930,7 +2952,7 @@ class SubscriptionService {
       plans: this.getPlans(),
       payments: paymentRows.map((p) => this.mapPaymentRow(p)),
       razorpayBaseLink: RAZORPAY_BASE_LINK,
-      brokerApiConfig: this.getSubscriberBrokerApi(cleanEmail),
+      brokerApiConfig,
       latestDisclaimerVersion: activeDisclaimer.version,
       acceptedDisclaimerVersion: matchingVersionAcceptance
         ? String(matchingVersionAcceptance.disclaimer_version)
