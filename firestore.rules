@@ -1415,5 +1415,12 @@ service cloud.firestore {
       allow get, list: if isSignedIn() && isAdmin();
       allow create, update, delete: if false;
     }
+
+    // Weekly Loss-Trade Self-Analysis & Rule Proposals (server Admin SDK writes only; Admin read-only)
+    match /weekly_rule_proposals/{proposalId} {
+      allow get: if isSignedIn() && isAdmin() && isValidId(proposalId);
+      allow list: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }

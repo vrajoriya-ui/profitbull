@@ -55,6 +55,7 @@ import {
 import { MasterTradingControlPanel } from './MasterTradingControlPanel';
 import { AdminStrategyControlPanel } from './AdminStrategyControlPanel';
 import { ControlledBySettingsBanner } from './ControlledBySettingsBanner';
+import { WeeklyLossAnalysisSection } from './WeeklyLossAnalysisSection';
 
 const PrecisionTradingPanel = lazy(() =>
   import('../PrecisionTradingPanel').then((m) => ({ default: m.PrecisionTradingPanel }))
@@ -2114,6 +2115,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
           onRefreshAll(true);
         }}
       />
+      <WeeklyLossAnalysisSection onNotify={onNotify} onConfirm={onConfirm} />
     </div>
   );
 };

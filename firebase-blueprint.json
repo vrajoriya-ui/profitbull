@@ -443,6 +443,30 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["lockKey", "symbol", "exchange", "action", "minuteBucket", "createdAtMs"]
+    },
+    "WeeklyRuleProposal": {
+      "title": "Weekly Loss-Trade Rule Proposal",
+      "description": "Server-generated weekly loss-trade self-analysis report and human-in-the-loop rule change proposals (server Admin SDK writes only; Admin read-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weekStart": { "type": "string", "maxLength": 16 },
+        "weekEnd": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "totalTrades": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "totalLosses": { "type": "number" },
+        "netPnL": { "type": "number" },
+        "winRate": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING_APPROVAL", "APPROVED", "REJECTED", "PARTIALLY_APPROVED"]
+        },
+        "reviewedBy": { "type": "string", "maxLength": 160 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "appliedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "weekStart", "weekEnd", "createdAt", "totalTrades", "status"]
     }
   },
   "firestore": {
@@ -485,6 +509,10 @@
     "/webhook_locks/{lockId}": {
       "schema": { "$ref": "#/entities/WebhookLock" },
       "description": "Server-only 1-minute atomic idempotency locks for incoming live TradingView webhooks (no client access)."
+    },
+    "/weekly_rule_proposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/WeeklyRuleProposal" },
+      "description": "Weekly loss-trade self-analysis reports and pending/approved/rejected rule proposals requiring Admin approval before live application (server Admin SDK writes only; Admin read-only)."
     }
   }
 }

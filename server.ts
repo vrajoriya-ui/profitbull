@@ -56,6 +56,15 @@ import {
 } from './server/enginePerformanceService.ts';
 import { getAllActiveTradesSlSummary } from './server/brokerStopLossGuard.ts';
 import {
+  decideWeeklyRuleProposal,
+  getWeeklyAnalysisSettings,
+  listWeeklyRuleProposals,
+  rollbackWeeklyRuleProposal,
+  runWeeklyLossAnalysis,
+  startWeeklyLossAnalysisScheduler,
+  updateWeeklyAnalysisSettings,
+} from './server/weeklyLossAnalysisService.ts';
+import {
   createRateLimiter,
   encryptSensitivePayload,
   extractBearerToken,
@@ -4049,6 +4058,69 @@ async function startServer() {
     }
   });
 
+  // Weekly Loss-Trade Self-Analysis trigger (Admin-authenticated OR Cloud Scheduler secret header).
+  // Strictly analysis-only: creates a PENDING_APPROVAL proposal and NEVER modifies live rules.
+  app.post('/api/admin/weekly-loss-analysis/run', adminRateLimiter, async (req, res) => {
+    try {
+      const schedulerHeader = String(req.headers['x-scheduler-secret'] || '').trim();
+      const configuredSchedulerSecret = String(
+        process.env.WEEKLY_ANALYSIS_SCHEDULER_SECRET || ''
+      ).trim();
+
+      let triggeredBy = '';
+      let isManualRun = true;
+
+      if (schedulerHeader && configuredSchedulerSecret) {
+        const a = Buffer.from(schedulerHeader, 'utf8');
+        const b = Buffer.from(configuredSchedulerSecret, 'utf8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          triggeredBy = 'cloud_scheduler';
+          isManualRun = false;
+        } else {
+          return res.status(403).json({
+            success: false,
+            errorCode: 'INVALID_SCHEDULER_SECRET',
+            error: 'Forbidden: invalid scheduler secret.',
+          });
+        }
+      } else {
+        const token = extractBearerToken(req);
+        const auth = subscriptionService.authenticateToken(token, extractDeviceIdHeader(req));
+        if (!auth.valid || !auth.session || !auth.payload) {
+          return res.status(403).json({
+            success: false,
+            errorCode: 'ADMIN_FORBIDDEN',
+            error: 'Administrator authentication or valid X-Scheduler-Secret is required.',
+          });
+        }
+        if (auth.session.role !== 'ADMIN' || auth.session.accessLevel !== 'ADMIN_FULL') {
+          return res.status(403).json({
+            success: false,
+            errorCode: 'ADMIN_FORBIDDEN',
+            error: 'Administrator privileges are required to run weekly loss analysis.',
+          });
+        }
+        triggeredBy = auth.session.email || 'admin';
+        isManualRun = true;
+      }
+
+      const proposal = await runWeeklyLossAnalysis({
+        manualRun: isManualRun,
+        triggeredBy,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        proposal,
+      });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'Failed to run weekly loss-trade analysis.',
+      });
+    }
+  });
+
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
 
@@ -6663,6 +6735,108 @@ async function startServer() {
     }
   });
 
+  // Weekly Loss-Trade Self-Analysis & Rule Optimization (Strictly Admin Role Only)
+  app.get('/api/admin/weekly-loss-analysis', requireAdmin, async (_req, res) => {
+    try {
+      const proposals = await listWeeklyRuleProposals(15);
+      const settings = getWeeklyAnalysisSettings();
+      const pendingItemsCount = proposals.reduce(
+        (sum, p) => sum + p.proposedChanges.filter((c) => c.status === 'PENDING').length,
+        0
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        proposals,
+        latestProposal: proposals[0] || null,
+        pendingItemsCount,
+        settings,
+        schedulerSecretConfigured: Boolean(
+          String(process.env.WEEKLY_ANALYSIS_SCHEDULER_SECRET || '').trim()
+        ),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load weekly loss-trade proposals.',
+      });
+    }
+  });
+
+  app.post('/api/admin/weekly-loss-analysis/settings', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const enabled = Boolean(req.body?.weekendAutoAnalysisEnabled);
+      const settings = updateWeeklyAnalysisSettings(
+        { weekendAutoAnalysisEnabled: enabled },
+        admin?.email || 'admin'
+      );
+      return res.json({ success: true, settings });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update weekly analysis settings.',
+      });
+    }
+  });
+
+  app.post('/api/admin/weekly-loss-analysis/:proposalId/decision', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const proposalId = String(req.params.proposalId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{3,128}$/.test(proposalId)) {
+        return res.status(400).json({ success: false, error: 'Invalid proposalId format.' });
+      }
+      const actionRaw = String(req.body?.action || '').trim().toUpperCase();
+      if (actionRaw !== 'APPROVE' && actionRaw !== 'REJECT') {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid decision action. Expected APPROVE or REJECT.',
+        });
+      }
+      const changeId =
+        typeof req.body?.changeId === 'string' && req.body.changeId.trim()
+          ? req.body.changeId.trim()
+          : undefined;
+      if (changeId && !/^[a-zA-Z0-9_-]{3,128}$/.test(changeId)) {
+        return res.status(400).json({ success: false, error: 'Invalid changeId format.' });
+      }
+
+      const proposal = await decideWeeklyRuleProposal({
+        proposalId,
+        changeId,
+        action: actionRaw,
+        actorEmail: admin?.email || 'admin',
+      });
+      return res.json({ success: true, proposal });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'Failed to record weekly proposal decision.',
+      });
+    }
+  });
+
+  app.post('/api/admin/weekly-loss-analysis/:proposalId/rollback', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const proposalId = String(req.params.proposalId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{3,128}$/.test(proposalId)) {
+        return res.status(400).json({ success: false, error: 'Invalid proposalId format.' });
+      }
+      const proposal = await rollbackWeeklyRuleProposal({
+        proposalId,
+        actorEmail: admin?.email || 'admin',
+      });
+      return res.json({ success: true, proposal });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'Failed to roll back rules from snapshot.',
+      });
+    }
+  });
+
   app.post('/api/admin/tradingview/config', async (req, res) => {
     try {
       const admin = (req as any).authSession;
@@ -8275,6 +8449,7 @@ async function startServer() {
     highVolumeOptionsEngine.startBackgroundScheduler();
     precisionTradingEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
+    startWeeklyLossAnalysisScheduler();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;
