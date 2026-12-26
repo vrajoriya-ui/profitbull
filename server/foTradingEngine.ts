@@ -1,6 +1,12 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
 import { tradeHistoryService } from './tradeHistoryService';
 import { liveMarketFetcher } from './liveMarketFetcher';
 import { drawdownTradeSettingsService } from './drawdownTradeSettingsService';
@@ -3919,25 +3925,51 @@ class FOTradingEngine {
         riskRewardRatio: Math.max(2.0, config.riskRewardRatio),
       });
 
-      // Only place broker-side protective STOPLOSS_LIMIT once entry is actually filled (for exact executed qty!)
+      // Place broker-side protective STOPLOSS_LIMIT once entry is actually filled (+2 retries + fail-closed emergency MARKET exit)
       if (persistedTradeStatus === 'OPEN' && confirmedFilledQty > 0) {
-        const psl = await angelBrokerService.placeProtectiveStopLossOrderLive(
+        const slGuard = await placeInitialBrokerSlWithFailClosed(
           {
             tradeId,
+            engine: 'FO_ENGINE',
+            subscriberId: params.subscriberId,
+            subscriberEmail: params.subscriberEmail || '',
+            exchange: tradeExchange as 'NFO' | 'BFO' | 'MCX',
             tradingsymbol: brokerTradingSymbol || optionSymbol,
             symboltoken: brokerSymbolToken,
-            positionSide: tradeSide,
+            side: tradeSide,
             quantity: finalQuantity,
             lots: effectiveLotsUsed,
-            exchange: tradeExchange,
-            stopLossPrice: finalRiskLevels.stopLossPrice,
-            targetPrice: finalRiskLevels.targetPrice,
-            producttype: brokerResult.producttype as 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY',
+            producttype: brokerProductType as 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY',
             executionMode: 'BROKER_LIVE',
+            entryOrderId: brokerOrderId,
+            entryPrice: finalEntryPrice,
+            initialStopLoss: finalRiskLevels.stopLossPrice,
+            targetPrice: finalRiskLevels.targetPrice,
+            entryFillAlreadyVerified: true,
           },
           brokerCtx
         );
-        protectiveSlOrderId = psl.isBrokerOrder ? psl.orderId : null;
+        protectiveSlOrderId = slGuard.isBrokerOrder ? slGuard.slOrderId : null;
+        if (slGuard.emergencyExitTriggered && slGuard.emergencyExitSucceeded) {
+          this.logOrderExecutionEvent({
+            tradeId,
+            subscriberId: params.subscriberId,
+            optionSymbol: brokerTradingSymbol || optionSymbol,
+            exchange: tradeExchange,
+            side: tradeSide === 'BUY' ? 'SELL' : 'BUY',
+            requestedQty: finalQuantity,
+            executedQty: finalQuantity,
+            averagePrice: finalEntryPrice,
+            brokerOrderId: slGuard.emergencyExitOrderId || brokerOrderId,
+            orderStatus: 'COMPLETE',
+            eventType: 'FAILCLOSED_EMERGENCY_EXIT',
+            message: slGuard.errorMessage || 'Initial broker SL failed after 2 retries; emergency MARKET exit placed.',
+          });
+          throw new Error(
+            slGuard.errorMessage ||
+              `Initial broker SL failed after 2 retries for ${brokerTradingSymbol || optionSymbol}; fail-closed emergency MARKET exit placed (${slGuard.emergencyExitOrderId}).`
+          );
+        }
       }
 
       this.logOrderExecutionEvent({
@@ -4137,11 +4169,28 @@ class FOTradingEngine {
       subscriberEmail: existing.subscriberEmail || params.session?.email,
       role: params.session?.role === 'ADMIN' && existing.subscriberId === params.session?.subscriberId ? 'ADMIN' : undefined,
     });
-    const slCancel = await angelBrokerService.cancelProtectiveStopLossOrderLive(
-      existing.id,
-      typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
+    const exitLock = await acquireExitLockAndCancelBrokerSl(
+      {
+        tradeId: existing.id,
+        engine: 'FO_ENGINE',
+        tradingsymbol: meta.brokerTradingSymbol || existing.optionSymbol || existing.symbol,
+        slOrderId: typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
+        executionMode: existing.executionMode === 'BROKER_LIVE' ? 'BROKER_LIVE' : 'PAPER_TRADING',
+        reason: resolvedStatus,
+      },
       exitBrokerCtx
     );
+    if (!exitLock.acquired) {
+      const err: any = new Error(exitLock.reason || 'Exit already in progress for this trade.');
+      err.statusCode = 409;
+      err.errorCode = 'EXIT_IN_PROGRESS';
+      throw err;
+    }
+    const slCancel = {
+      alreadyExecuted: exitLock.alreadyExecutedByBrokerSl,
+      orderId: exitLock.slOrderId,
+      averagePrice: exitLock.averagePrice,
+    };
     let exitBrokerOrderId: string;
     let exitVerification: {
       verified: boolean;
@@ -4163,8 +4212,12 @@ class FOTradingEngine {
         const exitSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
         const exitSymbol = meta.brokerTradingSymbol || existing.optionSymbol || existing.symbol;
         const exitToken = typeof meta.brokerSymbolToken === 'string' ? meta.brokerSymbolToken : undefined;
-        const exitExchange: 'MCX' | 'NFO' =
-          meta.exchange === 'MCX' || isMcxCommoditySymbol(existing.symbol) ? 'MCX' : 'NFO';
+        const exitExchange: 'MCX' | 'BFO' | 'NFO' =
+          meta.exchange === 'MCX' || isMcxCommoditySymbol(existing.symbol)
+            ? 'MCX'
+            : meta.exchange === 'BFO' || String(existing.symbol || '').toUpperCase().includes('SENSEX')
+            ? 'BFO'
+            : 'NFO';
         const exitLots = Math.max(1, Number(meta.numberOfLots || 1));
         let exitOrder = await angelBrokerService.placeOrderLive(
           {
@@ -4189,6 +4242,10 @@ class FOTradingEngine {
           exitBrokerCtx
         );
         if (!exitOrder.success || !exitOrder.orderId) {
+          await releaseExitLockAndFinalizeTrade(existing.id, {
+            status: 'OPEN',
+            lastSlError: exitOrder.message || 'Angel One rejected the exit order.',
+          });
           const err: any = new Error(exitOrder.message || 'Angel One rejected the exit order.');
           err.statusCode = 400;
           err.errorCode = exitOrder.errorCode || 'BROKER_EXIT_REJECTED';
@@ -4311,6 +4368,13 @@ class FOTradingEngine {
         verifiedAt: new Date().toISOString(),
       };
     }
+
+    await releaseExitLockAndFinalizeTrade(existing.id, {
+      status: slCancel.alreadyExecuted ? 'SL_HIT' : 'CLOSED',
+      exitOrderId: exitBrokerOrderId || null,
+      exitPrice: finalExitPrice,
+      exitReason: resolvedStatus,
+    });
 
     const diff = side === 'BUY' ? finalExitPrice - entryPrice : entryPrice - finalExitPrice;
     const grossPnl = Number((diff * qty).toFixed(2));
@@ -4537,30 +4601,47 @@ class FOTradingEngine {
       subscriberEmail: row.subscriber_email,
     });
     const side: 'BUY' | 'SELL' = row.trade_type === 'SELL' ? 'SELL' : 'BUY';
-    const exchange: 'NFO' | 'MCX' =
-      meta.exchange === 'MCX' || isMcxCommoditySymbol(row.symbol) ? 'MCX' : 'NFO';
+    const exchange: 'NFO' | 'BFO' | 'MCX' =
+      meta.exchange === 'MCX' || isMcxCommoditySymbol(row.symbol)
+        ? 'MCX'
+        : meta.exchange === 'BFO' || String(row.symbol || '').toUpperCase().includes('SENSEX')
+        ? 'BFO'
+        : 'NFO';
     const tradingsymbol = String(meta.brokerTradingSymbol || row.option_symbol || row.symbol);
+    const currentBaselineSl = Number(meta.brokerSlLastSyncedPrice || meta.stopLossPrice || 0);
 
-    void angelBrokerService
-      .syncProtectiveStopLossOrderLive(
-        {
-          tradeId,
-          existingOrderId: typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
-          tradingsymbol,
-          symboltoken: typeof meta.brokerSymbolToken === 'string' ? meta.brokerSymbolToken : undefined,
-          positionSide: side,
-          quantity: Math.max(1, Number(row.quantity || 1)),
-          lots: Math.max(1, Number(meta.numberOfLots || 1)),
-          exchange,
-          stopLossPrice: nextSl,
-          targetPrice: Number(meta.targetPrice ?? Number(row.entry_price || 0) * 1.3),
-          producttype: (meta.productType || 'INTRADAY') as any,
-          executionMode:
-            row.execution_mode === 'BROKER_LIVE' ? 'BROKER_LIVE' : 'PAPER_TRADING',
-        },
-        brokerCtx
-      )
-      .then((res) => {
+    void trailBrokerSlUpwardOnly(
+      {
+        tradeId,
+        engine: 'FO_ENGINE',
+        subscriberId: row.subscriber_id,
+        subscriberEmail: row.subscriber_email,
+        exchange,
+        tradingsymbol,
+        symboltoken: typeof meta.brokerSymbolToken === 'string' ? meta.brokerSymbolToken : undefined,
+        side,
+        quantity: Math.max(1, Number(row.quantity || 1)),
+        lots: Math.max(1, Number(meta.numberOfLots || 1)),
+        producttype: (meta.productType || 'INTRADAY') as any,
+        executionMode: row.execution_mode === 'BROKER_LIVE' ? 'BROKER_LIVE' : 'PAPER_TRADING',
+        existingOrderId: typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
+        currentActiveSL: currentBaselineSl,
+        newSL: nextSl,
+        targetPrice: Number(meta.targetPrice ?? Number(row.entry_price || 0) * 1.3),
+        entryPrice: Number(row.entry_price || 0),
+      },
+      brokerCtx
+    )
+      .then((guardRes) => {
+        const res = {
+          success: guardRes.applied || guardRes.ignoredNonMonotonic || guardRes.alreadyExecutedOnBroker,
+          syncedWithBroker: guardRes.applied && row.execution_mode === 'BROKER_LIVE',
+          alreadyExecuted: guardRes.alreadyExecutedOnBroker,
+          orderId: guardRes.slOrderId,
+          triggerStopLoss: guardRes.activeSL,
+          averagePrice: guardRes.averagePrice,
+          message: guardRes.message,
+        };
         const db = getDb();
         const latestRow = db
           .prepare('SELECT metadata_json, trade_status FROM Subscriber_Trade_History WHERE id = ?')
@@ -4576,6 +4657,8 @@ class FOTradingEngine {
         latestMeta.brokerSlLastSyncedPrice = res.triggerStopLoss;
         latestMeta.brokerSlSyncStatus = res.syncedWithBroker
           ? 'SYNCED'
+          : guardRes.ignoredNonMonotonic
+          ? latestMeta.brokerSlSyncStatus || 'SYNCED'
           : row.execution_mode === 'BROKER_LIVE'
           ? 'FAILED'
           : 'LOCAL';
@@ -4618,7 +4701,7 @@ class FOTradingEngine {
             executedQty: 0,
             averagePrice: nextSl,
             brokerOrderId: res.orderId,
-            orderStatus: res.errorCode || 'SL_SYNC_RETRY',
+            orderStatus: (res as any).errorCode || 'SL_SYNC_RETRY',
             eventType: 'TRAILING_SL_SYNC_WARNING',
             message: res.message,
           });
@@ -5849,11 +5932,25 @@ class FOTradingEngine {
         subscriberId: row.subscriber_id,
         subscriberEmail: row.subscriber_email,
       });
-      const slCancel = await angelBrokerService.cancelProtectiveStopLossOrderLive(
-        row.id,
-        typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
+      const exitLock = await acquireExitLockAndCancelBrokerSl(
+        {
+          tradeId: row.id,
+          engine: 'FO_ENGINE',
+          tradingsymbol: meta.brokerTradingSymbol || row.option_symbol || row.symbol,
+          slOrderId: typeof meta.protectiveSlOrderId === 'string' ? meta.protectiveSlOrderId : null,
+          executionMode: row.execution_mode === 'BROKER_LIVE' ? 'BROKER_LIVE' : 'PAPER_TRADING',
+          reason: status,
+        },
         rowBrokerCtx
       );
+      if (!exitLock.acquired) {
+        return;
+      }
+      const slCancel = {
+        alreadyExecuted: exitLock.alreadyExecutedByBrokerSl,
+        orderId: exitLock.slOrderId,
+        averagePrice: exitLock.averagePrice,
+      };
 
       let exitBrokerOrderId: string;
       let exitVerification: {
@@ -5873,8 +5970,12 @@ class FOTradingEngine {
           };
         } else {
           const exitSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
-          const rowExchange: 'MCX' | 'NFO' =
-            meta.exchange === 'MCX' || isMcxCommoditySymbol(row.symbol) ? 'MCX' : 'NFO';
+          const rowExchange: 'MCX' | 'BFO' | 'NFO' =
+            meta.exchange === 'MCX' || isMcxCommoditySymbol(row.symbol)
+              ? 'MCX'
+              : meta.exchange === 'BFO' || String(row.symbol || '').toUpperCase().includes('SENSEX')
+              ? 'BFO'
+              : 'NFO';
           const rowLots = Math.max(1, Number(meta.numberOfLots || 1));
           let exitOrder = await angelBrokerService.placeOrderLive(
             {
@@ -6112,6 +6213,13 @@ class FOTradingEngine {
          SET exit_price = ?, pnl = ?, pnl_percent = ?, trade_time = ?, trade_status = ?, metadata_json = ?, updated_at = ?
          WHERE id = ? AND trade_status = 'OPEN'`
       ).run(finalExit, pnl, pnlPercent, nextTime, status, JSON.stringify(nextMeta), exitTimestampIso, row.id);
+
+      await releaseExitLockAndFinalizeTrade(row.id, {
+        status: slCancel.alreadyExecuted ? 'SL_HIT' : 'CLOSED',
+        exitOrderId: exitBrokerOrderId || null,
+        exitPrice: finalExit,
+        exitReason: status,
+      });
 
       this.logOrderExecutionEvent({
         subscriberId: row.subscriber_id,

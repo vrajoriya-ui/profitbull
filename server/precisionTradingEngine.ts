@@ -5,6 +5,12 @@ import { nseOptionChainService, getInstrumentLotSize } from './nseOptionChainSer
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
+import {
   assertStrategyModuleEnabled,
   isStrategyModuleEnabled,
 } from './strategyModuleGate';
@@ -3435,31 +3441,36 @@ class PrecisionTradingEngine {
       const tradeId = `PRC-${crypto.randomUUID().slice(0, 10).toUpperCase()}`;
       const effectiveMode = params.bypassSessionCheckForPaperSim ? 'PAPER_FIRST_5_DAYS' : cfg.trading_mode;
 
-      // Broker-Side Execution Failsafe: Immediately place protective SL order (SL / STOPLOSS_LIMIT) upon entry fill
+      // Broker-Side Execution Failsafe: Immediately place protective SL order (+2 retries + fail-closed emergency MARKET exit)
       let protectiveSlOrderId: string | null = null;
-      try {
-        const psl = await angelBrokerService.placeProtectiveStopLossOrderLive(
-          {
-            tradeId,
-            tradingsymbol: resolvedTradingsymbol,
-            symboltoken: resolvedToken || undefined,
-            positionSide: 'BUY',
-            quantity,
-            lots,
-            exchange: strike.exchange,
-            stopLossPrice: initialStopLoss,
-            targetPrice,
-            producttype: 'INTRADAY',
-            executionMode:
-              effectiveMode === 'LIVE' && !params.bypassSessionCheckForPaperSim
-                ? 'BROKER_LIVE'
-                : 'PAPER_TRADING',
-          },
-          brokerCtx
+      const isLiveEntry = effectiveMode === 'LIVE' && !params.bypassSessionCheckForPaperSim;
+      const slGuard = await placeInitialBrokerSlWithFailClosed(
+        {
+          tradeId,
+          engine: 'PRECISION_ENGINE',
+          subscriberId: params.actor.subscriberId,
+          subscriberEmail: params.actor.email,
+          exchange: strike.exchange,
+          tradingsymbol: resolvedTradingsymbol,
+          symboltoken: resolvedToken || undefined,
+          side: 'BUY',
+          quantity,
+          lots,
+          producttype: 'INTRADAY',
+          executionMode: isLiveEntry ? 'BROKER_LIVE' : 'PAPER_TRADING',
+          entryOrderId: brokerOrderId,
+          entryPrice,
+          initialStopLoss,
+          targetPrice,
+        },
+        brokerCtx
+      );
+      protectiveSlOrderId = slGuard.slOrderId || null;
+      if (isLiveEntry && slGuard.emergencyExitTriggered) {
+        throw new Error(
+          slGuard.errorMessage ||
+            `Fail-closed emergency exit triggered because broker SL failed after 2 retries for ${resolvedTradingsymbol}.`
         );
-        protectiveSlOrderId = psl.orderId || null;
-      } catch {
-        protectiveSlOrderId = null;
       }
 
       const trade: PrecisionTradePosition = {
@@ -3689,28 +3700,37 @@ class PrecisionTradingEngine {
     };
     const isLiveOrder = trade.tradingMode === 'LIVE' && !trade.isSimulation;
 
+    let lastSyncedBrokerSl = trade.activeStopLoss;
     const syncBrokerProtectiveSl = async (newSl: number, qty: number, lotsCount: number): Promise<void> => {
       if (qty <= 0) return;
       try {
-        const res = await angelBrokerService.syncProtectiveStopLossOrderLive(
+        const res = await trailBrokerSlUpwardOnly(
           {
             tradeId: trade.id,
-            existingOrderId: trade.protectiveSlOrderId,
+            engine: 'PRECISION_ENGINE',
+            subscriberId: trade.subscriberId,
+            subscriberEmail: trade.subscriberEmail,
+            exchange: trade.exchange,
             tradingsymbol: trade.tradingsymbol,
             symboltoken: trade.symboltoken || undefined,
-            positionSide: 'BUY',
+            side: 'BUY',
             quantity: qty,
             lots: lotsCount,
-            exchange: trade.exchange,
-            stopLossPrice: newSl,
-            targetPrice: trade.targetPrice || roundToTick(trade.entryPrice + trade.initialRiskPerUnit * 2),
             producttype: 'INTRADAY',
             executionMode: isLiveOrder ? 'BROKER_LIVE' : 'PAPER_TRADING',
+            existingOrderId: trade.protectiveSlOrderId,
+            currentActiveSL: lastSyncedBrokerSl,
+            newSL: newSl,
+            targetPrice: trade.targetPrice || roundToTick(trade.entryPrice + trade.initialRiskPerUnit * 2),
+            entryPrice: trade.entryPrice,
           },
           brokerCtx
         );
-        if (res.orderId) {
-          trade.protectiveSlOrderId = res.orderId;
+        if (res.slOrderId) {
+          trade.protectiveSlOrderId = res.slOrderId;
+        }
+        if (res.activeSL > lastSyncedBrokerSl) {
+          lastSyncedBrokerSl = res.activeSL;
         }
       } catch {
         // Non-fatal: local SL enforcement still protects the position
@@ -3724,6 +3744,7 @@ class PrecisionTradingEngine {
       if (!isLiveOrder) {
         if (purpose === 'EXIT') {
           angelBrokerService.clearProtectiveStopLossOrder(trade.id);
+          await releaseExitLockAndFinalizeTrade(trade.id, { status: 'CLOSED', exitPrice: ltp, exitReason: 'PAPER_EXIT' });
         }
         return {
           orderId: `PAPER-${purpose}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`,
@@ -3731,17 +3752,37 @@ class PrecisionTradingEngine {
         };
       }
       if (purpose === 'EXIT') {
-        const cancelRes = await angelBrokerService
-          .cancelProtectiveStopLossOrderLive(trade.id, trade.protectiveSlOrderId, brokerCtx)
-          .catch(() => ({ alreadyExecuted: false, orderId: null, averagePrice: 0 }));
-        if (cancelRes.alreadyExecuted) {
-          return {
-            orderId: cancelRes.orderId,
-            fillPrice: cancelRes.averagePrice > 0 ? roundToTick(cancelRes.averagePrice) : ltp,
-          };
+        const exitLock = await acquireExitLockAndCancelBrokerSl(
+          {
+            tradeId: trade.id,
+            engine: 'PRECISION_ENGINE',
+            tradingsymbol: trade.tradingsymbol,
+            slOrderId: trade.protectiveSlOrderId,
+            executionMode: 'BROKER_LIVE',
+            reason: params.forceCloseReason || 'EXIT',
+          },
+          brokerCtx
+        );
+        if (!exitLock.acquired) {
+          return { orderId: null, fillPrice: ltp };
+        }
+        if (exitLock.alreadyExecutedByBrokerSl) {
+          const fill = exitLock.averagePrice > 0 ? roundToTick(exitLock.averagePrice) : ltp;
+          await releaseExitLockAndFinalizeTrade(trade.id, {
+            status: 'SL_HIT',
+            exitOrderId: exitLock.slOrderId,
+            exitPrice: fill,
+            exitReason: 'Broker SL already executed.',
+          });
+          return { orderId: exitLock.slOrderId, fillPrice: fill };
         }
       }
-      if (!trade.symboltoken) return { orderId: null, fillPrice: ltp };
+      if (!trade.symboltoken) {
+        if (purpose === 'EXIT') {
+          await releaseExitLockAndFinalizeTrade(trade.id, { status: 'OPEN', lastSlError: 'Missing symboltoken for exit.' });
+        }
+        return { orderId: null, fillPrice: ltp };
+      }
       const res = await angelBrokerService
         .placeOrderLive(
           {
@@ -3761,9 +3802,19 @@ class PrecisionTradingEngine {
           brokerCtx
         )
         .catch(() => null);
+      const fillPrice =
+        res?.executionPrice && res.executionPrice > 0 ? roundToTick(res.executionPrice) : ltp;
+      if (purpose === 'EXIT') {
+        await releaseExitLockAndFinalizeTrade(trade.id, {
+          status: res?.orderId ? 'CLOSED' : 'OPEN',
+          exitOrderId: res?.orderId || null,
+          exitPrice: res?.orderId ? fillPrice : null,
+          lastSlError: res?.orderId ? null : res?.message || 'Precision exit order failed.',
+        });
+      }
       return {
         orderId: res?.orderId || null,
-        fillPrice: res?.executionPrice && res.executionPrice > 0 ? roundToTick(res.executionPrice) : ltp,
+        fillPrice,
       };
     };
 
@@ -4818,26 +4869,34 @@ class PrecisionTradingEngine {
       subscriberEmail: params.actor.role === 'SUBSCRIBER' ? params.actor.email : undefined,
     };
     let manualProtectiveSlOrderId: string | null = null;
-    try {
-      const psl = await angelBrokerService.placeProtectiveStopLossOrderLive(
-        {
-          tradeId: manualTradeId,
-          tradingsymbol: resolvedTradingsymbol,
-          symboltoken: resolvedToken || undefined,
-          positionSide: 'BUY',
-          quantity,
-          lots,
-          exchange: universeItem.exchange,
-          stopLossPrice,
-          targetPrice,
-          producttype: 'INTRADAY',
-          executionMode: cfg.trading_mode === 'LIVE' ? 'BROKER_LIVE' : 'PAPER_TRADING',
-        },
-        manualBrokerCtx
+    const isLiveManual = cfg.trading_mode === 'LIVE';
+    const manualSlGuard = await placeInitialBrokerSlWithFailClosed(
+      {
+        tradeId: manualTradeId,
+        engine: 'PRECISION_MANUAL',
+        subscriberId: params.actor.subscriberId,
+        subscriberEmail: params.actor.email,
+        exchange: universeItem.exchange,
+        tradingsymbol: resolvedTradingsymbol,
+        symboltoken: resolvedToken || undefined,
+        side: 'BUY',
+        quantity,
+        lots,
+        producttype: 'INTRADAY',
+        executionMode: isLiveManual ? 'BROKER_LIVE' : 'PAPER_TRADING',
+        entryOrderId: brokerOrderId,
+        entryPrice,
+        initialStopLoss: stopLossPrice,
+        targetPrice,
+      },
+      manualBrokerCtx
+    );
+    manualProtectiveSlOrderId = manualSlGuard.slOrderId || null;
+    if (isLiveManual && manualSlGuard.emergencyExitTriggered) {
+      throw new Error(
+        manualSlGuard.errorMessage ||
+          `Fail-closed emergency exit triggered because broker SL failed after 2 retries for ${resolvedTradingsymbol}.`
       );
-      manualProtectiveSlOrderId = psl.orderId || null;
-    } catch {
-      manualProtectiveSlOrderId = null;
     }
 
     const trade: PrecisionTradePosition = {

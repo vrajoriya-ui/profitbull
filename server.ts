@@ -54,6 +54,7 @@ import {
   setEngineModeByAdmin,
   type EngineKey,
 } from './server/enginePerformanceService.ts';
+import { getAllActiveTradesSlSummary } from './server/brokerStopLossGuard.ts';
 import {
   createRateLimiter,
   encryptSensitivePayload,
@@ -6560,6 +6561,23 @@ async function startServer() {
       return res.status(500).json({
         success: false,
         error: err?.message || 'Failed to compute engine performance history.',
+      });
+    }
+  });
+
+  // Admin-only Broker-Side Stop-Loss & Trailing SL Audit Status
+  app.get('/api/admin/broker-sl/status', requireAdmin, async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const summary = await getAllActiveTradesSlSummary();
+      return res.json({
+        success: true,
+        ...summary,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load broker Stop-Loss status.',
       });
     }
   });

@@ -40,6 +40,7 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import { OfflineIndicator } from '../OfflineIndicator';
 // PART B & PART D: Engine-by-Engine Performance History + Auto-Pause Weak Engines + Risk Filters
 import { EnginePerformanceHistoryCard } from '../EnginePerformanceHistoryCard';
+import { BrokerStopLossStatusPanel } from './BrokerStopLossStatusPanel';
 import { ProfitBullLogo } from '../ProfitBullLogo';
 import {
   AdminConfirmDialog,
@@ -770,6 +771,9 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           {/* 1. 24/7 AUTO TRADING */}
           {activeSection === 'autonomous-trading' && (
             <div className="space-y-4">
+              <ErrorBoundary compact sectionTitle="Broker-Side Stop-Loss Guard">
+                <BrokerStopLossStatusPanel />
+              </ErrorBoundary>
               <ErrorBoundary compact sectionTitle="Engine-by-Engine Performance History">
                 <EnginePerformanceHistoryCard isAdmin onNotify={notify} />
               </ErrorBoundary>
@@ -810,6 +814,11 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             activeSection === 'trade-history' ||
             activeSection === 'settings') && (
             <div className="space-y-4">
+              {activeSection === 'live-trading' && (
+                <ErrorBoundary compact sectionTitle="Broker-Side Stop-Loss Guard">
+                  <BrokerStopLossStatusPanel />
+                </ErrorBoundary>
+              )}
               {activeSection === 'trade-history' && (
                 <ErrorBoundary compact sectionTitle="Engine-by-Engine Performance History">
                   <EnginePerformanceHistoryCard isAdmin onNotify={notify} />

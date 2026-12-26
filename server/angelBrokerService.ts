@@ -1,8 +1,10 @@
 import crypto from 'crypto';
 import dns from 'dns';
+import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import os from 'os';
+import path from 'path';
 import tls from 'tls';
 import {
   dispatchSmartApiThroughSubscriberProxyIfEnabled,
@@ -158,6 +160,19 @@ const SMARTAPI_SEARCH_SCRIP_URL =
   'https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/searchScrip';
 const SMARTAPI_SCRIP_MASTER_URL =
   'https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json';
+const SMARTAPI_SCRIP_MASTER_URLS = [
+  SMARTAPI_SCRIP_MASTER_URL,
+  'https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json',
+];
+const SCRIP_MASTER_BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json,text/plain,*/*',
+  'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
+  Referer: 'https://www.angelone.in/',
+};
+const SCRIP_MASTER_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const SCRIP_MASTER_CACHE_FILE = path.join(os.tmpdir(), 'profitbull_angel_scrip_master_cache.json');
 
 /**
  * Base32 decode for RFC 6238 TOTP generation
@@ -715,6 +730,8 @@ export class AngelBrokerService {
   private scripMasterLoadedIstDate: string = '';
   private scripMasterLoadingPromise: Promise<void> | null = null;
   private scripMasterLastError: string | null = null;
+  private scripMasterLastFailedAt: number = 0;
+  private scripMasterCacheHydrationAttempted: boolean = false;
   // Short read-only cache to respect Angel One's 1 req/sec getOrderBook limit across rapid UI polls
   private orderBookCache: Map<
     string,
@@ -4375,6 +4392,68 @@ export class AngelBrokerService {
    * Automatically refreshes once per IST trading date (pre-session), when BFO Sensex contracts are missing,
    * or every 6 hours so weekly Sensex expiries and dynamic lot sizes never go stale.
    */
+  private saveScripMasterCacheToDisk(): void {
+    try {
+      const payload = {
+        loadedAt: this.scripMasterLoadedAt,
+        loadedIstDate: this.scripMasterLoadedIstDate,
+        nfoOptionEntries: Array.from(this.nfoOptionIndex.entries()),
+        mcxOptionEntries: Array.from(this.mcxOptionIndex.entries()),
+        mcxFutureEntries: Array.from(this.mcxFutureIndex.entries()),
+        bfoOptionEntries: Array.from(this.bfoOptionIndex.entries()),
+        bfoSensexContracts: this.bfoSensexContracts,
+        byTradingSymbolEntries: Array.from(this.nfoByTradingSymbol.entries()),
+        nseEqEntries: Array.from(this.nseEqBySymbol.entries()),
+      };
+      fs.writeFileSync(SCRIP_MASTER_CACHE_FILE, JSON.stringify(payload), 'utf8');
+    } catch {
+      // Cache persistence is best-effort
+    }
+  }
+
+  private loadScripMasterCacheFromDisk(): boolean {
+    try {
+      if (!fs.existsSync(SCRIP_MASTER_CACHE_FILE)) return false;
+      const raw = fs.readFileSync(SCRIP_MASTER_CACHE_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        !Array.isArray(parsed.bfoSensexContracts) ||
+        !Array.isArray(parsed.nfoOptionEntries)
+      ) {
+        return false;
+      }
+      const nowMs = Date.now();
+      const activeBfoSensex = (parsed.bfoSensexContracts as ScripMasterOptionEntry[]).filter(
+        (e) => e && e.expiryMs >= nowMs
+      );
+      if (activeBfoSensex.length === 0 && parsed.nfoOptionEntries.length === 0) return false;
+      this.nfoOptionIndex = new Map(parsed.nfoOptionEntries);
+      this.mcxOptionIndex = new Map(parsed.mcxOptionEntries || []);
+      this.mcxFutureIndex = new Map(parsed.mcxFutureEntries || []);
+      this.bfoOptionIndex = new Map(parsed.bfoOptionEntries || []);
+      this.bfoSensexContracts = activeBfoSensex;
+      this.nfoByTradingSymbol = new Map(parsed.byTradingSymbolEntries || []);
+      this.nseEqBySymbol = new Map(parsed.nseEqEntries || []);
+      this.scripMasterLoadedAt = Number(parsed.loadedAt || Date.now());
+      this.scripMasterLoadedIstDate = String(
+        parsed.loadedIstDate || this.getCurrentIstDateString()
+      );
+      this.scripMasterLastError = null;
+      const nextLotSizes = new Map<string, number>();
+      for (const bucket of this.nfoOptionIndex.values()) {
+        const first = bucket[0];
+        if (first && first.name && first.lotsize > 0 && !nextLotSizes.has(first.name)) {
+          nextLotSizes.set(first.name, first.lotsize);
+        }
+      }
+      if (nextLotSizes.size > 0) updateLiveOptionLotSizes(nextLotSizes);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async ensureScripMasterLoaded(force = false): Promise<void> {
     const SIX_HOURS = 6 * 60 * 60 * 1000;
     const todayIst = this.getCurrentIstDateString();
@@ -4388,28 +4467,95 @@ export class AngelBrokerService {
     ) {
       return;
     }
+
+    // Hydrate from local disk cache once before hitting network when memory is empty
+    if (!force && !hasCoreContracts && !this.scripMasterCacheHydrationAttempted) {
+      this.scripMasterCacheHydrationAttempted = true;
+      if (
+        this.loadScripMasterCacheFromDisk() &&
+        this.scripMasterLoadedIstDate === todayIst &&
+        Date.now() - this.scripMasterLoadedAt < SIX_HOURS
+      ) {
+        return;
+      }
+    }
+
+    // Back off repeated network attempts after HTTP 403 / WAF block to prevent console spam
+    if (
+      !force &&
+      this.scripMasterLastFailedAt > 0 &&
+      Date.now() - this.scripMasterLastFailedAt < SCRIP_MASTER_RETRY_COOLDOWN_MS
+    ) {
+      return;
+    }
+
     if (this.scripMasterLoadingPromise) {
       return this.scripMasterLoadingPromise;
     }
 
     this.scripMasterLoadingPromise = (async () => {
       try {
-        const controller = new AbortController();
-        // OpenAPIScripMaster.json is ~42 MB; allow 30s so download never aborts prematurely
-        const timer = setTimeout(() => controller.abort(), 30000);
-        timer.unref?.();
-        let res: Response;
-        try {
-          res = await fetch(SMARTAPI_SCRIP_MASTER_URL, { signal: controller.signal });
-        } finally {
-          clearTimeout(timer);
+        let list: any[] | null = null;
+        let lastStatus = 0;
+        let lastErrMsg = '';
+        const hasStaticProxy = Boolean(this.getValidatedProxyUrl());
+
+        for (const candidateUrl of SMARTAPI_SCRIP_MASTER_URLS) {
+          // 1) Try via configured static IP proxy first (bypasses AWS ELB geo-block on non-Indian cloud IPs)
+          if (hasStaticProxy) {
+            try {
+              const proxyRes = await this.httpRequestThroughOptionalProxy(candidateUrl, {
+                method: 'GET',
+                timeoutMs: 30000,
+                headers: SCRIP_MASTER_BROWSER_HEADERS,
+              });
+              lastStatus = proxyRes.status;
+              if (proxyRes.ok && proxyRes.rawText.trim().startsWith('[')) {
+                const parsed = JSON.parse(proxyRes.rawText);
+                if (Array.isArray(parsed)) {
+                  list = parsed;
+                  break;
+                }
+              }
+            } catch (proxyErr: any) {
+              lastErrMsg = proxyErr?.message || String(proxyErr);
+            }
+          }
+
+          // 2) Direct fetch with browser headers as fallback
+          const controller = new AbortController();
+          // OpenAPIScripMaster.json is ~42 MB; allow 30s so download never aborts prematurely
+          const timer = setTimeout(() => controller.abort(), 30000);
+          timer.unref?.();
+          try {
+            const res = await fetch(candidateUrl, {
+              headers: SCRIP_MASTER_BROWSER_HEADERS,
+              signal: controller.signal,
+            });
+            lastStatus = res.status;
+            if (res.ok) {
+              const parsed = await res.json();
+              if (Array.isArray(parsed)) {
+                list = parsed;
+                break;
+              }
+              lastErrMsg = 'Unexpected Scrip Master JSON structure';
+            } else {
+              lastErrMsg = `Scrip Master HTTP ${res.status}`;
+            }
+          } catch (fetchErr: any) {
+            lastErrMsg = fetchErr?.message || String(fetchErr);
+          } finally {
+            clearTimeout(timer);
+          }
         }
-        if (!res.ok) {
-          throw new Error(`Scrip Master HTTP ${res.status}`);
-        }
-        const list = (await res.json()) as any[];
+
         if (!Array.isArray(list)) {
-          throw new Error('Unexpected Scrip Master JSON structure');
+          throw new Error(
+            lastStatus > 0
+              ? `Scrip Master HTTP ${lastStatus}`
+              : lastErrMsg || 'Failed to download OpenAPIScripMaster.json'
+          );
         }
 
         // Strictly exclude contracts whose expiry has already passed
@@ -4563,6 +4709,8 @@ export class AngelBrokerService {
         this.scripMasterLoadedAt = Date.now();
         this.scripMasterLoadedIstDate = this.getCurrentIstDateString();
         this.scripMasterLastError = null;
+        this.scripMasterLastFailedAt = 0;
+        this.saveScripMasterCacheToDisk();
         if (nextBfoSensexList.length === 0) {
           console.warn(
             `[SENSEX_BFO][TOKEN_MISSING_OR_EXPIRED] OpenAPIScripMaster loaded (${list.length} rows) on ${this.scripMasterLoadedIstDate} IST but 0 active BFO SENSEX OPTIDX contracts were found.`
@@ -4572,10 +4720,22 @@ export class AngelBrokerService {
           updateLiveOptionLotSizes(nextLotSizes);
         }
       } catch (err: any) {
-        this.scripMasterLastError = err?.message || 'Failed to load Angel One NFO Scrip Master.';
-        console.error(
-          `[SENSEX_BFO][SCRIP_MASTER_LOAD_FAILED] ${this.scripMasterLastError}`
-        );
+        const msg = err?.message || 'Failed to load Angel One NFO Scrip Master.';
+        this.scripMasterLastFailedAt = Date.now();
+        if (this.bfoSensexContracts.length === 0 && this.loadScripMasterCacheFromDisk()) {
+          console.warn(
+            `[SENSEX_BFO] Live Scrip Master refresh skipped (${msg}); serving cached active contracts from disk.`
+          );
+          return;
+        }
+        this.scripMasterLastError = msg;
+        if (/HTTP 403/i.test(msg)) {
+          console.warn(
+            `[SENSEX_BFO] Scrip Master returned HTTP 403 (Angel One AWS ELB blocks unproxied non-Indian cloud IPs). Will retry in 5 min; configure an Indian static IP proxy or rely on authenticated searchScrip fallback.`
+          );
+        } else {
+          console.warn(`[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] ${msg} (retrying in 5 min).`);
+        }
       } finally {
         this.scripMasterLoadingPromise = null;
       }
@@ -7353,6 +7513,7 @@ export class AngelBrokerService {
       lots?: number;
       exchange?: 'NFO' | 'BFO' | 'MCX';
       stopLossPrice: number;
+      currentActiveSl?: number;
       targetPrice: number;
       producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
       executionMode?: 'PAPER_TRADING' | 'BROKER_LIVE';
@@ -7362,6 +7523,7 @@ export class AngelBrokerService {
     success: boolean;
     syncedWithBroker: boolean;
     alreadyExecuted: boolean;
+    ignoredNonMonotonic?: boolean;
     orderId: string | null;
     triggerStopLoss: number;
     averagePrice: number;
@@ -7381,6 +7543,34 @@ export class AngelBrokerService {
         : roundTick(Math.max(triggerStopLoss + tick, triggerStopLoss * 1.03));
 
     const tracked = this.protectiveStopLossOrders.get(params.tradeId);
+
+    // STRICT MONOTONIC GUARD: Never move activeSL downward (BUY) or upward (SELL)
+    const knownActiveSl =
+      params.positionSide === 'BUY'
+        ? Math.max(tracked?.triggerStopLoss || 0, params.currentActiveSl || 0)
+        : Math.min(
+            tracked?.triggerStopLoss && tracked.triggerStopLoss > 0 ? tracked.triggerStopLoss : Infinity,
+            params.currentActiveSl && params.currentActiveSl > 0 ? params.currentActiveSl : Infinity
+          );
+    if (Number.isFinite(knownActiveSl) && knownActiveSl > 0) {
+      const violatesMonotonic =
+        params.positionSide === 'BUY'
+          ? triggerStopLoss <= knownActiveSl + 0.009
+          : triggerStopLoss >= knownActiveSl - 0.009;
+      if (violatesMonotonic) {
+        return {
+          success: true,
+          syncedWithBroker: false,
+          alreadyExecuted: false,
+          ignoredNonMonotonic: true,
+          orderId: tracked?.orderId || params.existingOrderId || null,
+          triggerStopLoss: knownActiveSl,
+          averagePrice: 0,
+          message: `Ignored non-monotonic SL update (${triggerStopLoss.toFixed(2)} vs active ${knownActiveSl.toFixed(2)}).`,
+        };
+      }
+    }
+
     const existingBrokerOrderId =
       (tracked?.isBrokerOrder ? tracked.orderId : null) ||
       (params.existingOrderId &&
@@ -7462,7 +7652,7 @@ export class AngelBrokerService {
               syncedWithBroker: false,
               alreadyExecuted: false,
               orderId: existingBrokerOrderId,
-              triggerStopLoss,
+              triggerStopLoss: knownActiveSl > 0 && Number.isFinite(knownActiveSl) ? knownActiveSl : triggerStopLoss,
               averagePrice: 0,
               message:
                 modifyIpGate.message ||
@@ -7516,23 +7706,42 @@ export class AngelBrokerService {
             };
           }
 
-          return {
-            success: false,
-            syncedWithBroker: false,
-            alreadyExecuted: false,
-            orderId: existingBrokerOrderId,
-            triggerStopLoss,
-            averagePrice: 0,
-            errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${status}`,
-            message: json?.message || `Angel One modifyOrder failed (HTTP ${status}); existing SL retained.`,
-          };
+          // Re-verify Order Book on modifyOrder failure to catch race-condition SL fills
+          this.orderBookCache.clear();
+          const recheck = await this.verifyOrderInOrderBook(existingBrokerOrderId, ctx).catch(() => null);
+          if (recheck && recheck.status === 'COMPLETE') {
+            this.protectiveStopLossOrders.delete(params.tradeId);
+            return {
+              success: true,
+              syncedWithBroker: true,
+              alreadyExecuted: true,
+              orderId: existingBrokerOrderId,
+              triggerStopLoss: knownActiveSl > 0 && Number.isFinite(knownActiveSl) ? knownActiveSl : triggerStopLoss,
+              averagePrice: recheck.averagePrice || triggerStopLoss,
+              message: `Broker SL order ${existingBrokerOrderId} executed during modifyOrder at ₹${(recheck.averagePrice || triggerStopLoss).toFixed(2)}.`,
+            };
+          }
+
+          // If the old SL order was CANCELLED/REJECTED externally, fall through below to place a fresh SL!
+          if (!recheck || (recheck.status !== 'CANCELLED' && recheck.status !== 'REJECTED')) {
+            return {
+              success: false,
+              syncedWithBroker: false,
+              alreadyExecuted: false,
+              orderId: existingBrokerOrderId,
+              triggerStopLoss: knownActiveSl > 0 && Number.isFinite(knownActiveSl) ? knownActiveSl : triggerStopLoss,
+              averagePrice: 0,
+              errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${status}`,
+              message: json?.message || `Angel One modifyOrder failed (HTTP ${status}); existing SL retained.`,
+            };
+          }
         } catch (err: any) {
           return {
             success: false,
             syncedWithBroker: false,
             alreadyExecuted: false,
             orderId: existingBrokerOrderId,
-            triggerStopLoss,
+            triggerStopLoss: knownActiveSl > 0 && Number.isFinite(knownActiveSl) ? knownActiveSl : triggerStopLoss,
             averagePrice: 0,
             errorCode: 'SMARTAPI_NETWORK_ERROR',
             message: err?.message || 'Network failure during trailing SL modifyOrder; existing SL retained.',
@@ -7541,7 +7750,7 @@ export class AngelBrokerService {
       }
     }
 
-    // No live open broker SL order exists — place a fresh protective SL order so protection is NEVER missing
+    // No live open broker SL order exists (or prior one was REJECTED/CANCELLED) — place a fresh protective SL order
     this.protectiveStopLossOrders.delete(params.tradeId);
     const freshSl = await this.placeProtectiveStopLossOrderLive(
       {
@@ -7574,7 +7783,8 @@ export class AngelBrokerService {
   /**
    * Cancel any active broker-side protective SL order before exiting a live position
    * so an orphaned SL order never blocks exit margin or triggers a reverse position.
-   * Also checks if the broker SL order ALREADY executed (`COMPLETE`) so exit logic won't double-sell.
+   * Also checks if the broker SL order ALREADY executed (`COMPLETE`) — and re-verifies
+   * after cancel attempt — so exit logic won't double-sell.
    */
   public async cancelProtectiveStopLossOrderLive(
     tradeId: string,
@@ -7607,9 +7817,21 @@ export class AngelBrokerService {
     }
 
     if (!ob || ob.status === 'OPEN' || ob.status === 'PARTIALLY FILLED' || ob.status === 'NOT_FOUND') {
-      await this.cancelOrderLive(targetOrderId, 'STOPLOSS', ctx).catch(() => {});
-      // Wait 600ms so Angel One RMS releases locked position margin before exit order arrives
+      const cancelRes = await this.cancelOrderLive(targetOrderId, 'STOPLOSS', ctx).catch(() => null);
+      // Wait briefly so Angel One RMS releases locked position margin / reflects simultaneous fills
       await new Promise((r) => setTimeout(r, 600));
+      // Re-verify Order Book if cancel failed or returned unverified, preventing duplicate opposite orders
+      if (!cancelRes || !cancelRes.success) {
+        this.orderBookCache.clear();
+        const postOb = await this.verifyOrderInOrderBook(targetOrderId, ctx).catch(() => null);
+        if (postOb && postOb.status === 'COMPLETE') {
+          return {
+            alreadyExecuted: true,
+            orderId: targetOrderId,
+            averagePrice: postOb.averagePrice || 0,
+          };
+        }
+      }
     }
 
     return { alreadyExecuted: false, orderId: targetOrderId, averagePrice: 0 };

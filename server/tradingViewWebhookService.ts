@@ -24,6 +24,7 @@ import {
   isPostHardSquareOffBlockedIst,
 } from './globalRiskProtectionService';
 import { isEnginePausedToPaper } from './enginePerformanceService';
+import { placeInitialBrokerSlWithFailClosed } from './brokerStopLossGuard';
 
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
@@ -2413,25 +2414,69 @@ export async function handleIncomingTradingViewWebhook(params: {
 
       if (orderRes.success && orderRes.orderId) {
         placedOrderIds.push(orderRes.orderId);
+        const approxEntryPrice =
+          orderRes.executionPrice && orderRes.executionPrice > 0
+            ? orderRes.executionPrice
+            : resolvedContract.limitPrice > 0
+            ? resolvedContract.limitPrice
+            : resolvedContract.ltp || 100;
+        const initialSlPrice = Math.max(
+          0.05,
+          Number((Math.round((approxEntryPrice * 0.85) / 0.05) * 0.05).toFixed(2))
+        );
+        const targetPrice = Number(
+          (Math.round((approxEntryPrice * 1.3) / 0.05) * 0.05).toFixed(2)
+        );
+        const tvTradeId = `TVW-${orderRes.orderId}-${(resolvedClientId || acct.role).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 100);
+        const slGuardRes = await placeInitialBrokerSlWithFailClosed(
+          {
+            tradeId: tvTradeId,
+            engine: 'TRADINGVIEW_WEBHOOK',
+            subscriberId: acct.account,
+            subscriberEmail: acct.subscriberEmail || acct.account,
+            clientCode: resolvedClientId,
+            exchange: resolvedContract.exchange,
+            tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+            symboltoken: resolvedContract.symboltoken,
+            side: 'BUY',
+            quantity: orderRes.quantity || resolvedContract.orderQuantityForApi,
+            lots: gateState.lockedLots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            entryOrderId: orderRes.orderId,
+            entryPrice: approxEntryPrice,
+            initialStopLoss: initialSlPrice,
+            targetPrice,
+          },
+          acct.ctx
+        );
+        const slNote = slGuardRes.isBrokerOrder
+          ? `SL_OK:${slGuardRes.slOrderId}`
+          : slGuardRes.emergencyExitTriggered
+          ? `SL_FAIL_EMERGENCY_EXIT:${slGuardRes.emergencyExitOrderId || 'FAILED'}`
+          : `SL_${slGuardRes.brokerSLStatus}`;
+
         accountResults.push({
           account: acct.account,
           role: acct.role,
           clientId: resolvedClientId,
           proxyIpUsed: resolvedProxyIpUsed,
-          orderStatus: 'ORDER_PLACED',
-          status: 'ORDER_PLACED',
+          orderStatus: slGuardRes.emergencyExitTriggered ? 'ORDER_FAILED' : 'ORDER_PLACED',
+          status: slGuardRes.emergencyExitTriggered ? 'ORDER_FAILED' : 'ORDER_PLACED',
           orderId: orderRes.orderId,
           tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
           quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
-          errorCode: null,
-          message: null,
+          errorCode: slGuardRes.emergencyExitTriggered ? 'FAILCLOSED_SL_EMERGENCY_EXIT' : null,
+          message: slGuardRes.emergencyExitTriggered
+            ? `Entry ${orderRes.orderId} exited fail-closed because broker SL failed after 2 retries: ${slGuardRes.errorMessage}`
+            : `${slNote} @ ₹${slGuardRes.activeSL.toFixed(2)}`,
         });
         console.log(
           `[TV_WEBHOOK][ORDER_PLACED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
             resolvedProxyIpUsed || 'DEFAULT'
-          } orderStatus=ORDER_PLACED orderid=${orderRes.orderId} symbol=${
-            orderRes.tradingsymbol || resolvedContract.tradingsymbol
-          }`
+          } orderStatus=${slGuardRes.brokerSLStatus} orderid=${orderRes.orderId} slOrderId=${
+            slGuardRes.slOrderId || 'NONE'
+          } symbol=${orderRes.tradingsymbol || resolvedContract.tradingsymbol}`
         );
       } else {
         const errCode = orderRes.errorCode || 'BROKER_REJECTED';

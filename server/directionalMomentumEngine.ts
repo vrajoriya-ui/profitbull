@@ -29,6 +29,12 @@ import {
   isPostHardSquareOffBlockedIst,
 } from './globalRiskProtectionService';
 import { notifyEngineTradeClosed } from './enginePerformanceService';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
 import type {
   DirectionalCheckItem,
   DirectionalMarketStructure,
@@ -1589,6 +1595,40 @@ class DirectionalMomentumEngine {
       const targetPrice = roundToOptionTick(entryPrice + slInit.trailingSlPoints * cfg.riskRewardRatio);
       const id = `DMS-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
 
+      if (cfg.executionMode === 'LIVE') {
+        const dmsBrokerCtx: AngelBrokerSessionContext = {
+          role: actor.role === 'ADMIN' ? 'ADMIN' : 'SUBSCRIBER',
+          subscriberEmail: actor.role === 'ADMIN' ? undefined : actor.email,
+        };
+        const slGuard = await placeInitialBrokerSlWithFailClosed(
+          {
+            tradeId: id,
+            engine: 'DIRECTIONAL_MOMENTUM',
+            subscriberId: actor.subscriberId,
+            subscriberEmail: actor.email,
+            exchange: strike.exchange,
+            tradingsymbol: resolvedTradingsymbol,
+            symboltoken: resolvedToken || undefined,
+            side: 'BUY',
+            quantity,
+            lots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            entryOrderId: brokerOrderId,
+            entryPrice,
+            initialStopLoss: slInit.initialStopLoss,
+            targetPrice,
+          },
+          dmsBrokerCtx
+        );
+        if (slGuard.emergencyExitTriggered) {
+          throw new Error(
+            slGuard.errorMessage ||
+              `Fail-closed emergency exit triggered because broker SL failed after 2 retries for ${resolvedTradingsymbol}.`
+          );
+        }
+      }
+
       const trade: DirectionalMomentumTrade = {
         id,
         subscriberId: actor.subscriberId,
@@ -1786,6 +1826,33 @@ class DirectionalMomentumEngine {
       );
       updated += 1;
 
+      if (pos.executionMode === 'LIVE' && effectiveActiveSl > pos.activeTrailingSl) {
+        void trailBrokerSlUpwardOnly(
+          {
+            tradeId: pos.id,
+            engine: 'DIRECTIONAL_MOMENTUM',
+            subscriberId: pos.subscriberId,
+            subscriberEmail: pos.subscriberEmail,
+            exchange: pos.exchange,
+            tradingsymbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken || undefined,
+            side: 'BUY',
+            quantity: pos.quantity,
+            lots: pos.lots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            currentActiveSL: pos.activeTrailingSl,
+            newSL: effectiveActiveSl,
+            targetPrice: pos.targetPrice,
+            entryPrice: pos.entryPrice,
+          },
+          {
+            role: pos.subscriberEmail.toLowerCase().includes('admin') ? 'ADMIN' : 'SUBSCRIBER',
+            subscriberEmail: pos.subscriberEmail,
+          }
+        ).catch(() => {});
+      }
+
       if (shouldExitNow) {
         const targetLocked = effectiveActiveSl >= pos.targetPrice;
         await this.exitTradeInternal(
@@ -1884,31 +1951,67 @@ class DirectionalMomentumEngine {
         role: pos.subscriberEmail.toLowerCase().includes('admin') ? 'ADMIN' : 'SUBSCRIBER',
         subscriberEmail: pos.subscriberEmail,
       };
-      const sellRes = await angelBrokerService.placeOrderLive(
+      const exitLock = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: pos.tradingsymbol,
-          exchange: pos.exchange,
-          symboltoken: pos.symboltoken || undefined,
-          side: 'SELL',
-          quantity: pos.quantity,
-          ordertype: 'MARKET',
-          producttype: 'INTRADAY',
-          variety: 'NORMAL',
-          duration: 'DAY',
-          price: finalExitPrice,
-          orderPurpose: status === 'TARGET_HIT' ? 'TARGET_EXIT' : 'SL_EXIT',
-          idempotencyKey: `DMS-EXIT-${pos.id}`,
+          tradeId: pos.id,
+          engine: 'DIRECTIONAL_MOMENTUM',
+          tradingsymbol: pos.tradingsymbol,
+          executionMode: 'BROKER_LIVE',
+          reason: exitReason,
         },
         brokerCtx
       );
-      if (!sellRes.success || !sellRes.isRealBrokerOrder) {
-        throw new Error(
-          `Angel One exit order failed for ${pos.tradingsymbol}: ${sellRes.message || sellRes.errorCode}`
-        );
+      if (!exitLock.acquired) {
+        return pos;
       }
-      exitBrokerOrderId = sellRes.orderId || null;
-      if (sellRes.executionPrice > 0) {
-        finalExitPrice = roundToOptionTick(sellRes.executionPrice);
+      if (exitLock.alreadyExecutedByBrokerSl) {
+        exitBrokerOrderId = exitLock.slOrderId;
+        if (exitLock.averagePrice > 0) {
+          finalExitPrice = roundToOptionTick(exitLock.averagePrice);
+        }
+        await releaseExitLockAndFinalizeTrade(pos.id, {
+          status: 'SL_HIT',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice: finalExitPrice,
+          exitReason,
+        });
+      } else {
+        const sellRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            exchange: pos.exchange,
+            symboltoken: pos.symboltoken || undefined,
+            side: 'SELL',
+            quantity: pos.quantity,
+            ordertype: 'MARKET',
+            producttype: 'INTRADAY',
+            variety: 'NORMAL',
+            duration: 'DAY',
+            price: finalExitPrice,
+            orderPurpose: status === 'TARGET_HIT' ? 'TARGET_EXIT' : 'SL_EXIT',
+            idempotencyKey: `DMS-EXIT-${pos.id}`,
+          },
+          brokerCtx
+        );
+        if (!sellRes.success || !sellRes.isRealBrokerOrder) {
+          await releaseExitLockAndFinalizeTrade(pos.id, {
+            status: 'OPEN',
+            lastSlError: sellRes.message || sellRes.errorCode || 'Exit order failed.',
+          });
+          throw new Error(
+            `Angel One exit order failed for ${pos.tradingsymbol}: ${sellRes.message || sellRes.errorCode}`
+          );
+        }
+        exitBrokerOrderId = sellRes.orderId || null;
+        if (sellRes.executionPrice > 0) {
+          finalExitPrice = roundToOptionTick(sellRes.executionPrice);
+        }
+        await releaseExitLockAndFinalizeTrade(pos.id, {
+          status: 'CLOSED',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice: finalExitPrice,
+          exitReason,
+        });
       }
     }
 

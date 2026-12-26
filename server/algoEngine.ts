@@ -31,6 +31,11 @@ import {
   notifyEngineTradeClosed,
   registerAlgoEngineHistoryGetter,
 } from './enginePerformanceService.ts';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+} from './brokerStopLossGuard.ts';
 
 const DEFAULT_DAILY_PROFIT_TARGET_INR = DEFAULT_DAILY_TARGET_AMOUNT_INR;
 
@@ -363,23 +368,43 @@ export class AlgoTradingEngine {
       this.availableCapital = Math.max(0, Number((this.availableCapital - actualMargin).toFixed(2)));
       this.usedMargin = Number((this.usedMargin + actualMargin).toFixed(2));
 
-      // Only place broker-side protective STOPLOSS_LIMIT once entry order actually filled
+      // Place broker-side protective STOPLOSS_LIMIT once entry order actually filled (+2 retries + fail-closed emergency exit)
       const isFilled =
         ob.status === 'COMPLETE' ||
         ob.status === 'PARTIALLY FILLED' ||
         tb.found ||
         ob.filledShares > 0;
-      await angelBrokerService.placeProtectiveStopLossOrderLive({
+      const slGuard = await placeInitialBrokerSlWithFailClosed({
         tradeId: newOrder.id,
+        engine: 'ALGO_ENGINE',
+        subscriberId: 'admin',
+        subscriberEmail: 'admin',
+        exchange: 'NFO',
         tradingsymbol: brokerResult.tradingsymbol || params.optionSymbol,
         symboltoken: brokerResult.symboltoken,
-        positionSide: 'BUY',
+        side: 'BUY',
         quantity: executedQty,
-        stopLossPrice: recalcSlPrem,
-        targetPrice: recalcTargetPrem,
+        lots: params.numberOfLots,
         producttype: brokerResult.producttype as 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY',
         executionMode: isFilled ? 'BROKER_LIVE' : 'PAPER_TRADING',
+        entryOrderId: brokerResult.orderId,
+        entryPrice: fillPrice,
+        initialStopLoss: recalcSlPrem,
+        targetPrice: recalcTargetPrem,
+        entryFillAlreadyVerified: isFilled,
       });
+      if (slGuard.emergencyExitTriggered && slGuard.emergencyExitSucceeded) {
+        this.activePositions = this.activePositions.filter((p) => p.id !== newOrder.id);
+        this.availableCapital = Number((this.availableCapital + actualMargin).toFixed(2));
+        this.usedMargin = Math.max(0, Number((this.usedMargin - actualMargin).toFixed(2)));
+        this.addLog(
+          params.symbol,
+          'REJECTED_RISK',
+          `FAIL-CLOSED EMERGENCY EXIT: ${newOrder.optionSymbol}`,
+          slGuard.errorMessage || 'Initial broker SL failed after 2 retries; emergency MARKET exit placed.'
+        );
+        return;
+      }
 
       angelBrokerService.recordAutoTriggerEvent(
         'algoEngine.executeBrokerLiveEntry',
@@ -411,7 +436,21 @@ export class AlgoTradingEngine {
     this.inFlightExitIds.add(pos.id);
 
     try {
-      const slCancel = await angelBrokerService.cancelProtectiveStopLossOrderLive(pos.id);
+      const exitLock = await acquireExitLockAndCancelBrokerSl({
+        tradeId: pos.id,
+        engine: 'ALGO_ENGINE',
+        tradingsymbol: pos.optionSymbol || pos.symbol,
+        executionMode: 'BROKER_LIVE',
+        reason: exitStatus,
+      });
+      if (!exitLock.acquired) {
+        return false;
+      }
+      const slCancel = {
+        alreadyExecuted: exitLock.alreadyExecutedByBrokerSl,
+        orderId: exitLock.slOrderId,
+        averagePrice: exitLock.averagePrice,
+      };
       let finalExitPrice = exitPrice;
       let exitOrderId = slCancel.orderId || '';
       let exitTradingSymbol = pos.optionSymbol || pos.symbol;
@@ -439,6 +478,10 @@ export class AlgoTradingEngine {
         });
 
         if (!exitResult.success || !exitResult.orderId) {
+          await releaseExitLockAndFinalizeTrade(pos.id, {
+            status: 'OPEN',
+            lastSlError: exitResult.message || 'Algo exit order failed.',
+          });
           this.addLog(
             pos.symbol,
             'REJECTED_RISK',
@@ -536,6 +579,12 @@ export class AlgoTradingEngine {
         `ANGEL ONE EXIT [${exitStatus} · ${obStatus}]: ${pos.optionSymbol || pos.symbol} @ ₹${finalExitPrice.toFixed(2)}`,
         `Exit Order ID: ${exitOrderId || '—'}. Realized P&L: ${pnl >= 0 ? '+' : ''}₹${pnl.toFixed(2)} (${pnlPercent}%).`
       );
+      await releaseExitLockAndFinalizeTrade(pos.id, {
+        status: slCancel.alreadyExecuted ? 'SL_HIT' : 'CLOSED',
+        exitOrderId: exitOrderId || null,
+        exitPrice: finalExitPrice,
+        exitReason: exitStatus,
+      });
       return true;
     } finally {
       this.inFlightExitIds.delete(pos.id);

@@ -1403,5 +1403,17 @@ service cloud.firestore {
     match /webhook_locks/{lockId} {
       allow read, write: if false;
     }
+
+    // Active Trades Broker-Side SL & Exit-Lock State (server Admin SDK writes only; Admin read-only)
+    match /active_trades/{tradeId} {
+      allow get, list: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Broker-Side Stop-Loss & Fail-Closed Emergency Exit Alerts (server Admin SDK writes only; Admin read-only)
+    match /broker_sl_alerts/{alertId} {
+      allow get, list: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }

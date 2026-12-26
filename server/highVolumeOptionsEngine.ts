@@ -32,6 +32,12 @@ import {
   isPostHardSquareOffBlockedIst,
 } from './globalRiskProtectionService';
 import { notifyEngineTradeClosed } from './enginePerformanceService';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
 import type {
   HighVolumeOptionAction,
   HighVolumeOptionPosition,
@@ -1046,6 +1052,40 @@ class HighVolumeOptionsEngine {
       const slInit = computeInitialStrikeTrailingSl(entryPrice);
       const id = `HVO-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
 
+      if (cfg.executionMode === 'LIVE') {
+        const hvoBrokerCtx: AngelBrokerSessionContext = {
+          role: actor.role === 'ADMIN' ? 'ADMIN' : 'SUBSCRIBER',
+          subscriberEmail: actor.role === 'ADMIN' ? undefined : actor.email,
+        };
+        const slGuard = await placeInitialBrokerSlWithFailClosed(
+          {
+            tradeId: id,
+            engine: 'HIGH_VOLUME_OPTIONS',
+            subscriberId: actor.subscriberId,
+            subscriberEmail: actor.email,
+            exchange: 'NFO',
+            tradingsymbol: resolvedTradingsymbol,
+            symboltoken: resolvedToken || undefined,
+            side: 'BUY',
+            quantity,
+            lots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            entryOrderId: brokerOrderId,
+            entryPrice,
+            initialStopLoss: slInit.initialStopLoss,
+            targetPrice: roundToOptionTick(entryPrice * 1.5),
+          },
+          hvoBrokerCtx
+        );
+        if (slGuard.emergencyExitTriggered) {
+          throw new Error(
+            slGuard.errorMessage ||
+              `Fail-closed emergency exit triggered because broker SL failed after 2 retries for ${resolvedTradingsymbol}.`
+          );
+        }
+      }
+
       const position: HighVolumeOptionPosition = {
         id,
         subscriberId: actor.subscriberId,
@@ -1250,6 +1290,33 @@ class HighVolumeOptionsEngine {
       );
       updated += 1;
 
+      if (pos.executionMode === 'LIVE' && effectiveTrailSl > pos.activeTrailingSl) {
+        void trailBrokerSlUpwardOnly(
+          {
+            tradeId: pos.id,
+            engine: 'HIGH_VOLUME_OPTIONS',
+            subscriberId: pos.subscriberId,
+            subscriberEmail: pos.subscriberEmail,
+            exchange: 'NFO',
+            tradingsymbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken || undefined,
+            side: 'BUY',
+            quantity: pos.quantity,
+            lots: pos.lots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            currentActiveSL: pos.activeTrailingSl,
+            newSL: effectiveTrailSl,
+            targetPrice: roundToOptionTick(pos.entryPrice * 1.5),
+            entryPrice: pos.entryPrice,
+          },
+          {
+            role: pos.subscriberEmail.toLowerCase().includes('admin') ? 'ADMIN' : 'SUBSCRIBER',
+            subscriberEmail: pos.subscriberEmail,
+          }
+        ).catch(() => {});
+      }
+
       if (evaluation.shouldExit || currentPremium <= effectiveTrailSl) {
         const exitReason = `Automatic Trailing SL hit at ₹${currentPremium.toFixed(2)} (Active SL ₹${effectiveTrailSl.toFixed(2)}, High ₹${effectiveHighest.toFixed(2)}, Trail ${evaluation.trailingSlPoints} pts)`;
         await this.exitPositionInternal(
@@ -1349,32 +1416,68 @@ class HighVolumeOptionsEngine {
         role: pos.subscriberEmail.toLowerCase().includes('admin') ? 'ADMIN' : 'SUBSCRIBER',
         subscriberEmail: pos.subscriberEmail,
       };
-      const sellRes = await angelBrokerService.placeOrderLive(
+      const exitLock = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: pos.tradingsymbol,
-          exchange: 'NFO',
-          symboltoken: pos.symboltoken || undefined,
-          side: 'SELL',
-          quantity: pos.quantity,
-          ordertype: 'MARKET',
-          producttype: 'INTRADAY',
-          variety: 'NORMAL',
-          duration: 'DAY',
-          price: finalExitPrice,
-          orderPurpose: status === 'TRAILING_SL_EXIT' ? 'SL_EXIT' : 'MANUAL_EXIT',
-          idempotencyKey: `HVO-EXIT-${pos.id}`,
+          tradeId: pos.id,
+          engine: 'HIGH_VOLUME_OPTIONS',
+          tradingsymbol: pos.tradingsymbol,
+          executionMode: 'BROKER_LIVE',
+          reason: exitReason,
         },
         brokerCtx
       );
-
-      if (!sellRes.success || !sellRes.isRealBrokerOrder) {
-        throw new Error(
-          `Angel One SmartAPI exit order failed for ${pos.tradingsymbol}: ${sellRes.message || sellRes.errorCode}`
-        );
+      if (!exitLock.acquired) {
+        return pos;
       }
-      exitBrokerOrderId = sellRes.orderId || null;
-      if (sellRes.executionPrice > 0) {
-        finalExitPrice = roundToOptionTick(sellRes.executionPrice);
+      if (exitLock.alreadyExecutedByBrokerSl) {
+        exitBrokerOrderId = exitLock.slOrderId;
+        if (exitLock.averagePrice > 0) {
+          finalExitPrice = roundToOptionTick(exitLock.averagePrice);
+        }
+        await releaseExitLockAndFinalizeTrade(pos.id, {
+          status: 'SL_HIT',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice: finalExitPrice,
+          exitReason,
+        });
+      } else {
+        const sellRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            exchange: 'NFO',
+            symboltoken: pos.symboltoken || undefined,
+            side: 'SELL',
+            quantity: pos.quantity,
+            ordertype: 'MARKET',
+            producttype: 'INTRADAY',
+            variety: 'NORMAL',
+            duration: 'DAY',
+            price: finalExitPrice,
+            orderPurpose: status === 'TRAILING_SL_EXIT' ? 'SL_EXIT' : 'MANUAL_EXIT',
+            idempotencyKey: `HVO-EXIT-${pos.id}`,
+          },
+          brokerCtx
+        );
+
+        if (!sellRes.success || !sellRes.isRealBrokerOrder) {
+          await releaseExitLockAndFinalizeTrade(pos.id, {
+            status: 'OPEN',
+            lastSlError: sellRes.message || sellRes.errorCode || 'Exit order failed.',
+          });
+          throw new Error(
+            `Angel One SmartAPI exit order failed for ${pos.tradingsymbol}: ${sellRes.message || sellRes.errorCode}`
+          );
+        }
+        exitBrokerOrderId = sellRes.orderId || null;
+        if (sellRes.executionPrice > 0) {
+          finalExitPrice = roundToOptionTick(sellRes.executionPrice);
+        }
+        await releaseExitLockAndFinalizeTrade(pos.id, {
+          status: 'CLOSED',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice: finalExitPrice,
+          exitReason,
+        });
       }
     }
 

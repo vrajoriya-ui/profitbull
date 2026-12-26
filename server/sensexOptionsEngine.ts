@@ -33,6 +33,12 @@ import {
   isPostHardSquareOffBlockedIst,
 } from './globalRiskProtectionService';
 import { notifyEngineTradeClosed } from './enginePerformanceService';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
 import type {
   SensexAdminConfig,
   SensexAuditLogEntry,
@@ -2936,6 +2942,41 @@ class SensexOptionsEngine {
     const tradeId = `sx_trd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const entryTime = new Date().toISOString();
 
+    // Instant broker-side initial STOPLOSS_LIMIT on confirmed live BFO entry fill (+2 retries + fail-closed emergency exit)
+    let sxSlOrderId: string | null = null;
+    if (executionMode === 'LIVE' && tradeStatus === 'OPEN') {
+      const slGuard = await placeInitialBrokerSlWithFailClosed(
+        {
+          tradeId,
+          engine: 'SENSEX_OPTIONS',
+          subscriberId: String(actor.subscriberId || 'UNKNOWN'),
+          subscriberEmail: String(actor.email || ''),
+          exchange: 'BFO',
+          tradingsymbol: matchedSignal.tradingsymbol,
+          symboltoken: matchedSignal.symboltoken,
+          side: 'BUY',
+          quantity,
+          lots: chosenLots,
+          producttype: 'INTRADAY',
+          executionMode: 'BROKER_LIVE',
+          entryOrderId: brokerOrderId,
+          entryPrice: fillPrice,
+          initialStopLoss: updatedSizing.stopLossPrice,
+          targetPrice: updatedSizing.targetPrice,
+          entryFillAlreadyVerified: orderStatus === 'CONFIRMED',
+        },
+        {
+          subscriberEmail: actor.role === 'SUBSCRIBER' ? actor.email : null,
+          role: actor.role,
+        }
+      );
+      sxSlOrderId = slGuard.slOrderId;
+      if (slGuard.emergencyExitTriggered) {
+        tradeStatus = slGuard.emergencyExitSucceeded ? 'SL_HIT' : 'OPEN';
+        notes = `${notes} | ${slGuard.errorMessage || 'Fail-closed emergency exit triggered because broker SL failed.'}`;
+      }
+    }
+
     const record: SensexTradeRecord = {
       id: tradeId,
       subscriberId: String(actor.subscriberId || 'UNKNOWN'),
@@ -3102,64 +3143,99 @@ class SensexOptionsEngine {
         subscriberEmail: actor.role === 'SUBSCRIBER' ? actor.email : null,
         role: actor.role,
       };
-      // Strict BFO compliance: ALWAYS exit via protective LIMIT order (LTP - dynamic buffer, tick 0.05)
-      const protectiveSell = computeSensexProtectiveLimitPrice(
-        exitPrice,
-        'SELL',
-        this.config.limitBufferPoints,
-        0.05
-      );
-      const exitRes = await angelBrokerService.placeOrderLive(
+      const exitLock = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: trade.tradingsymbol,
-          exchange: 'BFO',
-          symboltoken: trade.symboltoken,
-          side: 'SELL',
-          quantity: trade.quantity,
-          lots: trade.lots,
-          ordertype: 'LIMIT',
-          price: protectiveSell.limitPrice,
-          limitBufferPoints: this.config.limitBufferPoints ?? 1.5,
-          producttype: 'INTRADAY',
-          variety: 'NORMAL',
-          duration: 'DAY',
-          orderPurpose:
-            exitStatus === 'SL_HIT' || exitStatus === 'TRAILING_SL_HIT'
-              ? 'SL_EXIT'
-              : exitStatus === 'TARGET_HIT'
-              ? 'TARGET_EXIT'
-              : exitStatus === 'SQUARED_OFF'
-              ? 'SQUARE_OFF'
-              : 'MANUAL_EXIT',
-          idempotencyKey: `${trade.id}-EXIT`,
+          tradeId: trade.id,
+          engine: 'SENSEX_OPTIONS',
+          tradingsymbol: trade.tradingsymbol,
+          executionMode: 'BROKER_LIVE',
+          reason: String(reason || exitStatus),
         },
         brokerCtx
       );
-      if (!exitRes.success || !exitRes.orderId) {
-        const rejTag = (exitRes.reasonTag ||
-          classifySmartApiRejectionTag(exitRes.errorCode, exitRes.message)) as SensexReasonTag;
-        this.logAudit({
-          actorEmail: actor.email,
-          subscriberId: trade.subscriberId,
-          eventType: 'LIVE_EXIT_FAILED',
-          executionMode: 'LIVE',
-          tradingsymbol: trade.tradingsymbol,
-          status: 'ERROR',
-          reasonTag: rejTag,
-          errorCode: exitRes.errorCode || rejTag,
-          requestPayloadJson: exitRes.requestPayload
-            ? JSON.stringify(exitRes.requestPayload)
-            : null,
-          detail: exitRes.message || 'Live BFO protective LIMIT exit order failed.',
+      if (!exitLock.acquired) {
+        throw new Error(exitLock.reason || 'Exit already in progress for this SENSEX position.');
+      }
+      if (exitLock.alreadyExecutedByBrokerSl) {
+        exitBrokerOrderId = exitLock.slOrderId;
+        if (exitLock.averagePrice > 0) exitPrice = exitLock.averagePrice;
+        nextOrderStatus = 'EXIT_CONFIRMED';
+        await releaseExitLockAndFinalizeTrade(trade.id, {
+          status: 'SL_HIT',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice,
+          exitReason: `Broker SL order ${exitBrokerOrderId} already executed.`,
         });
-        throw new Error(exitRes.message || 'Live BFO exit order failed.');
+      } else {
+        // Strict BFO compliance: ALWAYS exit via protective LIMIT order (LTP - dynamic buffer, tick 0.05)
+        const protectiveSell = computeSensexProtectiveLimitPrice(
+          exitPrice,
+          'SELL',
+          this.config.limitBufferPoints,
+          0.05
+        );
+        const exitRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: trade.tradingsymbol,
+            exchange: 'BFO',
+            symboltoken: trade.symboltoken,
+            side: 'SELL',
+            quantity: trade.quantity,
+            lots: trade.lots,
+            ordertype: 'LIMIT',
+            price: protectiveSell.limitPrice,
+            limitBufferPoints: this.config.limitBufferPoints ?? 1.5,
+            producttype: 'INTRADAY',
+            variety: 'NORMAL',
+            duration: 'DAY',
+            orderPurpose:
+              exitStatus === 'SL_HIT' || exitStatus === 'TRAILING_SL_HIT'
+                ? 'SL_EXIT'
+                : exitStatus === 'TARGET_HIT'
+                ? 'TARGET_EXIT'
+                : exitStatus === 'SQUARED_OFF'
+                ? 'SQUARE_OFF'
+                : 'MANUAL_EXIT',
+            idempotencyKey: `${trade.id}-EXIT`,
+          },
+          brokerCtx
+        );
+        if (!exitRes.success || !exitRes.orderId) {
+          await releaseExitLockAndFinalizeTrade(trade.id, {
+            status: 'OPEN',
+            lastSlError: exitRes.message || 'Live BFO exit order failed.',
+          });
+          const rejTag = (exitRes.reasonTag ||
+            classifySmartApiRejectionTag(exitRes.errorCode, exitRes.message)) as SensexReasonTag;
+          this.logAudit({
+            actorEmail: actor.email,
+            subscriberId: trade.subscriberId,
+            eventType: 'LIVE_EXIT_FAILED',
+            executionMode: 'LIVE',
+            tradingsymbol: trade.tradingsymbol,
+            status: 'ERROR',
+            reasonTag: rejTag,
+            errorCode: exitRes.errorCode || rejTag,
+            requestPayloadJson: exitRes.requestPayload
+              ? JSON.stringify(exitRes.requestPayload)
+              : null,
+            detail: exitRes.message || 'Live BFO protective LIMIT exit order failed.',
+          });
+          throw new Error(exitRes.message || 'Live BFO exit order failed.');
+        }
+        exitBrokerOrderId = exitRes.orderId;
+        const verified = await this.verifyBrokerOrderStatus(exitBrokerOrderId, brokerCtx);
+        if (verified.averagePrice && verified.averagePrice > 0) {
+          exitPrice = verified.averagePrice;
+        }
+        nextOrderStatus = verified.confirmed ? 'EXIT_CONFIRMED' : 'PENDING_VERIFICATION';
+        await releaseExitLockAndFinalizeTrade(trade.id, {
+          status: 'CLOSED',
+          exitOrderId: exitBrokerOrderId,
+          exitPrice,
+          exitReason: String(reason || exitStatus),
+        });
       }
-      exitBrokerOrderId = exitRes.orderId;
-      const verified = await this.verifyBrokerOrderStatus(exitBrokerOrderId, brokerCtx);
-      if (verified.averagePrice && verified.averagePrice > 0) {
-        exitPrice = verified.averagePrice;
-      }
-      nextOrderStatus = verified.confirmed ? 'EXIT_CONFIRMED' : 'PENDING_VERIFICATION';
     } else {
       exitBrokerOrderId = `PAPER-EXIT-${Date.now().toString(36).toUpperCase()}`;
     }
@@ -3520,6 +3596,31 @@ class SensexOptionsEngine {
         fullName: pos.subscriberName,
         role: 'ADMIN',
       };
+
+      // Upward-only broker trailing SL modifyOrder sync (never moves SL downward)
+      if (pos.executionMode === 'LIVE' && effectiveSl > pos.stopLossPrice) {
+        void trailBrokerSlUpwardOnly(
+          {
+            tradeId: pos.id,
+            engine: 'SENSEX_OPTIONS',
+            subscriberId: pos.subscriberId,
+            subscriberEmail: pos.subscriberEmail,
+            exchange: 'BFO',
+            tradingsymbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: 'BUY',
+            quantity: remainingQty,
+            lots: remainingLots,
+            producttype: 'INTRADAY',
+            executionMode: 'BROKER_LIVE',
+            currentActiveSL: pos.stopLossPrice,
+            newSL: effectiveSl,
+            targetPrice: pos.targetPrice,
+            entryPrice: pos.entryPrice,
+          },
+          { subscriberEmail: pos.subscriberEmail, role: 'SUBSCRIBER' }
+        ).catch(() => {});
+      }
 
       if (!justArmedTargetFloor && currentPremium <= effectiveSl) {
         const isTargetProtectedWin = effectiveTrailing && effectiveSl >= pos.targetPrice;

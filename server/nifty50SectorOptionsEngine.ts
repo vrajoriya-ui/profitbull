@@ -33,6 +33,12 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { liveMarketFetcher, type LiveCandle } from './liveMarketFetcher';
+import {
+  acquireExitLockAndCancelBrokerSl,
+  placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
+  trailBrokerSlUpwardOnly,
+} from './brokerStopLossGuard';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
@@ -1688,6 +1694,37 @@ class Nifty50SectorOptionsEngine {
         pos.realizedPnlInr = Number((pos.realizedPnlInr + partialNetPnl).toFixed(2));
         pos.brokerPartialOrderId = partialOrderId;
         pos.status = 'PARTIAL_BOOKED_BE';
+        if (pos.executionMode === 'BROKER_LIVE' && pos.remainingQuantity > 0) {
+          void trailBrokerSlUpwardOnly(
+            {
+              tradeId: pos.id,
+              engine: 'NIFTY50_SECTOR_OPTIONS',
+              subscriberId: 'admin',
+              subscriberEmail: 'auto-nifty50-engine',
+              exchange: 'NFO',
+              tradingsymbol: pos.tradingsymbol,
+              symboltoken: pos.symboltoken,
+              side: 'BUY',
+              quantity: pos.remainingQuantity,
+              lots: pos.remainingLots,
+              producttype: pos.productType,
+              executionMode: 'BROKER_LIVE',
+              existingOrderId: pos.brokerSlOrderId,
+              currentActiveSL: pos.optionEntryPrice * 0.85,
+              newSL: decision.newOptionSl,
+              targetPrice: roundTick(pos.optionEntryPrice + pos.riskR * 1.5),
+              entryPrice: pos.optionEntryPrice,
+            },
+            actorCtx
+          )
+            .then((r) => {
+              if (r.slOrderId) {
+                pos.brokerSlOrderId = r.slOrderId;
+                this.savePosition(pos);
+              }
+            })
+            .catch(() => {});
+        }
         this.logEvent('PARTIAL_EXIT', pos.symbol, decision.reason);
       } else if (decision.action === 'EXIT_SL' || decision.action === 'EXIT_BE_TRAIL') {
         await this.closePositionInternal(
@@ -1894,32 +1931,46 @@ class Nifty50SectorOptionsEngine {
       if (orderRes.executionPrice > 0) {
         optionEntryPrice = orderRes.executionPrice;
       }
+    }
 
-      // Place initial protective broker SL
-      const optionInitialSl = roundTick(Math.max(0.5, optionEntryPrice - riskR * 0.55));
+    const positionId = `n50pos_${sym}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    if (executionMode === 'BROKER_LIVE') {
+      // Place initial protective broker SL (+2 retries + fail-closed emergency MARKET exit)
+      const optionInitialSlLive = roundTick(Math.max(0.5, optionEntryPrice - riskR * 0.55));
       const optionTarget1 = roundTick(optionEntryPrice + riskR * 1.05);
-      const slRes = await angelBrokerService.placeProtectiveStopLossOrderLive(
+      const slGuard = await placeInitialBrokerSlWithFailClosed(
         {
-          tradeId: `n50_${sym}_${Date.now()}`,
+          tradeId: positionId,
+          engine: 'NIFTY50_SECTOR_OPTIONS',
+          subscriberId: params.actorCtx?.subscriberEmail || 'admin',
+          subscriberEmail: params.actorEmail || params.actorCtx?.subscriberEmail || 'admin',
+          exchange: 'NFO',
           tradingsymbol,
-          symboltoken,
-          positionSide: 'BUY',
+          symboltoken: symboltoken || undefined,
+          side: 'BUY',
           quantity: totalQty,
           lots: lotsMeta.totalLots,
-          exchange: 'NFO',
-          stopLossPrice: optionInitialSl,
-          targetPrice: optionTarget1,
           producttype: productType,
           executionMode: 'BROKER_LIVE',
+          entryOrderId: brokerEntryOrderId,
+          entryPrice: optionEntryPrice,
+          initialStopLoss: optionInitialSlLive,
+          targetPrice: optionTarget1,
         },
         params.actorCtx
       );
-      brokerSlOrderId = slRes.orderId;
+      brokerSlOrderId = slGuard.slOrderId;
+      if (slGuard.emergencyExitTriggered) {
+        throw new Error(
+          slGuard.errorMessage ||
+            `Fail-closed emergency exit triggered because broker SL failed after 2 retries for ${tradingsymbol}.`
+        );
+      }
     }
 
     const optionInitialSl = roundTick(Math.max(0.5, optionEntryPrice - riskR * 0.55));
     const position: Nifty50SectorOptionsPosition = {
-      id: `n50pos_${sym}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      id: positionId,
       symbol: sym,
       sectorName: candidate.sectorName,
       bias,
@@ -1997,21 +2048,57 @@ class Nifty50SectorOptionsEngine {
     let exitOrderId: string | null = null;
 
     if (qtyToClose > 0 && pos.executionMode === 'BROKER_LIVE' && pos.symboltoken) {
-      const orderRes = await angelBrokerService.placeOrderLive(
+      const exitLock = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: pos.tradingsymbol,
-          symboltoken: pos.symboltoken,
-          side: 'SELL',
-          quantity: qtyToClose,
-          exchange: 'NFO',
-          producttype: pos.productType,
-          ordertype: 'MARKET',
-          price: exitOptionPrice,
+          tradeId: pos.id,
+          engine: 'NIFTY50_SECTOR_OPTIONS',
+          tradingsymbol: pos.tradingsymbol,
+          slOrderId: pos.brokerSlOrderId,
+          executionMode: 'BROKER_LIVE',
+          reason,
         },
         actorCtx
       );
-      if (orderRes.success) {
-        exitOrderId = orderRes.orderId;
+      if (!exitLock.acquired) {
+        return pos;
+      }
+      if (exitLock.alreadyExecutedByBrokerSl) {
+        exitOrderId = exitLock.slOrderId;
+        if (exitLock.averagePrice > 0) exitOptionPrice = exitLock.averagePrice;
+        await releaseExitLockAndFinalizeTrade(pos.id, {
+          status: 'SL_HIT',
+          exitOrderId,
+          exitPrice: exitOptionPrice,
+          exitReason: reason,
+        });
+      } else {
+        const orderRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: 'SELL',
+            quantity: qtyToClose,
+            exchange: 'NFO',
+            producttype: pos.productType,
+            ordertype: 'MARKET',
+            price: exitOptionPrice,
+          },
+          actorCtx
+        );
+        if (orderRes.success) {
+          exitOrderId = orderRes.orderId;
+          await releaseExitLockAndFinalizeTrade(pos.id, {
+            status: 'CLOSED',
+            exitOrderId,
+            exitPrice: exitOptionPrice,
+            exitReason: reason,
+          });
+        } else {
+          await releaseExitLockAndFinalizeTrade(pos.id, {
+            status: 'OPEN',
+            lastSlError: orderRes.message || 'Nifty50 Sector exit order failed.',
+          });
+        }
       }
     }
 
