@@ -42,6 +42,7 @@ import { CombinedEnginePnlCard } from './CombinedEnginePnlCard';
 import { EnginePerformanceHistoryCard } from './EnginePerformanceHistoryCard';
 import { DailyProfitLockSettingsCard } from './DailyProfitLockSettingsCard';
 import { SubscriberProxySettingsCard } from './SubscriberProxySettingsCard';
+import { TradeInitiationMonitor } from './TradeInitiationMonitor';
 import { ErrorBoundary } from './ErrorBoundary';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ProfitBullLogo } from './ProfitBullLogo';
@@ -1771,6 +1772,27 @@ export const SubscriberCleanWorkspace: React.FC<SubscriberCleanWorkspaceProps> =
             {/* Isolated Self-Service Static IP / Proxy Settings Card */}
             <ErrorBoundary compact sectionTitle="My Static IP / Proxy Settings">
               <SubscriberProxySettingsCard />
+            </ErrorBoundary>
+
+            {/* Real-Time Trade Initiation Monitor (Strictly Scoped to Logged-In Subscriber) */}
+            <ErrorBoundary compact sectionTitle="Trade Initiation Monitor">
+              <TradeInitiationMonitor
+                role="SUBSCRIBER"
+                scannerState={scannerState}
+                subscriberId={activeSubscriber?.userId || activeSubscriber?.id || null}
+                subscriberName={activeSubscriber?.fullName || activeSubscriber?.email || 'My Account'}
+                subscriberOpenPositions={activePositions}
+                subscriberTodayTrades={todayTrades}
+                subscriberOrderLogs={foDashboard?.orderExecutionLogs || []}
+                subscriberSignals={foDashboard?.signals || []}
+                subscriberAutoTradingOn={isAdminAutoTradingOn}
+                subscriberMasterAutoOn={!masterAutoExplicitlyFalse}
+                subscriberEmergencyStop={isEmergencyStop}
+                subscriberBrokerConnected={isBrokerConnected}
+                subscriberTradingLocked={Boolean(foSession?.tradingLocked)}
+                subscriberLockReason={foSession?.lockReason || null}
+                subscriberFailClosedReason={failClosedPauseReason}
+              />
             </ErrorBoundary>
 
             {/* Active Positions */}
