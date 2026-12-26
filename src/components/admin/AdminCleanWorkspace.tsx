@@ -3,10 +3,11 @@ import {
   Activity,
   Bot,
   BriefcaseBusiness,
+  CheckCircle2,
   CircleUser,
   CreditCard,
+  Globe,
   History,
-  Link2,
   LogOut,
   Menu,
   RefreshCw,
@@ -46,7 +47,9 @@ import {
   AdminConfirmDialog,
   AdminNavSection,
   ConfirmDialogState,
+  formatInr,
   InlineBanner,
+  ToggleSwitch,
 } from './AdminConsoleShared';
 import type { SettingsSubTab, StrategySubTab } from './AdminTradingAndSystemViews';
 
@@ -159,6 +162,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const [controlBusy, setControlBusy] = useState<string | null>(null);
   const [tradeSubFilter, setTradeSubFilter] = useState<{ id: string; label: string } | null>(null);
   const [effectiveRefreshSec, setEffectiveRefreshSec] = useState<number>(autoRefreshSec);
+  const [savedToastText, setSavedToastText] = useState<string | null>(null);
+  const savedToastTimerRef = useRef<number | null>(null);
 
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
   const subInFlightRef = useRef(false);
@@ -208,9 +213,34 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     return subscribeNetworkProfile((next) => setNetworkProfile(next));
   }, []);
 
-  const notify = useCallback((type: 'success' | 'error', text: string) => {
-    setBanner({ type, text });
+  const showSavedToast = useCallback((text = 'Saved!') => {
+    setSavedToastText(text);
+    if (savedToastTimerRef.current) {
+      window.clearTimeout(savedToastTimerRef.current);
+    }
+    savedToastTimerRef.current = window.setTimeout(() => {
+      setSavedToastText(null);
+      savedToastTimerRef.current = null;
+    }, 2400);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (savedToastTimerRef.current) {
+        window.clearTimeout(savedToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const notify = useCallback(
+    (type: 'success' | 'error', text: string) => {
+      setBanner({ type, text });
+      if (type === 'success') {
+        showSavedToast('Saved!');
+      }
+    },
+    [showSavedToast]
+  );
 
   const openConfirm = useCallback((dialog: ConfirmDialogState) => {
     setConfirmDialog({
@@ -427,14 +457,6 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     setBanner(null);
   };
 
-  const handleOpenSettingsSubTab = (subTab: SettingsSubTab, stratTab?: StrategySubTab) => {
-    setSettingsSubTab(subTab);
-    if (stratTab) setStrategySubTab(stratTab);
-    setActiveSection('settings');
-    setMobileMenuOpen(false);
-    setBanner(null);
-  };
-
   const handleViewSubscriberTrades = (subscriberId: string, label: string) => {
     setTradeSubFilter({ id: subscriberId, label });
     setActiveSection('trade-history');
@@ -465,6 +487,62 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     });
   };
 
+  const handleHeaderMasterAutoToggle = async (nextEnabled: boolean) => {
+    if (controlBusy === 'master-auto') return;
+    setControlBusy('master-auto');
+    try {
+      const res = await authFetch('/api/admin/fo/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isAutoEnabled: nextEnabled }),
+      });
+      const json = await safeJsonResponse(res);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Unable to update Master Auto-Trading state.');
+      }
+      if (json.overview) {
+        setFoOverview(json.overview);
+      } else {
+        void loadFoOverview(true);
+      }
+      showSavedToast(nextEnabled ? 'Saved! Auto-Trading ON' : 'Saved! Auto-Trading OFF');
+    } catch (err: any) {
+      notify('error', err?.message || 'Unable to update Master Auto-Trading.');
+    } finally {
+      setControlBusy(null);
+    }
+  };
+
+  const handleHeaderEmergencySquareOffAll = () => {
+    openConfirm({
+      title: 'Emergency Square-Off All Positions?',
+      message:
+        'This immediately halts Master Auto-Trading and the scanner, cancels pending orders, and squares off all open intraday positions across connected accounts.',
+      confirmLabel: 'EMERGENCY SQUARE-OFF ALL',
+      tone: 'danger',
+      onConfirm: async () => {
+        setControlBusy('emergency-stop');
+        try {
+          const res = await authFetch('/api/admin/fo/emergency-stop', { method: 'POST' });
+          const json = await safeJsonResponse(res);
+          if (!res.ok || !json?.success) {
+            throw new Error(json?.error || 'Emergency square-off failed.');
+          }
+          if (json.overview) setFoOverview(json.overview);
+          notify(
+            'success',
+            `Emergency Square-Off complete. Closed ${Number(json?.result?.closedPositionsCount ?? 0)} position(s), cancelled ${Number(json?.result?.cancelledPendingCount ?? 0)} pending order(s).`
+          );
+          refreshAll(true);
+        } catch (err: any) {
+          notify('error', err?.message || 'Emergency square-off failed.');
+        } finally {
+          setControlBusy(null);
+        }
+      },
+    });
+  };
+
   const handleConfirmLogout = () => {
     openConfirm({
       title: 'Sign Out of Admin Console?',
@@ -483,10 +561,15 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   }, [subData]);
 
   const cfg = foOverview?.config;
-  const conn = foOverview?.angelConnectivityStatus;
-  const isBrokerConnected =
-    conn?.apiConnectionStatus === 'CONNECTED' || Boolean(foOverview?.apiHealth?.brokerConnected);
-  const ipVerified = conn?.staticIpVerificationStatus === 'VERIFIED';
+  const masterAutoOn = Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive);
+  const todayTotalPnl = Number(foOverview?.aggregate?.totalNetPnl ?? 0);
+  const activePositionsCount = Number(
+    foOverview?.aggregate?.openPositionsTotal ?? scannerState?.algoEngine?.activePositions?.length ?? 0
+  );
+  const connectedSubscribersCount = Number(
+    foOverview?.aggregate?.activeAccounts ??
+      (foOverview?.subscribers || []).filter((s) => s.brokerConnected).length
+  );
 
   const activeSidebarItem =
     SIDEBAR_ITEMS.find((i) => i.key === activeSection) || SIDEBAR_ITEMS[0];
@@ -495,9 +578,9 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const isMarketLive = scannerState?.marketStatus === 'OPEN';
 
   const renderSidebarNav = () => (
-    <div className="flex flex-col h-full bg-[#080E1C] border-r border-slate-800/90 text-slate-100 select-none">
+    <div className="flex flex-col h-full bg-[#131A26] border-r border-[#1E293B] text-slate-100 select-none">
       {/* Brand Header */}
-      <div className="h-14 px-4 flex items-center justify-between border-b border-slate-800/90 shrink-0">
+      <div className="h-16 px-4 flex items-center justify-between border-b border-[#1E293B] shrink-0">
         <ProfitBullLogo variant="lockup" size="sm" subtitle="Admin Console" />
         <button
           type="button"
@@ -509,8 +592,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         </button>
       </div>
 
-      {/* Main Navigation Items (6 clean sections) */}
-      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+      {/* Main Navigation Items (Strictly 6 clean sections) */}
+      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1.5">
         {SIDEBAR_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeSection === item.key;
@@ -522,10 +605,10 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
               key={item.key}
               type="button"
               onClick={() => handleNavigate(item.key)}
-              className={`w-full min-h-[42px] px-2.5 py-2 rounded-xl text-xs font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer pb-icon-press text-left ${
+              className={`w-full min-h-[44px] px-3 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer pb-icon-press text-left ${
                 isActive
-                  ? 'bg-orange-500/12 text-orange-200 border border-orange-500/35 font-semibold'
-                  : 'text-slate-300 border border-transparent hover:bg-slate-800/60 hover:text-white'
+                  ? 'bg-[#10B981]/12 text-white border border-[#10B981]/45 font-semibold'
+                  : 'text-slate-300 border border-transparent hover:bg-[#1E293B]/60 hover:text-white'
               }`}
             >
               <span className="flex items-center gap-2.5 min-w-0">
@@ -533,8 +616,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   aria-hidden="true"
                   className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
                     isActive
-                      ? 'bg-orange-500/18 border-orange-500/40 text-orange-400 pb-nav-pop'
-                      : 'bg-[#0E172A] border-slate-800 text-slate-400'
+                      ? 'bg-[#10B981]/20 border-[#10B981]/45 text-[#10B981] pb-nav-pop'
+                      : 'bg-[#0B0F19] border-[#1E293B] text-slate-400'
                   }`}
                 >
                   <Icon size={15} strokeWidth={PB_ICON_STROKE} />
@@ -544,7 +627,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   {item.subtitle && (
                     <span
                       className={`text-[10px] font-normal truncate mt-0.5 ${
-                        isActive ? 'text-orange-300/80' : 'text-slate-500'
+                        isActive ? 'text-emerald-300/80' : 'text-slate-500'
                       }`}
                     >
                       {item.subtitle}
@@ -556,8 +639,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                 <span
                   className={`font-mono tabular-nums text-[11px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
                     isActive
-                      ? 'bg-orange-500/25 text-orange-200'
-                      : 'bg-orange-500/15 text-orange-400'
+                      ? 'bg-[#10B981]/25 text-[#10B981]'
+                      : 'bg-[#1E293B] text-slate-200'
                   }`}
                 >
                   {countBadge}
@@ -568,16 +651,22 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         })}
       </nav>
 
-      {/* Admin Profile & Logout */}
-      <div className="p-3 border-t border-slate-800/90 shrink-0 space-y-2">
-        <div className="px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-slate-400 truncate font-mono">
-          <CircleUser size={15} strokeWidth={PB_ICON_STROKE} className="text-slate-400 shrink-0" />
-          <span className="truncate">{authSession.email}</span>
+      {/* Sidebar Footer: Admin (Super User), Static Proxy, Logout */}
+      <div className="p-3.5 border-t border-[#1E293B] shrink-0 space-y-2.5 bg-[#0B0F19]/40">
+        <div className="px-2 space-y-1.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-white">
+            <CircleUser size={15} strokeWidth={PB_ICON_STROKE} className="text-[#10B981] shrink-0" />
+            <span className="truncate">Admin (Super User)</span>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+            <Globe size={13} strokeWidth={PB_ICON_STROKE} className="text-[#10B981] shrink-0" />
+            <span className="truncate">Static Proxy: 82.38.233.67</span>
+          </div>
         </div>
         <button
           type="button"
           onClick={handleConfirmLogout}
-          className="w-full min-h-[38px] px-3 py-2 rounded-xl text-xs font-medium text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 flex items-center gap-2.5 cursor-pointer transition-colors pb-icon-press"
+          className="w-full min-h-[38px] px-3 py-2 rounded-xl border border-[#1E293B] bg-[#0B0F19] text-xs font-semibold text-[#EF4444] hover:bg-[#EF4444]/15 hover:border-[#EF4444]/40 flex items-center gap-2.5 cursor-pointer transition-colors pb-icon-press"
         >
           <LogOut size={15} strokeWidth={PB_ICON_STROKE} className="shrink-0" />
           <span>Logout</span>
@@ -587,18 +676,18 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   );
 
   return (
-    <div className="min-h-screen bg-[#050914] text-slate-100 flex">
+    <div className="min-h-screen bg-[#0B0F19] text-slate-100 flex">
       <OfflineIndicator />
 
       {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:block w-[252px] shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-[258px] shrink-0 sticky top-0 h-screen">
         {renderSidebarNav()}
       </aside>
 
       {/* Mobile Slide-Over Sidebar */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[264px] max-w-[82vw] h-full shadow-2xl shadow-black/70">
+          <div className="w-[268px] max-w-[82vw] h-full shadow-2xl shadow-black/70">
             {renderSidebarNav()}
           </div>
           <button
@@ -612,124 +701,128 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean 1-Row Top Bar with Live Market & API Telemetry */}
-        <header className="sticky top-0 z-20 h-14 bg-[#080E1C]/95 backdrop-blur-md border-b border-slate-800/90 px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Open menu"
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer transition-colors pb-icon-press"
-            >
-              <Menu size={20} strokeWidth={PB_ICON_STROKE} />
-            </button>
-            <IconBadge
-              icon={ActiveSectionIcon}
-              tone="orange"
-              size="sm"
-              className="hidden sm:inline-flex"
-            />
-            <div className="min-w-0">
-              <h1 className="font-display text-sm sm:text-base font-bold text-white tracking-tight truncate leading-tight">
-                {activeSectionTitle}
-              </h1>
-              {activeSidebarItem.subtitle && (
-                <p className="hidden sm:block text-[10px] text-slate-400 truncate leading-tight">
-                  {activeSidebarItem.subtitle}
+        {/* Top Control Center Bar (Global Header across all admin views) */}
+        <header className="sticky top-0 z-20 bg-[#131A26]/95 backdrop-blur-md border-b border-[#1E293B] px-4 sm:px-6 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Left: Menu Button + Active Section Title + Market Status */}
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open menu"
+                className="lg:hidden p-2 -ml-2 rounded-lg text-slate-300 hover:bg-[#1E293B] hover:text-white cursor-pointer transition-colors pb-icon-press"
+              >
+                <Menu size={20} strokeWidth={PB_ICON_STROKE} />
+              </button>
+              <div className="hidden sm:flex w-8 h-8 rounded-lg bg-[#0B0F19] border border-[#1E293B] items-center justify-center text-[#10B981] shrink-0">
+                <ActiveSectionIcon size={16} strokeWidth={PB_ICON_STROKE} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h1 className="font-display text-sm sm:text-base font-bold text-white tracking-tight truncate leading-tight">
+                    {activeSectionTitle}
+                  </h1>
+                  <span
+                    className={`hidden xl:inline-flex items-center gap-1 text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                      isMarketLive
+                        ? 'bg-[#10B981]/12 border-[#10B981]/40 text-[#10B981]'
+                        : 'bg-[#0B0F19] border-[#1E293B] text-slate-400'
+                    }`}
+                  >
+                    <Activity size={11} />
+                    {isMarketLive
+                      ? 'NSE LIVE'
+                      : (scannerState?.marketStatus || 'NSE').replace('_', ' ')}
+                  </span>
+                </div>
+                <p className="hidden sm:block text-[10px] font-mono tabular-nums text-slate-400 truncate leading-tight mt-0.5">
+                  IST {scannerState?.istTime || foOverview?.istTime || '—'} · Auto {effectiveRefreshSec}s
                 </p>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
-            {/* Live NSE Market Status */}
-            <div className="hidden md:flex items-center gap-2 text-xs font-mono tabular-nums text-slate-300 whitespace-nowrap">
-              <Activity
-                size={14}
-                strokeWidth={PB_ICON_STROKE}
-                className={isMarketLive ? 'text-emerald-400' : 'text-slate-500'}
-              />
-              <span className={isMarketLive ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
-                {isMarketLive
-                  ? 'NSE LIVE'
-                  : (scannerState?.marketStatus || 'NSE').replace('_', ' ')}
-              </span>
-              <span className="text-slate-600">·</span>
-              <span className="text-slate-400">
-                IST {scannerState?.istTime || foOverview?.istTime || '—'}
-              </span>
-              <span className="text-slate-600">·</span>
-              <span
-                className="text-slate-400"
-                title="Active background auto-refresh interval (configurable in Settings)"
-              >
-                Auto {effectiveRefreshSec}s
-              </span>
+              </div>
             </div>
 
-            {/* Live Angel One API Status -> jumps to Settings -> API Connection Status */}
-            <button
-              type="button"
-              onClick={() => handleOpenSettingsSubTab('api-status')}
-              title="Inspect Angel One SmartAPI connectivity and static IP verification"
-              aria-label="Angel One API connection status"
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0F182B] border border-slate-800 hover:border-slate-700 text-[11px] font-mono cursor-pointer transition-colors pb-icon-press"
-            >
-              <Link2
-                size={13}
-                strokeWidth={PB_ICON_STROKE}
-                className={
-                  isBrokerConnected && ipVerified
-                    ? 'text-emerald-400'
-                    : isBrokerConnected
-                    ? 'text-amber-400'
-                    : 'text-rose-400'
-                }
-              />
-              <span
-                className={
-                  isBrokerConnected && ipVerified
-                    ? 'text-emerald-400'
-                    : isBrokerConnected
-                    ? 'text-amber-300'
-                    : 'text-rose-400'
-                }
+            {/* Center: Live Control Center Metrics (Today's P&L, Active Positions, Connected Subscribers) */}
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+              <div className="px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] min-w-[116px]">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                  Today&apos;s Total P&amp;L
+                </div>
+                <div
+                  className={`font-mono text-sm font-bold tabular-nums mt-1 leading-none ${
+                    todayTotalPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'
+                  }`}
+                >
+                  {formatInr(todayTotalPnl, true)}
+                </div>
+              </div>
+
+              <div className="px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] min-w-[92px]">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                  Active Positions
+                </div>
+                <div className="font-mono text-sm font-bold text-white tabular-nums mt-1 leading-none">
+                  {activePositionsCount}
+                </div>
+              </div>
+
+              <div className="px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] min-w-[100px]">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                  Connected Subs
+                </div>
+                <div className="font-mono text-sm font-bold text-white tabular-nums mt-1 leading-none">
+                  {connectedSubscribersCount}
+                </div>
+              </div>
+            </div>
+
+            {/* Right: Master Auto-Trading Toggle + Emergency Square-Off All + Refresh */}
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] flex items-center gap-2.5">
+                <span className="text-[11px] font-semibold text-slate-200 whitespace-nowrap">
+                  Master Auto-Trading
+                </span>
+                <ToggleSwitch
+                  checked={masterAutoOn}
+                  disabled={controlBusy === 'master-auto'}
+                  onChange={(nextVal) => void handleHeaderMasterAutoToggle(nextVal)}
+                  label="Master Auto-Trading"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={controlBusy === 'emergency-stop'}
+                onClick={handleHeaderEmergencySquareOffAll}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#EF4444] hover:bg-red-500 text-white text-xs font-bold tracking-wide inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors shrink-0 shadow-sm shadow-red-950/40"
               >
-                {isBrokerConnected ? 'API Live' : 'API Off'}
-              </span>
-            </button>
+                <ShieldAlert size={14} strokeWidth={PB_ICON_STROKE} />
+                <span>
+                  {controlBusy === 'emergency-stop'
+                    ? 'SQUARING OFF...'
+                    : 'EMERGENCY SQUARE-OFF ALL'}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setMasterControlOpen(true)}
-              title="Open centralized Settings Console modal (Single Source of Truth)"
-              aria-label="Open Settings Console"
-              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors pb-icon-press"
-            >
-              <SlidersHorizontal size={13} strokeWidth={PB_ICON_STROKE} />
-              <span className="hidden sm:inline">Settings</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => refreshAll(true)}
-              disabled={isRefreshing}
-              title="Refresh market data, broker feeds, and admin telemetry"
-              aria-label="Refresh workspace telemetry"
-              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0F182B] hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors pb-icon-press"
-            >
-              <RefreshCw
-                size={13}
-                strokeWidth={PB_ICON_STROKE}
-                className={isRefreshing ? 'animate-spin text-orange-400' : 'text-slate-300'}
-              />
-              <span className="hidden md:inline">Refresh</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => refreshAll(true)}
+                disabled={isRefreshing}
+                title="Refresh market data, broker feeds, and admin telemetry"
+                aria-label="Refresh workspace telemetry"
+                className="min-h-[40px] px-2.5 py-2 rounded-lg bg-[#0B0F19] hover:bg-[#1E293B] border border-[#1E293B] text-slate-200 inline-flex items-center justify-center whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors"
+              >
+                <RefreshCw
+                  size={14}
+                  strokeWidth={PB_ICON_STROKE}
+                  className={isRefreshing ? 'animate-spin text-[#10B981]' : 'text-slate-300'}
+                />
+              </button>
+            </div>
           </div>
         </header>
 
         {/* Main Viewport */}
-        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-6 space-y-5">
+        <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-8 space-y-5">
           {syncWarning && (
             <div className="rounded-xl px-3.5 py-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs pb-fade-in">
               <div className="flex items-center gap-2">
@@ -793,6 +886,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   section={activeSection}
                   initialSubTab={subscribersSubTab}
                   data={subData}
+                  foOverview={foOverview}
                   loading={loadingSub}
                   onDataUpdated={(next) => {
                     setSubData(next);
@@ -844,6 +938,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   onFoOverviewUpdated={(next) => setFoOverview(next)}
                   onSubDataUpdated={(next) => setSubData(next)}
                   onNotify={notify}
+                  onSavedToast={showSavedToast}
                   onConfirm={openConfirm}
                   soundEnabled={soundEnabled}
                   onToggleSound={onToggleSound}
@@ -864,7 +959,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
       {/* Modern Mobile Bottom Navigation for Admin (< lg viewports) */}
       <nav
         aria-label="Admin Mobile Navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#080E1C]/95 backdrop-blur-md border-t border-slate-800/90 pb-[env(safe-area-inset-bottom,0px)]"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#131A26]/95 backdrop-blur-md border-t border-[#1E293B] pb-[env(safe-area-inset-bottom,0px)]"
       >
         <div className="grid grid-cols-5 h-16 max-w-lg mx-auto px-1">
           {MOBILE_ADMIN_TABS.map((tab) => {
@@ -879,26 +974,26 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                 onClick={() => handleNavigate(tab.key)}
                 aria-current={isActive ? 'page' : undefined}
                 className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] cursor-pointer select-none transition-colors pb-icon-press ${
-                  isActive ? 'text-orange-400' : 'text-slate-400 active:text-white'
+                  isActive ? 'text-[#10B981]' : 'text-slate-400 active:text-white'
                 }`}
               >
                 <span
                   className={`relative flex items-center justify-center w-10 h-7 rounded-xl border transition-colors ${
                     isActive
-                      ? 'bg-orange-500/15 border-orange-500/35 text-orange-400 pb-nav-pop'
+                      ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981] pb-nav-pop'
                       : 'bg-transparent border-transparent text-slate-400'
                   }`}
                 >
                   <Icon size={17} strokeWidth={PB_ICON_STROKE} />
                   {badge !== null && (
-                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-md bg-orange-500 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center leading-none tabular-nums">
+                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-md bg-[#10B981] text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center leading-none tabular-nums">
                       {badge > 99 ? '99+' : badge}
                     </span>
                   )}
                 </span>
                 <span
                   className={`text-[10px] leading-none truncate max-w-[64px] ${
-                    isActive ? 'font-semibold text-orange-300' : 'font-medium text-slate-400'
+                    isActive ? 'font-semibold text-white' : 'font-medium text-slate-400'
                   }`}
                 >
                   {tab.label}
@@ -909,12 +1004,26 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         </div>
       </nav>
 
+      {/* Brief Green Saved! Toast */}
+      {savedToastText && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-6 right-5 z-50 px-4 py-2.5 rounded-xl bg-[#10B981] text-slate-950 text-xs font-bold shadow-lg shadow-emerald-950/50 inline-flex items-center gap-2 pb-fade-in"
+        >
+          <CheckCircle2 size={15} />
+          <span>{savedToastText}</span>
+        </div>
+      )}
+
       {/* Unified Settings Console Modal */}
       {masterControlOpen && (
         <ErrorBoundary compact sectionTitle="Settings · Trading Rules Control">
           <Suspense fallback={null}>
             <MasterTradingControlPanel
               isModal
+              foOverview={foOverview}
+              onSavedToast={showSavedToast}
               onClose={() => setMasterControlOpen(false)}
               sessionMode={scannerState?.mode || 'LIVE'}
               onSetSessionMode={onSetSessionMode}

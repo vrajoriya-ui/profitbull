@@ -70,15 +70,15 @@ export const InlineBanner: React.FC<{
     <div
       className={`rounded-xl px-4 py-3 border text-xs font-medium flex items-center justify-between gap-3 pb-fade-in ${
         isSuccess
-          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-          : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+          ? 'bg-[#10B981]/12 border-[#10B981]/40 text-emerald-200'
+          : 'bg-[#EF4444]/12 border-[#EF4444]/40 text-red-200'
       }`}
     >
       <div className="flex items-center gap-2 min-w-0">
         {isSuccess ? (
-          <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+          <CheckCircle2 size={15} className="text-[#10B981] shrink-0" />
         ) : (
-          <AlertTriangle size={15} className="text-rose-400 shrink-0" />
+          <AlertTriangle size={15} className="text-[#EF4444] shrink-0" />
         )}
         <span className="break-words">{banner.text}</span>
       </div>
@@ -108,24 +108,24 @@ export const ToggleSwitch: React.FC<{
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="inline-flex items-center gap-2 select-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+      className="inline-flex items-center gap-2.5 min-h-[32px] select-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
     >
       <span
-        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+        className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors ${
           checked
-            ? 'bg-emerald-600 border-emerald-500/70'
-            : 'bg-slate-800 border-slate-700'
+            ? 'bg-[#10B981] border-[#10B981]'
+            : 'bg-[#1E293B] border-slate-600'
         }`}
       >
         <span
-          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
             checked ? 'translate-x-6' : 'translate-x-1'
           }`}
         />
       </span>
       <span
-        className={`text-[11px] font-bold font-mono w-7 text-left ${
-          checked ? 'text-emerald-400' : 'text-slate-500'
+        className={`text-xs font-bold font-mono w-7 text-left tabular-nums ${
+          checked ? 'text-[#10B981]' : 'text-slate-400'
         }`}
       >
         {checked ? 'ON' : 'OFF'}
@@ -142,19 +142,19 @@ export const AdminConfirmDialog: React.FC<{
   if (!dialog) return null;
   const toneBtn =
     dialog.tone === 'danger'
-      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+      ? 'bg-[#EF4444] hover:bg-red-500 text-white'
       : dialog.tone === 'warning'
-      ? 'bg-orange-500 hover:bg-orange-400 text-white'
-      : 'bg-emerald-600 hover:bg-emerald-500 text-white';
+      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+      : 'bg-[#10B981] hover:bg-emerald-500 text-slate-950';
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 pb-fade-in"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 pb-fade-in"
       role="dialog"
       aria-modal="true"
     >
-      <div className="bg-[#0B1221] border border-slate-800 rounded-2xl max-w-md w-full shadow-2xl shadow-black/70 overflow-hidden">
-        <div className="px-5 py-4 bg-[#0F182B] border-b border-slate-800 flex items-center justify-between gap-3">
+      <div className="bg-[#131A26] border border-[#1E293B] rounded-2xl max-w-md w-full shadow-2xl shadow-black/70 overflow-hidden">
+        <div className="px-5 py-4 bg-[#0B0F19] border-b border-[#1E293B] flex items-center justify-between gap-3">
           <h3 className="text-sm font-bold text-white">{dialog.title}</h3>
           <button
             type="button"
@@ -167,12 +167,12 @@ export const AdminConfirmDialog: React.FC<{
           </button>
         </div>
         <div className="px-5 py-4 text-xs text-slate-300 leading-relaxed">{dialog.message}</div>
-        <div className="px-5 py-3.5 bg-[#0F182B]/70 border-t border-slate-800 flex items-center justify-end gap-2">
+        <div className="px-5 py-3.5 bg-[#0B0F19]/80 border-t border-[#1E293B] flex items-center justify-end gap-2">
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-slate-700 bg-[#0B1221] hover:bg-slate-800 text-xs font-semibold text-slate-200 cursor-pointer disabled:opacity-50 transition-colors"
+            className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#131A26] hover:bg-[#1E293B] text-xs font-semibold text-slate-200 cursor-pointer disabled:opacity-50 transition-colors"
           >
             Cancel
           </button>

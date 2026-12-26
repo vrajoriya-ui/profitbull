@@ -27,6 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AdminFOMonitorOverview,
   CentralizedConfigReadiness,
   FoEntryConfluenceConfig,
   GlobalTradingMode,
@@ -64,12 +65,16 @@ import {
   formatInr,
 } from './AdminConsoleShared';
 import { TradingViewWebhookCard } from './TradingViewWebhookCard';
+import { TradeNotificationsSettingsCard } from './TradeNotificationsSettingsCard';
+import { SystemWebhookHealthBar } from './SystemWebhookHealthBar';
 
 export type MasterControlTab = 'trading-rules-control' | 'rules' | 'broker' | 'manual' | 'system';
 
 interface MasterTradingControlPanelProps {
   isModal?: boolean;
   initialTab?: MasterControlTab;
+  foOverview?: AdminFOMonitorOverview | null;
+  onSavedToast?: (text?: string) => void;
   onClose?: () => void;
   globalModeStatus?: GlobalTradingModeStatus | null;
   activeGlobalMode?: GlobalTradingMode;
@@ -198,6 +203,8 @@ interface PositionEditDraft {
 export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps> = ({
   isModal = false,
   initialTab = 'trading-rules-control',
+  foOverview,
+  onSavedToast,
   onClose,
   globalModeStatus: externalModeStatus,
   activeGlobalMode: externalActiveMode,
@@ -798,6 +805,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       };
     });
     setLocalSuccess(null);
+    onSavedToast?.('Saved!');
   };
 
   const updateNewRuleItem = (
@@ -833,6 +841,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       };
     });
     setLocalSuccess(null);
+    onSavedToast?.('Saved!');
   };
 
   /**
@@ -984,6 +993,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       };
     });
     setLocalSuccess(null);
+    onSavedToast?.('Saved!');
   };
 
   const updateSensexScalping = <K extends keyof SensexScalpingSettingsConfig>(
@@ -1531,26 +1541,26 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const panelBody = (
     <form
       onSubmit={handleSaveAndApplyAll}
-      className={`bg-[#0B1221] border border-slate-800 rounded-xl overflow-hidden flex flex-col ${
+      className={`bg-[#0B0F19] border border-[#1E293B] rounded-xl overflow-hidden flex flex-col ${
         isModal ? 'w-full max-w-5xl max-h-[90vh] shadow-2xl' : 'w-full'
       }`}
     >
       {/* Top Header */}
-      <div className="px-5 py-4 bg-[#080E1B] border-b border-slate-800 flex flex-wrap items-start justify-between gap-3">
+      <div className="px-5 py-4 bg-[#131A26] border-b border-[#1E293B] flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <SlidersHorizontal size={17} className="text-orange-400 shrink-0" />
+            <SlidersHorizontal size={17} className="text-[#10B981] shrink-0" />
             <h2 className="font-display text-base sm:text-lg font-bold text-white tracking-tight">
               Settings Console
             </h2>
             <TradingModeBadge mode={activeMode} compact />
             {configReadiness?.failClosedBlocked ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-rose-400">
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[#EF4444]">
                 <ShieldAlert size={12} />
                 <span>Fail-Closed Active</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-emerald-400">
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[#10B981] tabular-nums">
                 <ShieldCheck size={12} />
                 <span>Synced · v{draft?.version ?? savedConfig?.version ?? 1}</span>
               </span>
@@ -1573,7 +1583,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             disabled={loading}
             onClick={() => loadConfig(true)}
             title="Reload latest persistent settings from Firestore"
-            className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
             <span>Reload</span>
@@ -1582,7 +1592,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
             type="submit"
             disabled={saving || loading || !draft}
             title="Save to Firestore and immediately apply across all engines"
-            className="min-h-[34px] px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="min-h-[36px] px-4 py-1.5 rounded-lg bg-[#10B981] hover:bg-emerald-500 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
           >
             <Save size={13} />
             <span>{saving ? 'Saving...' : 'Save & Apply All'}</span>
@@ -1593,7 +1603,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               onClick={onClose}
               title="Close Settings Console"
               aria-label="Close Settings Console"
-              className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
+              className="min-h-[36px] min-w-[36px] rounded-lg border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
             >
               <X size={15} />
             </button>
@@ -1603,19 +1613,19 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
       {/* Master Execution Controls Strip (Always Visible in Settings Console) */}
       {draft && (
-        <div className="px-5 py-3 bg-[#091020] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-3 bg-[#131A26]/70 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-4">
             {/* Master Auto-Execute Mode (Real-Time Sync Across All Subscribers) */}
             <div className="flex items-center gap-2.5">
               <Zap
                 size={14}
-                className={draft.auto_trading_enabled ? 'text-emerald-400' : 'text-slate-500'}
+                className={draft.auto_trading_enabled ? 'text-[#10B981]' : 'text-slate-500'}
               />
               <div className="text-xs">
                 <span className="font-semibold text-white">Master Auto-Trading</span>
                 <span
                   className={`ml-1.5 font-mono text-[11px] font-semibold ${
-                    draft.auto_trading_enabled ? 'text-emerald-400' : 'text-amber-300'
+                    draft.auto_trading_enabled ? 'text-[#10B981]' : 'text-amber-300'
                   }`}
                 >
                   {draft.auto_trading_enabled ? 'ON (All Subscribers)' : 'OFF (Admin Locked)'}
@@ -1629,21 +1639,21 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               />
             </div>
 
-            <div className="h-5 w-px bg-slate-800 hidden sm:block" />
+            <div className="h-5 w-px bg-[#1E293B] hidden sm:block" />
 
             {/* Master Trading Mode (Paper / Live with Confirmation Modal) */}
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-slate-300 whitespace-nowrap">
                 Trading Mode:
               </span>
-              <div className="inline-flex rounded-lg border border-slate-700 bg-[#0B1221] p-0.5">
+              <div className="inline-flex rounded-lg border border-[#1E293B] bg-[#0B0F19] p-0.5">
                 <button
                   type="button"
                   disabled={switchingGlobalMode || internalModeBusy}
                   onClick={() => handleStandaloneModeSwitch('PAPER')}
                   className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
                     activeMode === 'PAPER'
-                      ? 'bg-emerald-500 text-slate-950'
+                      ? 'bg-[#10B981] text-slate-950'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
@@ -1655,7 +1665,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                   onClick={() => handleStandaloneModeSwitch('LIVE')}
                   className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
                     activeMode === 'LIVE'
-                      ? 'bg-rose-500 text-white'
+                      ? 'bg-[#EF4444] text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
@@ -1668,7 +1678,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
           {/* Clear Emergency Stop Button */}
           <div className="flex items-center gap-2">
             {emergencyStopActive && (
-              <span className="text-[11px] font-mono font-semibold text-rose-400">
+              <span className="text-[11px] font-mono font-semibold text-[#EF4444]">
                 EMERGENCY STOP ACTIVE
               </span>
             )}
@@ -1676,9 +1686,9 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               type="button"
               disabled={clearingEmergencyStop}
               onClick={handleClearEmergencyStop}
-              className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
+              className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
                 emergencyStopActive
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white border border-rose-400/50'
+                  ? 'bg-[#EF4444] hover:bg-red-500 text-white border border-red-400/50'
                   : 'border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300'
               }`}
             >
@@ -1691,8 +1701,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
         </div>
       )}
 
-      {/* Consolidated 4-Group Navigation Bar */}
-      <div className="px-5 pt-3 bg-[#080E1B] border-b border-slate-800 flex items-center gap-1 overflow-x-auto">
+      {/* Consolidated Navigation Bar */}
+      <div className="px-5 pt-2.5 bg-[#0B0F19] border-b border-[#1E293B] flex items-center gap-1 overflow-x-auto">
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -1704,11 +1714,11 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
               title={`Open ${tab.label}`}
               className={`px-3.5 py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 cursor-pointer transition-colors ${
                 active
-                  ? 'border-orange-500 text-white'
+                  ? 'border-[#10B981] text-white'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon size={13} className={active ? 'text-orange-400' : 'text-slate-500'} />
+              <Icon size={13} className={active ? 'text-[#10B981]' : 'text-slate-500'} />
               <span>{tab.label}</span>
             </button>
           );
@@ -2074,65 +2084,274 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                 tradingViewJayGaneshEnabled,
               ].filter(Boolean).length;
               const totalEnabledRules = activeOldModulesCount + activeNewRulesCount;
+              const ruleSetStatusLabel =
+                activeOldModulesCount > 0 && activeNewRulesCount > 0
+                  ? 'HYBRID (LEGACY + NEW)'
+                  : activeOldModulesCount > 0
+                  ? 'LEGACY RULES'
+                  : activeNewRulesCount > 0
+                  ? 'NEW RULES'
+                  : 'ALL PAUSED';
+              const isLegacyOnly = activeOldModulesCount > 0 && activeNewRulesCount === 0;
+              const isNewOnly = activeNewRulesCount > 0 && activeOldModulesCount === 0;
 
               return (
-                <div className="space-y-5">
-                  {/* Independent Rule Engine Header + Quick Presets */}
-                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                    <div>
-                      <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                        <ShieldCheck size={16} className="text-orange-400 shrink-0" />
-                        <span>Trading Rules Control — Independent Rule Switches</span>
-                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 tabular-nums">
-                          {totalEnabledRules}/8 ON
+                <div className="space-y-6">
+                  {/* SECTION A: Active Rule Set Engine (Top Banner) */}
+                  <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <ShieldCheck size={17} className="text-[#10B981] shrink-0" />
+                        <h3 className="text-sm sm:text-base font-bold text-white tracking-tight">
+                          Active Rule Set Engine
+                        </h3>
+                        <span
+                          className={`font-mono text-[11px] font-bold px-2.5 py-0.5 rounded-md border tabular-nums ${
+                            totalEnabledRules > 0
+                              ? 'bg-[#10B981]/15 border-[#10B981]/45 text-[#10B981]'
+                              : 'bg-[#EF4444]/15 border-[#EF4444]/45 text-[#EF4444]'
+                          }`}
+                        >
+                          {ruleSetStatusLabel} · {totalEnabledRules}/8 ON
                         </span>
-                      </h3>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Every rule runs independently with its own ON / OFF switch. Turning any rule OFF cleanly bypasses it without blocking or breaking any other enabled rule.
+                      </div>
+                      <p className="text-xs text-slate-400">
+                        Switch between Legacy Rules and New Rules presets, or toggle any individual rule independently below.
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick Rule Presets">
-                      <button
-                        type="button"
-                        onClick={() => applyIndependentRulePreset('OLD_ONLY')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 cursor-pointer transition-colors"
-                      >
-                        Existing Only
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => applyIndependentRulePreset('NEW_ONLY')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer transition-colors"
-                      >
-                        New Rules Only
-                      </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0" role="group" aria-label="Rule Set Engine Switch">
+                      <div className="inline-flex rounded-xl border border-[#1E293B] bg-[#0B0F19] p-1">
+                        <button
+                          type="button"
+                          onClick={() => applyIndependentRulePreset('OLD_ONLY')}
+                          className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                            isLegacyOnly
+                              ? 'bg-[#10B981] text-slate-950'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Legacy Rules
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyIndependentRulePreset('NEW_ONLY')}
+                          className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                            isNewOnly
+                              ? 'bg-[#10B981] text-slate-950'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          New Rules
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={() => applyIndependentRulePreset('ALL_ON')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-300 hover:border-orange-500/50 hover:text-orange-200 cursor-pointer transition-colors"
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B0F19] border-[#1E293B] text-slate-300 hover:border-[#10B981]/50 hover:text-white cursor-pointer transition-colors"
                       >
                         Enable All
                       </button>
                       <button
                         type="button"
                         onClick={() => applyIndependentRulePreset('ALL_OFF')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B1221] border-slate-700 text-slate-400 hover:border-rose-500/40 hover:text-rose-300 cursor-pointer transition-colors"
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold border bg-[#0B0F19] border-[#1E293B] text-slate-400 hover:border-[#EF4444]/50 hover:text-[#EF4444] cursor-pointer transition-colors"
                       >
                         Turn All OFF
                       </button>
                     </div>
                   </div>
 
-                  {/* Section A — Existing Trading Rules (Each Independent ON / OFF) */}
-                  <div className="rounded-xl border border-slate-800 bg-[#070D19] overflow-hidden">
-                    <div className="px-4 py-3.5 bg-[#0B1221] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  {/* SECTION B: Existing Global Risk & Execution Rules (Clean 3x2 Card Grid) */}
+                  <section aria-label="Global Risk and Execution Rules" className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-white tracking-tight">
+                        Global Risk &amp; Execution Rules
+                      </h3>
+                      <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        Locked Trade Lots: {targetStrategyLots} {targetStrategyLots === 1 ? 'Lot' : 'Lots'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {/* 1. Global Trailing Stop-Loss (TSL) */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-white">
+                              Global Trailing Stop-Loss (TSL)
+                            </div>
+                            <p className="text-xs text-slate-400 mt-1">
+                              Auto-trails stop-loss upward on all open trades
+                            </p>
+                          </div>
+                          <ToggleSwitch
+                            checked={draft.trailing_sl_enabled !== false}
+                            onChange={(v) => {
+                              updateField('trailing_sl_enabled', v);
+                              onSavedToast?.('Saved!');
+                            }}
+                            label="Global Trailing Stop-Loss"
+                          />
+                        </div>
+                        <label className="pt-2.5 border-t border-[#1E293B] flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-400">Initial SL (xATR)</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min={0.5}
+                            max={4}
+                            value={draft.initial_sl_atr_multiplier}
+                            onChange={(e) =>
+                              updateField('initial_sl_atr_multiplier', Number(e.target.value))
+                            }
+                            className="w-24 h-8 px-2.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] text-white font-mono text-xs tabular-nums text-right focus:outline-none focus:border-[#10B981]"
+                          />
+                        </label>
+                      </div>
+
+                      {/* 2. Breakeven Lock */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white">Breakeven Lock</div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Moves stop-loss to entry once profit reaches target R:R
+                          </p>
+                        </div>
+                        <label className="pt-2.5 border-t border-[#1E293B] flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-400">Trigger R:R Ratio</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min={0.5}
+                            max={3}
+                            value={draft.breakeven_trigger_rr}
+                            onChange={(e) =>
+                              updateField('breakeven_trigger_rr', Number(e.target.value))
+                            }
+                            className="w-24 h-8 px-2.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] text-white font-mono text-xs tabular-nums text-right focus:outline-none focus:border-[#10B981]"
+                          />
+                        </label>
+                      </div>
+
+                      {/* 3. Daily Hard Square-Off */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white">Daily Hard Square-Off</div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Intraday cutoff &amp; expiry rollover times (IST)
+                          </p>
+                        </div>
+                        <div className="pt-2.5 border-t border-[#1E293B] grid grid-cols-2 gap-2.5 text-xs">
+                          <label className="space-y-1">
+                            <span className="text-[10px] text-slate-400 block">NSE Cutoff</span>
+                            <input
+                              type="time"
+                              value={draft.nse_last_entry_time_ist}
+                              onChange={(e) =>
+                                updateField('nse_last_entry_time_ist', e.target.value)
+                              }
+                              className="w-full h-8 px-2 rounded-lg bg-[#0B0F19] border border-[#1E293B] text-white font-mono text-xs tabular-nums focus:outline-none focus:border-[#10B981]"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[10px] text-slate-400 block">Expiry Rollover</span>
+                            <input
+                              type="time"
+                              value={draft.expiry_rollover_time_ist}
+                              onChange={(e) =>
+                                updateField('expiry_rollover_time_ist', e.target.value)
+                              }
+                              className="w-full h-8 px-2 rounded-lg bg-[#0B0F19] border border-[#1E293B] text-white font-mono text-xs tabular-nums focus:outline-none focus:border-[#10B981]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {/* 4. Daily Loss Limit (Kill Switch) */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white">
+                            Daily Loss Limit (Kill Switch)
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Stops new entries after reaching daily max loss cap
+                          </p>
+                        </div>
+                        <label className="pt-2.5 border-t border-[#1E293B] flex items-center justify-between gap-2 text-xs">
+                          <span className="text-red-300 font-medium">Max Loss (₹)</span>
+                          <input
+                            type="number"
+                            step="100"
+                            min={300}
+                            max={500000}
+                            value={draft.daily_max_loss_inr}
+                            onChange={(e) =>
+                              updateField('daily_max_loss_inr', Number(e.target.value))
+                            }
+                            className="w-28 h-8 px-2.5 rounded-lg bg-[#0B0F19] border border-[#EF4444]/40 text-red-200 font-mono text-xs font-semibold tabular-nums text-right focus:outline-none focus:border-[#EF4444]"
+                          />
+                        </label>
+                      </div>
+
+                      {/* 5. Daily Profit Lock */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white">Daily Profit Lock</div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Locks hard profit floor &amp; protects {draft.daily_profit_lock_protect_pct}% peak surplus
+                          </p>
+                        </div>
+                        <label className="pt-2.5 border-t border-[#1E293B] flex items-center justify-between gap-2 text-xs">
+                          <span className="text-[#10B981] font-medium">Target Floor (₹)</span>
+                          <input
+                            type="number"
+                            step="100"
+                            min={100}
+                            max={1000000}
+                            value={draft.daily_profit_target_inr ?? 2000}
+                            onChange={(e) =>
+                              updateField('daily_profit_target_inr', Number(e.target.value))
+                            }
+                            className="w-28 h-8 px-2.5 rounded-lg bg-[#0B0F19] border border-[#10B981]/40 text-emerald-200 font-mono text-xs font-semibold tabular-nums text-right focus:outline-none focus:border-[#10B981]"
+                          />
+                        </label>
+                      </div>
+
+                      {/* 6. Post-Trade Cooldown */}
+                      <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white">Post-Trade Cooldown</div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Pauses entries after consecutive stop-loss exits
+                          </p>
+                        </div>
+                        <label className="pt-2.5 border-t border-[#1E293B] flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-400">Cooldown (minutes)</span>
+                          <input
+                            type="number"
+                            min={5}
+                            max={360}
+                            value={draft.cooldown_after_2_losses_min}
+                            onChange={(e) =>
+                              updateField('cooldown_after_2_losses_min', Number(e.target.value))
+                            }
+                            className="w-24 h-8 px-2.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] text-white font-mono text-xs tabular-nums text-right focus:outline-none focus:border-[#10B981]"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Additional Existing Trading Rules (Each Independent ON / OFF) */}
+                  <div className="rounded-xl border border-[#1E293B] bg-[#131A26] overflow-hidden">
+                    <div className="px-4 py-3.5 bg-[#0B0F19]/60 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="text-xs sm:text-sm font-bold text-white">
                             Existing Trading Rules
                           </h4>
-                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 tabular-nums">
+                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/35 tabular-nums">
                             {activeOldModulesCount}/{STRATEGY_MODULE_ITEMS.length} ON
                           </span>
                         </div>
@@ -2150,10 +2369,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         return (
                           <div
                             key={mod.key}
-                            className={`rounded-lg border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                            className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
                               modOn
-                                ? 'bg-[#0B1221] border-emerald-500/35'
-                                : 'bg-[#080E1B] border-slate-800 opacity-80'
+                                ? 'bg-[#0B0F19] border-[#10B981]/40'
+                                : 'bg-[#0B0F19]/60 border-[#1E293B] opacity-85'
                             }`}
                           >
                             <div className="flex items-start justify-between gap-2.5">
@@ -2171,13 +2390,13 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                                 label={`Toggle ${mod.label}`}
                               />
                             </div>
-                            <div className="flex items-center justify-between text-[10px] font-mono pt-2 border-t border-slate-800/70">
+                            <div className="flex items-center justify-between text-[10px] font-mono pt-2 border-t border-[#1E293B]">
                               <span className="text-slate-500">Independent Rule</span>
                               <span
                                 className={
                                   modOn
-                                    ? 'text-emerald-400 font-bold'
-                                    : 'text-slate-500 font-semibold'
+                                    ? 'text-[#10B981] font-bold'
+                                    : 'text-[#EF4444] font-semibold'
                                 }
                               >
                                 {modOn ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
@@ -2189,15 +2408,15 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     </div>
                   </div>
 
-                  {/* Section B — New Rules (All Preserved with Independent ON / OFF Toggles) */}
-                  <div className="rounded-xl border border-sky-500/35 bg-[#070D19] overflow-hidden">
-                    <div className="px-4 py-3.5 bg-[#0B1221] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  {/* New Trading Rules (All Preserved with Independent ON / OFF Toggles) */}
+                  <div className="rounded-xl border border-[#1E293B] bg-[#131A26] overflow-hidden">
+                    <div className="px-4 py-3.5 bg-[#0B0F19]/60 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="text-xs sm:text-sm font-bold text-white">
                             New Trading Rules
                           </h4>
-                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 tabular-nums">
+                          <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/35 tabular-nums">
                             {activeNewRulesCount}/3 ON
                           </span>
                         </div>
@@ -2210,10 +2429,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     <div className="p-4 space-y-3">
                       {/* New Rule 1: F&O 3-Pillar Confluence */}
                       <div
-                        className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                           foRuleItemEnabled
-                            ? 'bg-[#0B1221] border-sky-500/35'
-                            : 'bg-[#080E1B] border-slate-800 opacity-80'
+                            ? 'bg-[#0B0F19] border-[#10B981]/35'
+                            : 'bg-[#0B0F19]/60 border-[#1E293B] opacity-85'
                         }`}
                       >
                         <div className="min-w-0">
@@ -2224,8 +2443,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             <span
                               className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
                                 foRuleItemEnabled
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-slate-800 text-slate-400'
+                                  ? 'bg-[#10B981]/20 text-[#10B981]'
+                                  : 'bg-[#1E293B] text-slate-400'
                               }`}
                             >
                               {foRuleItemEnabled ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
@@ -2243,7 +2462,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           <button
                             type="button"
                             onClick={() => setActiveTab('rules')}
-                            className="h-8 px-2.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+                            className="h-8 px-2.5 rounded-lg border border-[#1E293B] bg-[#131A26] hover:bg-[#1E293B] text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
                           >
                             Tune Thresholds
                           </button>
@@ -2257,10 +2476,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
                       {/* New Rule 2: 9:15–9:20 AM First 5-Min Candle Breakout */}
                       <div
-                        className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                           first5mOrbEnabled
-                            ? 'bg-[#0B1221] border-sky-500/35'
-                            : 'bg-[#080E1B] border-slate-800 opacity-80'
+                            ? 'bg-[#0B0F19] border-[#10B981]/35'
+                            : 'bg-[#0B0F19]/60 border-[#1E293B] opacity-85'
                         }`}
                       >
                         <div className="min-w-0">
@@ -2271,8 +2490,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             <span
                               className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
                                 first5mOrbEnabled
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-slate-800 text-slate-400'
+                                  ? 'bg-[#10B981]/20 text-[#10B981]'
+                                  : 'bg-[#1E293B] text-slate-400'
                               }`}
                             >
                               {first5mOrbEnabled ? 'ON · ACTIVE' : 'OFF · BYPASSED'}
@@ -2292,7 +2511,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                                 })
                               )
                             }
-                            className="h-8 px-2.5 rounded-lg border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-[11px] font-medium text-orange-300 cursor-pointer whitespace-nowrap"
+                            className="h-8 px-2.5 rounded-lg border border-[#1E293B] bg-[#131A26] hover:bg-[#1E293B] text-[11px] font-medium text-[#10B981] cursor-pointer whitespace-nowrap"
                           >
                             Open Sandbox →
                           </button>
@@ -2306,10 +2525,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
                       {/* New Rule 3: TradingView Webhook — Jay-Ganesh Multisignal V3 (BSE:SENSEX) */}
                       <div
-                        className={`rounded-lg border p-3.5 flex flex-col gap-2.5 ${
+                        className={`rounded-xl border p-3.5 flex flex-col gap-2.5 ${
                           tradingViewJayGaneshEnabled
-                            ? 'bg-[#0B1221] border-emerald-500/40'
-                            : 'bg-[#080E1B] border-slate-800 opacity-85'
+                            ? 'bg-[#0B0F19] border-[#10B981]/45'
+                            : 'bg-[#0B0F19]/60 border-[#1E293B] opacity-85'
                         }`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2321,8 +2540,8 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                               <span
                                 className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
                                   tradingViewJayGaneshEnabled
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : 'bg-slate-800 text-slate-400'
+                                    ? 'bg-[#10B981]/20 text-[#10B981]'
+                                    : 'bg-[#1E293B] text-slate-400'
                                 }`}
                               >
                                 {tradingViewJayGaneshEnabled ? 'ON · LIVE EXECUTION ON' : 'OFF · LOG-ONLY'}
@@ -2349,7 +2568,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         {tvToggleError && (
                           <div
                             role="alert"
-                            className="rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-100 break-words"
+                            className="rounded-lg border border-[#EF4444]/45 bg-[#EF4444]/15 px-3 py-2 text-[11px] text-red-100 break-words"
                           >
                             {tvToggleError}
                           </div>
@@ -2357,6 +2576,15 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </div>
                     </div>
                   </div>
+
+                  {/* SECTION C: Trade Notifications & Sound Alerts (New UI Controls Only) */}
+                  <TradeNotificationsSettingsCard
+                    soundEnabled={effectiveSoundEnabled}
+                    onToggleSound={onToggleSound}
+                    notificationsEnabled={effectiveBrowserNotifEnabled}
+                    setNotificationsEnabled={setNotificationsEnabled}
+                    onSavedToast={onSavedToast}
+                  />
 
                   {/* TradingView Webhook — Jay-Ganesh Multisignal V3 Setup, Payload & Logs */}
                   <TradingViewWebhookCard
@@ -2368,10 +2596,10 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                   />
 
                   {/* Bottom Save Bar */}
-                  <div className="rounded-xl bg-[#0B1221] border border-orange-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="rounded-xl bg-[#131A26] border border-[#1E293B] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="text-xs text-slate-300">
                       <strong className="text-white">{totalEnabledRules} of 8</strong> independent rules active · Trade Lots locked to{' '}
-                      <strong className="text-emerald-300 font-mono">
+                      <strong className="text-[#10B981] font-mono tabular-nums">
                         {targetStrategyLots} {targetStrategyLots === 1 ? 'Lot' : 'Lots'}
                       </strong>{' '}
                       from Target &amp; Respective Lots Calculation.
@@ -2380,12 +2608,15 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     <button
                       type="submit"
                       disabled={saving || loading || !draft}
-                      className="min-h-[40px] px-5 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
+                      className="min-h-[40px] px-5 py-2 rounded-lg bg-[#10B981] hover:bg-emerald-500 text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
                     >
                       <Save size={14} />
                       <span>{saving ? 'Saving Rules...' : 'Save & Apply Rules'}</span>
                     </button>
                   </div>
+
+                  {/* SECTION D: System & Webhook Health (Bottom Bar) */}
+                  <SystemWebhookHealthBar draft={draft} foOverview={foOverview} />
                 </div>
               );
             })()}

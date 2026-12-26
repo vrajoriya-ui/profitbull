@@ -110,6 +110,7 @@ interface AdminTradingAndSystemViewsProps {
   onFoOverviewUpdated: (next: AdminFOMonitorOverview) => void;
   onSubDataUpdated: (next: AdminDashboardData) => void;
   onNotify: (type: 'success' | 'error', text: string) => void;
+  onSavedToast?: (text?: string) => void;
   onConfirm: (dialog: ConfirmDialogState) => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
@@ -134,6 +135,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   onFoOverviewUpdated,
   onSubDataUpdated,
   onNotify,
+  onSavedToast,
   onConfirm,
   soundEnabled,
   onToggleSound,
@@ -1080,7 +1082,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       { id: 'daily-target', label: 'Daily Target Calculator', icon: SlidersHorizontal },
     ];
     return (
-      <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-2 flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="Settings Sections">
+      <div className="bg-[#131A26] border border-[#1E293B] rounded-xl p-2 flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="Settings Sections">
         {items.map((item) => {
           const Icon = item.icon;
           const active = settingsSubTab === item.id;
@@ -1093,11 +1095,11 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
               onClick={() => setSettingsSubTab(item.id)}
               className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap border cursor-pointer transition-colors ${
                 active
-                  ? 'bg-orange-500/18 border-orange-500/45 text-orange-200'
-                  : 'border-transparent text-slate-400 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-[#10B981]/15 border-[#10B981]/45 text-white'
+                  : 'border-transparent text-slate-400 hover:text-white hover:bg-[#1E293B]/60'
               }`}
             >
-              <Icon size={14} className={active ? 'text-orange-400' : 'text-slate-500'} />
+              <Icon size={14} className={active ? 'text-[#10B981]' : 'text-slate-500'} />
               <span>{item.label}</span>
             </button>
           );
@@ -2085,6 +2087,8 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       {renderSettingsSubTabs()}
       <MasterTradingControlPanel
         initialTab="trading-rules-control"
+        foOverview={foOverview}
+        onSavedToast={onSavedToast}
         globalModeStatus={globalModeStatus}
         activeGlobalMode={activeGlobalMode}
         switchingGlobalMode={switchingGlobalMode}

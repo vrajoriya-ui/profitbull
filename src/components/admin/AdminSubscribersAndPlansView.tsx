@@ -22,6 +22,7 @@ import {
 import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
 import {
   AdminDashboardData,
+  AdminFOMonitorOverview,
   ApprovedEmailRecord,
   SubscriptionPlanCode,
   SubscriptionRequestRecord,
@@ -44,6 +45,7 @@ interface AdminSubscribersAndPlansViewProps {
   section: 'subscribers' | 'plans';
   initialSubTab?: 'directory' | 'approvals';
   data: AdminDashboardData | null;
+  foOverview?: AdminFOMonitorOverview | null;
   loading: boolean;
   onDataUpdated: (next: AdminDashboardData) => void;
   onNotify: (type: 'success' | 'error', text: string) => void;
@@ -55,6 +57,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
   section,
   initialSubTab = 'directory',
   data,
+  foOverview,
   loading,
   onDataUpdated,
   onNotify,
@@ -891,16 +894,18 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
     return (
       <div className="space-y-4 pb-fade-in">
         {renderSubTabHeader()}
-        <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#0F182B]/70 border-b border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-[#131A26] border border-[#1E293B] rounded-xl overflow-hidden">
+          <div className="px-5 py-4 bg-[#0B0F19]/50 border-b border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
-              <IconBadge icon={CircleUser} tone="blue" size="md" className="mt-0.5" />
+              <div className="w-9 h-9 rounded-lg bg-[#0B0F19] border border-[#1E293B] flex items-center justify-center text-[#10B981] shrink-0 mt-0.5">
+                <CircleUser size={18} strokeWidth={PB_ICON_STROKE} />
+              </div>
               <div>
                 <h2 className="font-display text-base font-bold text-white">
                   Subscriber Management ({filteredSubscribers.length})
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Search by mobile number, assign 1-month or 3-month plans, activate/deactivate, or view trade history.
+                  Manage subscriber SmartAPI readiness, static IP proxy routing, auto-trading switches, plans, and login checks.
                 </p>
               </div>
             </div>
@@ -995,7 +1000,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
           )}
 
           {/* Filter & Mobile Search Bar */}
-          <div className="px-5 py-3 border-b border-slate-800/90 bg-[#0F182B]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="px-5 py-3 border-b border-[#1E293B] bg-[#0B0F19]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="relative w-full sm:max-w-xs">
               <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
               <input
@@ -1003,7 +1008,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search by mobile number or name..."
-                className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-700 bg-[#070D19] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
+                className="w-full h-9 pl-8 pr-3 rounded-lg border border-[#1E293B] bg-[#0B0F19] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#10B981]"
               />
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1014,8 +1019,8 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                   onClick={() => setStatusFilter(st)}
                   className={`px-2.5 py-1 rounded-md font-medium cursor-pointer border transition-colors ${
                     statusFilter === st
-                      ? 'bg-orange-500/20 border-orange-500/50 text-orange-300'
-                      : 'bg-[#070D19] border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      ? 'bg-[#10B981]/15 border-[#10B981]/45 text-[#10B981]'
+                      : 'bg-[#0B0F19] border-[#1E293B] text-slate-400 hover:border-slate-600 hover:text-slate-200'
                   }`}
                 >
                   {st === 'ALL' ? 'All' : st.charAt(0) + st.slice(1).toLowerCase()}
@@ -1027,25 +1032,24 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-[#0F182B]/50 border-b border-slate-800/90 text-slate-400 font-semibold">
-                  <th className="py-2.5 px-4">Subscriber</th>
-                  <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-4">Auto-Trade</th>
-                  <th className="py-2.5 px-4">Plan &amp; Expiry</th>
-                  <th className="py-2.5 px-4">Assign Plan</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                <tr className="bg-[#0B0F19]/70 border-b border-[#1E293B] text-slate-400 font-semibold">
+                  <th className="py-3 px-5">Subscriber Name</th>
+                  <th className="py-3 px-4">SmartAPI Status</th>
+                  <th className="py-3 px-4">Assigned Static IP</th>
+                  <th className="py-3 px-4">Auto-Trading</th>
+                  <th className="py-3 px-5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[#1E293B]">
                 {loading && filteredSubscribers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
+                    <td colSpan={5} className="py-10 text-center text-slate-400">
                       Loading subscribers...
                     </td>
                   </tr>
                 ) : filteredSubscribers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
+                    <td colSpan={5} className="py-10 text-center text-slate-400">
                       No matching subscribers found.
                     </td>
                   </tr>
@@ -1054,185 +1058,204 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                     const state = deriveSubscriberState(rec);
                     const sub = rec.latestSubscription;
                     const label = rec.fullName || rec.mobileNumber || rec.email;
+                    const foRow = (foOverview?.subscribers || []).find(
+                      (s) =>
+                        (rec.subscriberId && s.subscriberId === rec.subscriberId) ||
+                        s.subscriberId === rec.id ||
+                        (rec.mobileNumber && s.mobileNumber === rec.mobileNumber)
+                    );
+                    const isSmartApiReady = Boolean(foRow?.brokerConnected);
+                    const assignedStaticIp =
+                      foRow?.role === 'ADMIN'
+                        ? foOverview?.angelConnectivityStatus?.reservedStaticIp ||
+                          foOverview?.angelConnectivityStatus?.registeredStaticIp ||
+                          '35.221.206.159'
+                        : '82.38.233.67';
+                    const subAutoOn =
+                      rec.autoTradingEnabled !== false && state !== 'DEACTIVATED';
+                    const isAutoBusy = busyId === `autotrade-${rec.id}`;
+
                     return (
-                      <tr key={rec.id} className="hover:bg-[#0F182B]/60 transition-colors">
-                        <td className="py-3 px-4">
-                          <div className="font-semibold text-white">
-                            {rec.fullName || 'Subscriber'}
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-400">
-                            {rec.mobileNumber || rec.email}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <span
-                            className={`font-semibold ${
-                              state === 'ACTIVE'
-                                ? 'text-emerald-400'
-                                : state === 'PENDING'
-                                ? 'text-orange-400'
-                                : 'text-rose-400'
-                            }`}
-                          >
-                            {state === 'ACTIVE'
-                              ? 'Active'
-                              : state === 'PENDING'
-                              ? 'Pending'
-                              : state === 'EXPIRED'
-                              ? 'Expired'
-                              : 'Deactivated'}
-                          </span>
-                          {rec.sessionInfo?.isOnline && (
-                            <div className="text-[10px] text-emerald-400 font-mono flex items-center gap-1 mt-0.5">
-                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                              <span>Online</span>
-                            </div>
-                          )}
-                          <div
-                            className={`text-[10px] font-medium mt-0.5 ${
-                              rec.hasPassword ? 'text-slate-400' : 'text-amber-400'
-                            }`}
-                          >
-                            {rec.hasPassword ? 'Password Set' : 'No Password'}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {(() => {
-                            const subAutoOn = rec.autoTradingEnabled !== false && state !== 'DEACTIVATED';
-                            const isBusy = busyId === `autotrade-${rec.id}`;
-                            return (
-                              <div className="inline-flex items-center gap-2">
-                                <ToggleSwitch
-                                  checked={subAutoOn}
-                                  disabled={isBusy || state === 'DEACTIVATED'}
-                                  onChange={(nextVal) => handleToggleSubscriberAutoTrading(rec, nextVal)}
-                                  label={`Auto-Trading for ${label}`}
-                                />
-                                <span
-                                  className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                                    subAutoOn
-                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                                      : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
-                                  }`}
-                                >
-                                  {isBusy ? '...' : subAutoOn ? 'ON' : 'OFF'}
-                                </span>
-                              </div>
-                            );
-                          })()}
-                        </td>
-                        <td className="py-3 px-4">
-                          {sub ? (
-                            <div>
-                              <div className="font-medium text-slate-200">{sub.planName}</div>
-                              <div className="text-[11px] font-mono text-slate-400">
-                                Ends {formatDateShort(sub.expiryDate)} ({sub.daysRemaining}d left)
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="text-slate-500">No active plan</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busyId === `plan-${rec.id}-MONTHLY`}
-                              onClick={() => handleAssignPlan(rec, 'MONTHLY')}
-                              className="px-2 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium cursor-pointer disabled:opacity-50 transition-colors"
-                            >
-                              1 Month
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyId === `plan-${rec.id}-QUARTERLY`}
-                              onClick={() => handleAssignPlan(rec, 'QUARTERLY')}
-                              className="px-2 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium cursor-pointer disabled:opacity-50 transition-colors"
-                            >
-                              3 Months
-                            </button>
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openPasswordModal(rec)}
-                              title={
-                                rec.hasPassword
-                                  ? 'Reset subscriber login password'
-                                  : 'Set subscriber login password'
-                              }
-                              className={`px-2.5 py-1 rounded border font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                                rec.hasPassword
-                                  ? 'border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300'
-                                  : 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
+                      <tr key={rec.id} className="hover:bg-[#1E293B]/35 transition-colors">
+                        {/* 1. Subscriber Name */}
+                        <td className="py-3.5 px-5 align-middle">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-white text-sm">
+                              {rec.fullName || 'Subscriber'}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                state === 'ACTIVE'
+                                  ? 'bg-[#10B981]/12 border-[#10B981]/35 text-[#10B981]'
+                                  : state === 'PENDING'
+                                  ? 'bg-amber-500/12 border-amber-500/35 text-amber-300'
+                                  : 'bg-[#EF4444]/12 border-[#EF4444]/35 text-[#EF4444]'
                               }`}
                             >
-                              <KeyRound size={12} />
-                              <span>{rec.hasPassword ? 'Reset Password' : 'Set Password'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openSubscriberProfitLockModal(rec.subscriberId || rec.id, label)
-                              }
-                              title="Configure subscriber Daily Profit Target, TSL & Admin Override"
-                              className="px-2.5 py-1 rounded border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
-                            >
-                              <Target size={12} />
-                              <span>Target / TSL</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyId === `proxy-test-${rec.id}`}
-                              onClick={() => handleTestProxyAndOneLot(rec)}
-                              title="Verify dedicated static IP proxy egress & 1-lot execution readiness (dry-run)"
-                              className="px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                            >
-                              <ShieldCheck size={12} />
-                              <span>{busyId === `proxy-test-${rec.id}` ? 'Testing...' : 'Test Proxy & 1-Lot'}</span>
-                            </button>
-                            {rec.subscriberId && (
-                              <button
-                                type="button"
-                                onClick={() => onViewSubscriberTrades(rec.subscriberId!, label)}
-                                className="px-2.5 py-1 rounded border border-slate-700 bg-[#0F182B] hover:bg-slate-800 text-slate-200 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
-                              >
-                                <History size={12} />
-                                <span>Trades</span>
-                              </button>
+                              {state === 'ACTIVE'
+                                ? 'Active'
+                                : state === 'PENDING'
+                                ? 'Pending'
+                                : state === 'EXPIRED'
+                                ? 'Expired'
+                                : 'Deactivated'}
+                            </span>
+                            {rec.sessionInfo?.isOnline && (
+                              <span className="text-[10px] font-mono text-[#10B981]">
+                                · Online
+                              </span>
                             )}
-                            {state === 'DEACTIVATED' ? (
-                              <button
-                                type="button"
-                                disabled={busyId === `toggle-${rec.id}`}
-                                onClick={() => handleToggleActive(rec, true)}
-                                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                              >
-                                <UserCheck size={12} />
-                                <span>Activate</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={busyId === `toggle-${rec.id}`}
-                                onClick={() => handleToggleActive(rec, false)}
-                                className="px-2.5 py-1 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                              >
-                                <UserX size={12} />
-                                <span>Deactivate</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busyId === `logout-${rec.id}`}
-                              onClick={() => handleForceLogout(rec)}
-                              title="Force logout subscriber"
-                              className="p-1.5 rounded border border-slate-700 bg-[#0F182B] text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer disabled:opacity-50 transition-colors"
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                            {rec.mobileNumber || rec.email}
+                            {foRow?.brokerClientCode ? ` · ${foRow.brokerClientCode}` : ''}
+                            {sub ? ` · ${sub.planName} (${sub.daysRemaining}d left, ends ${formatDateShort(sub.expiryDate)})` : ' · No active plan'}
+                          </div>
+                          {!rec.hasPassword && (
+                            <div className="text-[10px] font-medium text-amber-400 mt-0.5">
+                              No login password set
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 2. SmartAPI Status */}
+                        <td className="py-3.5 px-4 whitespace-nowrap align-middle">
+                          <div className="inline-flex items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                                isSmartApiReady ? 'bg-[#10B981]' : 'bg-[#EF4444]'
+                              }`}
+                            />
+                            <span
+                              className={`text-xs font-semibold ${
+                                isSmartApiReady ? 'text-[#10B981]' : 'text-[#EF4444]'
+                              }`}
                             >
-                              <LogOut size={12} />
-                            </button>
+                              {isSmartApiReady ? 'Ready' : 'Needs Attention'}
+                            </span>
+                          </div>
+                        </td>
+
+                        {/* 3. Assigned Static IP */}
+                        <td className="py-3.5 px-4 whitespace-nowrap align-middle">
+                          <span className="font-mono text-xs tabular-nums text-slate-200 px-2.5 py-1 rounded-lg bg-[#0B0F19] border border-[#1E293B]">
+                            {assignedStaticIp}
+                          </span>
+                        </td>
+
+                        {/* 4. Inline Auto-Trading ON/OFF Toggle */}
+                        <td className="py-3.5 px-4 whitespace-nowrap align-middle">
+                          <ToggleSwitch
+                            checked={subAutoOn}
+                            disabled={isAutoBusy || state === 'DEACTIVATED'}
+                            onChange={(nextVal) =>
+                              handleToggleSubscriberAutoTrading(rec, nextVal)
+                            }
+                            label={`Auto-Trading for ${label}`}
+                          />
+                        </td>
+
+                        {/* 5. Action: Primary Test Login + Preserved Subscriber Controls */}
+                        <td className="py-3.5 px-5 text-right whitespace-nowrap align-middle">
+                          <div className="flex flex-col items-end gap-2">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busyId === `proxy-test-${rec.id}`}
+                                onClick={() => handleTestProxyAndOneLot(rec)}
+                                title="Verify dedicated static IP proxy egress & SmartAPI login readiness (dry-run)"
+                                className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-[#10B981]/15 hover:bg-[#10B981]/25 border border-[#10B981]/45 text-[#10B981] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <ShieldCheck size={13} />
+                                <span>
+                                  {busyId === `proxy-test-${rec.id}` ? 'Testing...' : 'Test Login'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openSubscriberProfitLockModal(rec.subscriberId || rec.id, label)
+                                }
+                                title="Configure subscriber Daily Profit Target, TSL & Admin Override"
+                                className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-200 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Target size={12} />
+                                <span>Target / TSL</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openPasswordModal(rec)}
+                                title={
+                                  rec.hasPassword
+                                    ? 'Reset subscriber login password'
+                                    : 'Set subscriber login password'
+                                }
+                                className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-200 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <KeyRound size={12} />
+                                <span>{rec.hasPassword ? 'Reset Password' : 'Set Password'}</span>
+                              </button>
+                            </div>
+
+                            <div className="inline-flex items-center gap-1.5 text-[11px]">
+                              <button
+                                type="button"
+                                disabled={busyId === `plan-${rec.id}-MONTHLY`}
+                                onClick={() => handleAssignPlan(rec, 'MONTHLY')}
+                                className="px-2 py-1 rounded border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-300 font-medium cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                +1M
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === `plan-${rec.id}-QUARTERLY`}
+                                onClick={() => handleAssignPlan(rec, 'QUARTERLY')}
+                                className="px-2 py-1 rounded border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-300 font-medium cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                +3M
+                              </button>
+                              {rec.subscriberId && (
+                                <button
+                                  type="button"
+                                  onClick={() => onViewSubscriberTrades(rec.subscriberId!, label)}
+                                  className="px-2 py-1 rounded border border-[#1E293B] bg-[#0B0F19] hover:bg-[#1E293B] text-slate-300 font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                >
+                                  <History size={11} />
+                                  <span>Trades</span>
+                                </button>
+                              )}
+                              {state === 'DEACTIVATED' ? (
+                                <button
+                                  type="button"
+                                  disabled={busyId === `toggle-${rec.id}`}
+                                  onClick={() => handleToggleActive(rec, true)}
+                                  className="px-2 py-1 rounded bg-[#10B981] hover:bg-emerald-500 text-slate-950 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                                >
+                                  <UserCheck size={11} />
+                                  <span>Activate</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyId === `toggle-${rec.id}`}
+                                  onClick={() => handleToggleActive(rec, false)}
+                                  className="px-2 py-1 rounded border border-[#EF4444]/35 bg-[#EF4444]/10 hover:bg-[#EF4444]/20 text-[#EF4444] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                                >
+                                  <UserX size={11} />
+                                  <span>Deactivate</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyId === `logout-${rec.id}`}
+                                onClick={() => handleForceLogout(rec)}
+                                title="Force logout subscriber"
+                                className="p-1 rounded border border-[#1E293B] bg-[#0B0F19] text-slate-400 hover:bg-[#1E293B] hover:text-white cursor-pointer disabled:opacity-50 transition-colors"
+                              >
+                                <LogOut size={11} />
+                              </button>
+                            </div>
                           </div>
                         </td>
                       </tr>
