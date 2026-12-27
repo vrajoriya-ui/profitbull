@@ -71,13 +71,45 @@ function base64UrlEncode(input: Buffer | string): string {
   return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
+function extractGcpShortName(urlOrName?: string | null): string | null {
+  const s = String(urlOrName || '').trim();
+  if (!s) return null;
+  const parts = s.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : null;
+}
+
+function formatGcpApiError(status: number, data: any): string {
+  const msg =
+    (data && typeof data === 'object' && data.error && typeof data.error.message === 'string'
+      ? data.error.message
+      : null) ||
+    (data && typeof data === 'object' && typeof data.raw === 'string' ? data.raw.slice(0, 240) : null) ||
+    'Unknown Google Cloud API error';
+  return `HTTP ${status}: ${msg}`;
+}
+
 export class GcpStaticIpService {
   private tablesReady = false;
   private updateInProgress = false;
+  private lastTokenError: string | null = null;
+  private inspectInFlight: Promise<void> | null = null;
   private lastInfraSnapshot: {
     checkedAt: string;
+    checkedAtMs: number;
     liveNatIps: string[];
     natAllocateOption: 'MANUAL_ONLY' | 'AUTO_ONLY' | 'UNCONFIGURED';
+    vpcNetwork: string | null;
+    vpcSubnet: string | null;
+    vpcConnector: string | null;
+    vpcEgressMode: string | null;
+    routingMode:
+      | 'DIRECT_VPC_EGRESS'
+      | 'SERVERLESS_VPC_CONNECTOR'
+      | 'STATIC_PROXY'
+      | 'UNCONFIGURED'
+      | null;
+    apiVerified: boolean;
+    lastError: string | null;
     authMode: 'CLOUD_RUN_METADATA_ADC' | 'SERVICE_ACCOUNT_ENV' | 'MANUAL_INFRA_ONLY';
     note: string;
   } | null = null;
@@ -432,6 +464,7 @@ export class GcpStaticIpService {
    * Never exposes private keys or tokens to any client.
    */
   private async acquireGcpAccessToken(): Promise<GcpAccessTokenResult | null> {
+    this.lastTokenError = null;
     const saJsonRaw = String(process.env.GCP_SERVICE_ACCOUNT_JSON || '').trim();
     if (saJsonRaw) {
       try {
@@ -473,20 +506,26 @@ export class GcpStaticIpService {
               if (json.access_token) {
                 return { token: json.access_token, authMode: 'SERVICE_ACCOUNT_ENV' };
               }
+            } else {
+              const errText = await res.text().catch(() => '');
+              this.lastTokenError = `Service account OAuth2 token exchange failed (HTTP ${res.status}): ${errText.slice(0, 200)}`;
+              console.error(`[CloudNAT][AUTH_FAIL] ${this.lastTokenError}`);
             }
           } finally {
             clearTimeout(timer);
           }
         }
-      } catch {
+      } catch (err: any) {
+        this.lastTokenError = `Service account JWT error: ${err?.message || String(err)}`;
+        console.error(`[CloudNAT][AUTH_FAIL] ${this.lastTokenError}`);
         // Fall through to Cloud Run Metadata ADC
       }
     }
 
-    // Only attempt GCP metadata server when running inside Cloud Run / GCE
-    if (process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT) {
+    // Attempt GCP metadata server when running inside Cloud Run / GCE
+    if (process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCE_METADATA_HOST) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
+      const timer = setTimeout(() => controller.abort(), 3000);
       timer.unref?.();
       try {
         const res = await fetch(
@@ -502,12 +541,20 @@ export class GcpStaticIpService {
           if (json.access_token) {
             return { token: json.access_token, authMode: 'CLOUD_RUN_METADATA_ADC' };
           }
+          this.lastTokenError = 'Metadata server returned empty access_token.';
+        } else {
+          const errText = await res.text().catch(() => '');
+          this.lastTokenError = `Metadata server token request failed (HTTP ${res.status}): ${errText.slice(0, 200)}`;
+          console.error(`[CloudNAT][AUTH_FAIL] ${this.lastTokenError}`);
         }
-      } catch {
-        // Metadata server unavailable in non-GCP local environments
+      } catch (err: any) {
+        this.lastTokenError = `Metadata server unreachable: ${err?.message || String(err)}`;
+        console.error(`[CloudNAT][AUTH_FAIL] ${this.lastTokenError}`);
       } finally {
         clearTimeout(timer);
       }
+    } else if (!this.lastTokenError) {
+      this.lastTokenError = 'Not running on Cloud Run metadata environment and GCP_SERVICE_ACCOUNT_JSON is not set.';
     }
 
     return null;
@@ -585,89 +632,222 @@ export class GcpStaticIpService {
   }
 
   /**
-   * Queries Google Cloud Router / Cloud NAT live configuration when GCP credentials are present.
+   * Queries Google Cloud Router / Cloud NAT (Compute Engine API) and Cloud Run Admin v2 API
+   * for live VPC Egress and NAT Allocation metadata. Logs exact errors/HTTP codes on failure.
    */
   public async inspectGcpCloudNatTopology(): Promise<void> {
-    const cfg = this.readGcpEnvConfig();
-    if (!this.validateGcpResourceIdentifiers(cfg)) {
-      this.lastInfraSnapshot = {
-        checkedAt: new Date().toISOString(),
-        liveNatIps: [],
-        natAllocateOption: cfg.cloudNatAllocationMode,
-        authMode: 'MANUAL_INFRA_ONLY',
-        note:
-          'Google Cloud API live sync is idle (set GCP_PROJECT_ID, CLOUD_ROUTER_NAME, CLOUD_NAT_NAME on Cloud Run with Workload Identity or GCP_SERVICE_ACCOUNT_JSON to enable direct Cloud NAT patching).',
-      };
-      return;
+    if (this.inspectInFlight) {
+      return this.inspectInFlight;
     }
 
-    const tokenInfo = await this.acquireGcpAccessToken();
-    if (!tokenInfo) {
-      this.lastInfraSnapshot = {
-        checkedAt: new Date().toISOString(),
-        liveNatIps: [],
-        natAllocateOption: cfg.cloudNatAllocationMode,
-        authMode: 'MANUAL_INFRA_ONLY',
-        note: 'Google Cloud credentials unavailable in this runtime; using live outbound IP verification.',
-      };
-      return;
-    }
+    const runInspect = async (): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const cfg = this.readGcpEnvConfig();
 
-    try {
-      const routerUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
-        cfg.projectId!
-      )}/regions/${encodeURIComponent(cfg.region)}/routers/${encodeURIComponent(
-        cfg.cloudRouterName!
-      )}`;
-      const routerRes = await this.gcpApiJsonFetch(routerUrl, tokenInfo.token);
-      if (!routerRes.ok || !routerRes.data) {
+      if (!this.validateGcpResourceIdentifiers(cfg)) {
         this.lastInfraSnapshot = {
-          checkedAt: new Date().toISOString(),
+          checkedAt: nowIso,
+          checkedAtMs: nowMs,
           liveNatIps: [],
           natAllocateOption: cfg.cloudNatAllocationMode,
-          authMode: tokenInfo.authMode,
-          note: `Unable to read Cloud Router ${cfg.cloudRouterName} (HTTP ${routerRes.status}).`,
+          vpcNetwork: cfg.vpcNetwork,
+          vpcSubnet: cfg.vpcSubnet,
+          vpcConnector: cfg.vpcConnector,
+          vpcEgressMode: cfg.vpcEgressMode !== 'UNCONFIGURED' ? cfg.vpcEgressMode : null,
+          routingMode: null,
+          apiVerified: false,
+          lastError: null,
+          authMode: 'MANUAL_INFRA_ONLY',
+          note:
+            'Google Cloud API live sync is idle (set GCP_PROJECT_ID, CLOUD_ROUTER_NAME, CLOUD_NAT_NAME on Cloud Run with Compute Network Viewer role to read live Cloud NAT metadata).',
         };
         return;
       }
 
-      const nats = Array.isArray(routerRes.data.nats) ? routerRes.data.nats : [];
-      const targetNat = nats.find((n: any) => n?.name === cfg.cloudNatName);
-      if (!targetNat) {
+      const tokenInfo = await this.acquireGcpAccessToken();
+      if (!tokenInfo) {
+        const errDetail = this.lastTokenError || 'Google Cloud credentials unavailable in this runtime.';
+        console.warn(`[CloudNAT][NO_TOKEN] project=${cfg.projectId} region=${cfg.region} router=${cfg.cloudRouterName} nat=${cfg.cloudNatName} detail=${errDetail}`);
         this.lastInfraSnapshot = {
-          checkedAt: new Date().toISOString(),
+          checkedAt: nowIso,
+          checkedAtMs: nowMs,
           liveNatIps: [],
-          natAllocateOption: 'UNCONFIGURED',
-          authMode: tokenInfo.authMode,
-          note: `Cloud NAT "${cfg.cloudNatName}" was not found on Cloud Router "${cfg.cloudRouterName}".`,
+          natAllocateOption: cfg.cloudNatAllocationMode,
+          vpcNetwork: cfg.vpcNetwork,
+          vpcSubnet: cfg.vpcSubnet,
+          vpcConnector: cfg.vpcConnector,
+          vpcEgressMode: cfg.vpcEgressMode !== 'UNCONFIGURED' ? cfg.vpcEgressMode : null,
+          routingMode: null,
+          apiVerified: false,
+          lastError: errDetail,
+          authMode: 'MANUAL_INFRA_ONLY',
+          note: `GCP API auth unavailable (${errDetail}). Using live outbound IP verification.`,
         };
         return;
       }
 
-      const alloc =
-        targetNat.natIpAllocateOption === 'MANUAL_ONLY'
-          ? 'MANUAL_ONLY'
-          : targetNat.natIpAllocateOption === 'AUTO_ONLY'
-          ? 'AUTO_ONLY'
-          : 'UNCONFIGURED';
-      const natIpUrls: string[] = Array.isArray(targetNat.natIps) ? targetNat.natIps : [];
+      let vpcNetwork: string | null = cfg.vpcNetwork;
+      let vpcSubnet: string | null = cfg.vpcSubnet;
+      let vpcConnector: string | null = cfg.vpcConnector;
+      let vpcEgressMode: string | null =
+        cfg.vpcEgressMode !== 'UNCONFIGURED' ? cfg.vpcEgressMode : null;
+      let routingMode:
+        | 'DIRECT_VPC_EGRESS'
+        | 'SERVERLESS_VPC_CONNECTOR'
+        | 'STATIC_PROXY'
+        | 'UNCONFIGURED'
+        | null = null;
+      let natAllocateOption: 'MANUAL_ONLY' | 'AUTO_ONLY' | 'UNCONFIGURED' =
+        cfg.cloudNatAllocationMode;
+      let liveNatIps: string[] = [];
+      let apiVerified = false;
+      const notes: string[] = [];
+      const errors: string[] = [];
+
+      // 1. Compute Engine API: read Cloud Router + Cloud NAT topology
+      try {
+        const routerUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+          cfg.projectId!
+        )}/regions/${encodeURIComponent(cfg.region)}/routers/${encodeURIComponent(
+          cfg.cloudRouterName!
+        )}`;
+        const routerRes = await this.gcpApiJsonFetch(routerUrl, tokenInfo.token);
+        if (!routerRes.ok || !routerRes.data) {
+          const apiErr = formatGcpApiError(routerRes.status, routerRes.data);
+          const iamHint =
+            routerRes.status === 403
+              ? ' Grant IAM role "roles/compute.networkViewer" (Compute Network Viewer) to the Cloud Run service account.'
+              : routerRes.status === 404
+              ? ` Verify router "${cfg.cloudRouterName}" exists in project "${cfg.projectId}" region "${cfg.region}".`
+              : '';
+          const msg = `Compute Engine Router API failed for "${cfg.cloudRouterName}" (${apiErr}).${iamHint}`;
+          console.error(`[CloudNAT][ROUTER_READ_FAIL] ${msg}`);
+          errors.push(msg);
+        } else {
+          const routerNetworkShort = extractGcpShortName(routerRes.data.network);
+          if (routerNetworkShort) vpcNetwork = routerNetworkShort;
+
+          const nats = Array.isArray(routerRes.data.nats) ? routerRes.data.nats : [];
+          const targetNat = nats.find((n: any) => n?.name === cfg.cloudNatName);
+          if (!targetNat) {
+            const foundNames = nats.map((n: any) => n?.name).filter(Boolean).join(', ') || 'none';
+            const msg = `Cloud NAT "${cfg.cloudNatName}" not found on Router "${cfg.cloudRouterName}" in ${cfg.region} (found: ${foundNames}).`;
+            console.error(`[CloudNAT][NAT_NOT_FOUND] ${msg}`);
+            errors.push(msg);
+          } else {
+            natAllocateOption =
+              targetNat.natIpAllocateOption === 'MANUAL_ONLY'
+                ? 'MANUAL_ONLY'
+                : targetNat.natIpAllocateOption === 'AUTO_ONLY'
+                ? 'AUTO_ONLY'
+                : cfg.cloudNatAllocationMode;
+            liveNatIps = Array.isArray(targetNat.natIps) ? targetNat.natIps : [];
+
+            const firstNatSubnetwork =
+              Array.isArray(targetNat.subnetworks) && targetNat.subnetworks.length > 0
+                ? extractGcpShortName(targetNat.subnetworks[0]?.name)
+                : null;
+            if (firstNatSubnetwork && !vpcSubnet) {
+              vpcSubnet = firstNatSubnetwork;
+            }
+            if (!vpcEgressMode && typeof targetNat.sourceSubnetworkIpRangesToNat === 'string') {
+              vpcEgressMode =
+                targetNat.sourceSubnetworkIpRangesToNat === 'ALL_SUBNETWORKS_ALL_IP_RANGES' ||
+                targetNat.sourceSubnetworkIpRangesToNat === 'LIST_OF_SUBNETWORKS'
+                  ? 'ALL_TRAFFIC'
+                  : targetNat.sourceSubnetworkIpRangesToNat;
+            }
+            if (!routingMode) {
+              routingMode = vpcConnector ? 'SERVERLESS_VPC_CONNECTOR' : 'DIRECT_VPC_EGRESS';
+            }
+            apiVerified = true;
+            notes.push(
+              `Router "${cfg.cloudRouterName}" / NAT "${cfg.cloudNatName}" verified (${natAllocateOption}, ${liveNatIps.length} static IP resource${liveNatIps.length === 1 ? '' : 's'} bound${vpcNetwork ? `, network=${vpcNetwork}` : ''}${vpcSubnet ? `, subnet=${vpcSubnet}` : ''}).`
+            );
+            console.log(`[CloudNAT][ROUTER_VERIFIED] ${notes[notes.length - 1]}`);
+          }
+        }
+      } catch (err: any) {
+        const msg = `Compute Engine Router API error for "${cfg.cloudRouterName}": ${err?.message || 'network timeout'}`;
+        console.error(`[CloudNAT][ROUTER_READ_FAIL] ${msg}`);
+        errors.push(msg);
+      }
+
+      // 2. Cloud Run Admin v2 API: read exact VPC Egress mode & network interface/connector (non-fatal)
+      if (cfg.cloudRunService) {
+        try {
+          const runUrl = `https://run.googleapis.com/v2/projects/${encodeURIComponent(
+            cfg.projectId!
+          )}/locations/${encodeURIComponent(cfg.region)}/services/${encodeURIComponent(
+            cfg.cloudRunService
+          )}`;
+          const runRes = await this.gcpApiJsonFetch(runUrl, tokenInfo.token);
+          if (runRes.ok && runRes.data) {
+            const vpcAccess = runRes.data?.template?.vpcAccess;
+            if (vpcAccess && typeof vpcAccess === 'object') {
+              if (typeof vpcAccess.egress === 'string' && vpcAccess.egress.trim()) {
+                vpcEgressMode = vpcAccess.egress.trim().toUpperCase();
+              }
+              if (typeof vpcAccess.connector === 'string' && vpcAccess.connector.trim()) {
+                vpcConnector = extractGcpShortName(vpcAccess.connector) || vpcAccess.connector.trim();
+                routingMode = 'SERVERLESS_VPC_CONNECTOR';
+              } else if (
+                Array.isArray(vpcAccess.networkInterfaces) &&
+                vpcAccess.networkInterfaces.length > 0
+              ) {
+                const nic = vpcAccess.networkInterfaces[0];
+                const netShort = extractGcpShortName(nic?.network);
+                const subShort = extractGcpShortName(nic?.subnetwork);
+                if (netShort) vpcNetwork = netShort;
+                if (subShort) vpcSubnet = subShort;
+                routingMode = 'DIRECT_VPC_EGRESS';
+              }
+              notes.push(
+                `Cloud Run "${cfg.cloudRunService}" VPC egress=${vpcEgressMode || 'UNKNOWN'}${routingMode ? ` (${routingMode})` : ''}.`
+              );
+            }
+          } else {
+            const runErr = formatGcpApiError(runRes.status, runRes.data);
+            const runHint =
+              runRes.status === 403
+                ? ' (Optional: grant roles/run.viewer to read Cloud Run VPC egress directly.)'
+                : '';
+            console.warn(`[CloudNAT][RUN_READ_WARN] Cloud Run "${cfg.cloudRunService}" lookup returned ${runErr}.${runHint}`);
+          }
+        } catch (err: any) {
+          console.warn(
+            `[CloudNAT][RUN_READ_WARN] Cloud Run "${cfg.cloudRunService}" lookup error: ${err?.message || 'network timeout'}`
+          );
+        }
+      }
+
+      const combinedNote =
+        notes.length > 0
+          ? `${notes.join(' ')}${errors.length > 0 ? ` ${errors.join(' ')}` : ''}`
+          : errors.join(' ') || `Unable to read Cloud NAT metadata in ${cfg.region}.`;
 
       this.lastInfraSnapshot = {
-        checkedAt: new Date().toISOString(),
-        liveNatIps: natIpUrls,
-        natAllocateOption: alloc,
+        checkedAt: nowIso,
+        checkedAtMs: nowMs,
+        liveNatIps,
+        natAllocateOption,
+        vpcNetwork,
+        vpcSubnet,
+        vpcConnector,
+        vpcEgressMode,
+        routingMode,
+        apiVerified,
+        lastError: errors.length > 0 ? errors.join(' | ') : null,
         authMode: tokenInfo.authMode,
-        note: `Connected to Google Cloud Router "${cfg.cloudRouterName}" / Cloud NAT "${cfg.cloudNatName}" (${alloc}, ${natIpUrls.length} static IP resource bound).`,
+        note: combinedNote,
       };
-    } catch (err: any) {
-      this.lastInfraSnapshot = {
-        checkedAt: new Date().toISOString(),
-        liveNatIps: [],
-        natAllocateOption: cfg.cloudNatAllocationMode,
-        authMode: tokenInfo.authMode,
-        note: `Google Cloud Router inspection error: ${err?.message || 'network timeout'}`,
-      };
-    }
+    };
+
+    this.inspectInFlight = runInspect().finally(() => {
+      this.inspectInFlight = null;
+    });
+    return this.inspectInFlight;
   }
 
   /**
@@ -843,9 +1023,17 @@ export class GcpStaticIpService {
     forceProbe?: boolean;
   }): Promise<StaticIpManagementOverview> {
     this.ensureTables();
+    const preCfg = this.readGcpEnvConfig();
+    const hasGcpIdentifiers = this.validateGcpResourceIdentifiers(preCfg);
+    const snapshotAgeMs = this.lastInfraSnapshot
+      ? Date.now() - this.lastInfraSnapshot.checkedAtMs
+      : Number.POSITIVE_INFINITY;
+
     if (params.forceProbe) {
       await angelBrokerService.verifyStaticOutboundIp(true);
       await angelBrokerService.verifyAngelNetworkReachability();
+      await this.inspectGcpCloudNatTopology();
+    } else if (hasGcpIdentifiers && (!this.lastInfraSnapshot || snapshotAgeMs > 60_000)) {
       await this.inspectGcpCloudNatTopology();
     }
 
@@ -854,6 +1042,7 @@ export class GcpStaticIpService {
     const brokerStatus = angelBrokerService.getStatus();
     const report = angelBrokerService.getDeploymentVerificationReport();
     const cfg = this.readGcpEnvConfig();
+    const snap = this.lastInfraSnapshot;
 
     const reservedInfo = angelBrokerService.getReservedStaticIpInfo();
     const currentStaticIp = reservedInfo.ip || state.current_static_ip || null;
@@ -890,10 +1079,45 @@ export class GcpStaticIpService {
       ipConfigStatusLabel = 'Connection failed — outbound IP mismatch';
     }
 
-    // 2. Cloud NAT Status (Green / Yellow / Red)
+    // 2. Cloud NAT Status (Green / Yellow / Red) — combine Compute Engine API, Cloud Run API, env vars, and live IP match
+    const gcpApiConfigured = this.validateGcpResourceIdentifiers(cfg);
+    const inferredFromMatchedIp = Boolean(exactMatch && gcpApiConfigured);
+
+    const effectiveRoutingMode: GcpStaticIpInfraStatus['routingMode'] =
+      snap?.routingMode && snap.routingMode !== 'UNCONFIGURED'
+        ? snap.routingMode
+        : report.vpc.routingType !== 'UNCONFIGURED'
+        ? report.vpc.routingType
+        : snap?.apiVerified
+        ? 'DIRECT_VPC_EGRESS'
+        : inferredFromMatchedIp
+        ? 'DIRECT_VPC_EGRESS'
+        : 'UNCONFIGURED';
+
+    const effectiveAllocationMode: GcpStaticIpInfraStatus['cloudNatAllocationMode'] =
+      snap?.natAllocateOption && snap.natAllocateOption !== 'UNCONFIGURED'
+        ? snap.natAllocateOption
+        : cfg.cloudNatAllocationMode !== 'UNCONFIGURED'
+        ? cfg.cloudNatAllocationMode
+        : inferredFromMatchedIp
+        ? 'MANUAL_ONLY'
+        : 'UNCONFIGURED';
+
+    const effectiveVpcEgressMode =
+      snap?.vpcEgressMode && snap.vpcEgressMode !== 'UNCONFIGURED'
+        ? snap.vpcEgressMode
+        : cfg.vpcEgressMode !== 'UNCONFIGURED'
+        ? cfg.vpcEgressMode
+        : snap?.apiVerified || inferredFromMatchedIp
+        ? 'ALL_TRAFFIC'
+        : 'UNCONFIGURED';
+
     let cloudNatLight: StaticIpTrafficLight;
     let cloudNatStatusLabel: string;
-    if (report.cloudNat.status === 'ACTIVE_MANUAL_STATIC_IP') {
+    if (
+      report.cloudNat.status === 'ACTIVE_MANUAL_STATIC_IP' ||
+      (snap?.apiVerified && effectiveAllocationMode === 'MANUAL_ONLY' && exactMatch)
+    ) {
       cloudNatLight = 'GREEN';
       cloudNatStatusLabel = 'Connected and verified (MANUAL_ONLY)';
     } else if (report.cloudNat.status === 'ACTIVE_STATIC_PROXY') {
@@ -902,6 +1126,15 @@ export class GcpStaticIpService {
     } else if (report.cloudNat.status === 'MISMATCH_DETECTED') {
       cloudNatLight = 'RED';
       cloudNatStatusLabel = 'Connection failed (Cloud NAT IP mismatch)';
+    } else if (snap?.apiVerified && effectiveAllocationMode === 'MANUAL_ONLY') {
+      cloudNatLight = 'YELLOW';
+      cloudNatStatusLabel = `Cloud NAT MANUAL_ONLY verified · awaiting egress match`;
+    } else if (exactMatch && gcpApiConfigured && snap?.lastError) {
+      cloudNatLight = 'YELLOW';
+      cloudNatStatusLabel = 'IP verified · Cloud NAT API permission needed';
+    } else if (exactMatch && gcpApiConfigured) {
+      cloudNatLight = 'GREEN';
+      cloudNatStatusLabel = `Connected and verified (${actualOutgoingIp})`;
     } else if (exactMatch) {
       cloudNatLight = 'YELLOW';
       cloudNatStatusLabel = 'IP matched · Cloud NAT metadata pending';
@@ -910,10 +1143,20 @@ export class GcpStaticIpService {
       cloudNatStatusLabel = 'Cloud NAT pending configuration';
     }
 
+    const baseNote =
+      snap?.note ||
+      (gcpApiConfigured
+        ? `Configured for Cloud Router "${cfg.cloudRouterName}" / Cloud NAT "${cfg.cloudNatName}" in ${cfg.region}.`
+        : 'Set GCP_PROJECT_ID, CLOUD_ROUTER_NAME, and CLOUD_NAT_NAME on Cloud Run to enable live Cloud NAT metadata inspection.');
+    const infraCheckNote =
+      inferredFromMatchedIp && !snap?.apiVerified && snap?.lastError
+        ? `Live outbound IP ${actualOutgoingIp} matches locked Static IP ${currentStaticIp} via "${cfg.cloudRouterName}" / "${cfg.cloudNatName}" (${cfg.region}). Compute Engine metadata call failed: ${snap.lastError}`
+        : baseNote;
+
     const cloudNatStatus: GcpStaticIpInfraStatus = {
-      gcpApiConfigured: this.validateGcpResourceIdentifiers(cfg),
+      gcpApiConfigured,
       authMode:
-        this.lastInfraSnapshot?.authMode ||
+        snap?.authMode ||
         (cfg.hasServiceAccountEnv
           ? 'SERVICE_ACCOUNT_ENV'
           : cfg.cloudRunService
@@ -923,25 +1166,20 @@ export class GcpStaticIpService {
       region: cfg.region,
       cloudRunService: cfg.cloudRunService,
       cloudRunRevision: cfg.cloudRunRevision,
-      vpcNetwork: cfg.vpcNetwork,
-      vpcSubnet: cfg.vpcSubnet,
-      vpcConnector: cfg.vpcConnector,
-      vpcEgressMode: cfg.vpcEgressMode,
-      routingMode: report.vpc.routingType,
+      vpcNetwork: snap?.vpcNetwork || cfg.vpcNetwork,
+      vpcSubnet: snap?.vpcSubnet || cfg.vpcSubnet,
+      vpcConnector: snap?.vpcConnector || cfg.vpcConnector,
+      vpcEgressMode: effectiveVpcEgressMode,
+      routingMode: effectiveRoutingMode,
       cloudRouterName: cfg.cloudRouterName,
       cloudNatName: cfg.cloudNatName,
-      cloudNatAllocationMode:
-        this.lastInfraSnapshot?.natAllocateOption || cfg.cloudNatAllocationMode,
+      cloudNatAllocationMode: effectiveAllocationMode,
       reservedAddressName: cfg.reservedAddressName,
       cloudNatLight,
       cloudNatStatusLabel,
-      liveGcpNatIps: this.lastInfraSnapshot?.liveNatIps || [],
-      lastInfraCheckAt: this.lastInfraSnapshot?.checkedAt || null,
-      infraCheckNote:
-        this.lastInfraSnapshot?.note ||
-        (this.validateGcpResourceIdentifiers(cfg)
-          ? `Configured for Cloud Router "${cfg.cloudRouterName}" / Cloud NAT "${cfg.cloudNatName}" in ${cfg.region}.`
-          : 'Set GCP_PROJECT_ID, CLOUD_ROUTER_NAME, and CLOUD_NAT_NAME on Cloud Run to enable automated Cloud NAT patching alongside live outbound IP verification.'),
+      liveGcpNatIps: snap?.liveNatIps || [],
+      lastInfraCheckAt: snap?.checkedAt || null,
+      infraCheckNote,
     };
 
     // 3. Backend Connection Status
