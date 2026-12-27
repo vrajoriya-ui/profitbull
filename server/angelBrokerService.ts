@@ -71,7 +71,11 @@ function classifySmartApiNetworkStage(err: any, viaProxy: boolean): SmartApiNetw
   const code = String(err?.cause?.code || err?.code || '').toUpperCase();
   const msg = String(err?.cause?.message || err?.message || '').trim();
 
-  if (httpStatus === 407 || /HTTP\s*407|proxy auth|CONNECT rejected/i.test(msg)) {
+  if (
+    code === 'ERR_PROXY_TUNNEL' ||
+    httpStatus === 407 ||
+    /HTTP\s*407|proxy auth|proxy tunnel|CONNECT rejected/i.test(msg)
+  ) {
     return 'PROXY';
   }
   if (
@@ -118,6 +122,9 @@ function describeOutboundNetworkError(err: any, timeoutMs: number): string {
   const msg = String(err?.cause?.message || err?.message || '').trim();
   if (httpStatus === 407) {
     return 'PROXY authentication failed (HTTP 407)';
+  }
+  if (code === 'ERR_PROXY_TUNNEL' || /proxy tunnel/i.test(msg)) {
+    return `ERR_PROXY_TUNNEL (${msg || `runtime proxy tunnel timed out after ${timeoutMs}ms`})`;
   }
   if (name === 'AbortError' || name === 'TimeoutError' || code === 20 || code === 'ETIMEDOUT' || code === 'ECONNABORTED' || /timed out|aborted/i.test(msg)) {
     return `TIMEOUT after ${timeoutMs}ms`;
@@ -3528,17 +3535,27 @@ export class AngelBrokerService {
             }
           );
 
+          const hasRuntimeEnvProxy =
+            process.env.NODE_USE_ENV_PROXY === '1' &&
+            Boolean(process.env.HTTPS_PROXY || process.env.https_proxy);
+
+          const makeTimeoutErr = () => {
+            const timeoutErr = new Error(
+              hasRuntimeEnvProxy
+                ? `Runtime environment proxy tunnel timed out reaching ${targetUrl.hostname} after ${timeoutMs}ms`
+                : `ETIMEDOUT after ${timeoutMs}ms`
+            );
+            (timeoutErr as any).code = hasRuntimeEnvProxy ? 'ERR_PROXY_TUNNEL' : 'ETIMEDOUT';
+            return timeoutErr;
+          };
+
           const hardTimer = setTimeout(() => {
-            const timeoutErr = new Error(`ETIMEDOUT after ${timeoutMs}ms`);
-            (timeoutErr as any).code = 'ETIMEDOUT';
-            req.destroy(timeoutErr);
-          }, timeoutMs);
+            req.destroy(makeTimeoutErr());
+          }, hasRuntimeEnvProxy ? timeoutMs + 500 : timeoutMs);
           hardTimer.unref?.();
 
           req.on('timeout', () => {
-            const timeoutErr = new Error(`ETIMEDOUT after ${timeoutMs}ms`);
-            (timeoutErr as any).code = 'ETIMEDOUT';
-            req.destroy(timeoutErr);
+            req.destroy(makeTimeoutErr());
           });
           req.on('error', (err) => finish(err));
 
@@ -3548,7 +3565,9 @@ export class AngelBrokerService {
 
       const isTimeoutRetryErr = (err: any): boolean => {
         const code = String(err?.cause?.code || err?.code || '').toUpperCase();
+        if (code === 'ERR_PROXY_TUNNEL') return false;
         const msg = String(err?.cause?.message || err?.message || '');
+        if (/proxy tunnel/i.test(msg)) return false;
         return (
           /^(ETIMEDOUT|ECONNABORTED)$/.test(code) ||
           /TIMEOUT|ETIMEDOUT|ECONNABORTED|timed out/i.test(msg)
@@ -3903,10 +3922,15 @@ export class AngelBrokerService {
         console.error(
           `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
         );
+        const isProxyTunnelErr =
+          stage === 'PROXY' ||
+          errCode === 'ERR_PROXY_TUNNEL' ||
+          /proxy tunnel/i.test(String(err?.message || ''));
         const isTimeoutErr =
-          stage === 'TIMEOUT' ||
-          /^(ETIMEDOUT|ECONNABORTED)$/.test(errCode) ||
-          /TIMEOUT|ETIMEDOUT|ECONNABORTED|timed out/i.test(String(err?.message || ''));
+          !isProxyTunnelErr &&
+          (stage === 'TIMEOUT' ||
+            /^(ETIMEDOUT|ECONNABORTED)$/.test(errCode) ||
+            /TIMEOUT|ETIMEDOUT|ECONNABORTED|timed out/i.test(String(err?.message || '')));
         if (attempt < maxLoginAttempts && isTimeoutErr) {
           console.error(
             `[ANGEL_SMARTAPI][LOGIN_RETRY] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} waiting 1000ms before attempt ${attempt + 1}/${maxLoginAttempts}`
@@ -4588,19 +4612,34 @@ export class AngelBrokerService {
         this.mpin,
         this.totpSecret,
       ]);
-      const isTimeout = stage === 'TIMEOUT' || /timeout|ETIMEDOUT|ECONNABORTED|timed out|abort/i.test(loginErrMsg);
+      const expectedStaticIp = this.getReservedStaticIpInfo().ip || '34.93.207.42';
+      const egressMismatchNote =
+        egressIpLabel !== 'UNKNOWN' && egressIpLabel !== expectedStaticIp
+          ? ` (current egress ${egressIpLabel} does not match expected Mumbai Cloud NAT ${expectedStaticIp}; live Angel One SmartAPI connects from your asia-south1 Cloud Run service)`
+          : '';
+      const isProxyTunnel =
+        stage === 'PROXY' ||
+        String(err?.code || '').toUpperCase() === 'ERR_PROXY_TUNNEL' ||
+        /ERR_PROXY_TUNNEL|proxy tunnel/i.test(loginErrMsg);
+      const isTimeout =
+        !isProxyTunnel &&
+        (stage === 'TIMEOUT' || /timeout|ETIMEDOUT|ECONNABORTED|timed out|abort/i.test(loginErrMsg));
       this.lastAuthHttpStatus = null;
       this.lastRoute = routeLabel;
-      this.lastAuthErrorCode = isTimeout
+      this.lastAuthErrorCode = isProxyTunnel
+        ? 'PROXY_TUNNEL_TIMEOUT'
+        : isTimeout
         ? 'LOGIN_TIMEOUT_15S'
         : stage === 'DNS'
         ? 'LOGIN_DNS_ERROR'
         : stage === 'TLS'
         ? 'LOGIN_TLS_ERROR'
         : 'LOGIN_NETWORK_ERROR';
-      const errorMessage: string = isTimeout
-        ? `SmartAPI login timed out after 15s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}`
-        : `SmartAPI login failed [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}`;
+      const errorMessage: string = isProxyTunnel
+        ? `SmartAPI unreachable through this container's runtime proxy tunnel [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
+        : isTimeout
+        ? `SmartAPI login timed out after 15s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
+        : `SmartAPI login failed [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`;
       this.lastAuthError = errorMessage;
       console.error(
         `[ANGEL_SMARTAPI][CONNECT_ERROR] client=${this.clientCode} stage=${stage} route=${routeLabel} egressIp=${egressIpLabel} code=${this.lastAuthErrorCode} detail=${errorMessage}`

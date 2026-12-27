@@ -9,7 +9,7 @@ FROM node:22-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci
+RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
@@ -26,7 +26,7 @@ RUN groupadd -r profitbull && useradd -r -g profitbull -m profitbull \
   && chown -R profitbull:profitbull /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev && npm install --no-save tsx
+RUN npm install --omit=dev --legacy-peer-deps && npm install --no-save --legacy-peer-deps tsx
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
