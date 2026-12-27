@@ -386,8 +386,8 @@ export class GcpStaticIpService {
           ''
       ).trim() || null;
     const region =
-      String(process.env.GCP_REGION || process.env.CLOUD_RUN_REGION || 'asia-south2').trim() ||
-      'asia-south2';
+      String(process.env.GCP_REGION || process.env.CLOUD_RUN_REGION || 'asia-south1').trim() ||
+      'asia-south1';
     const cloudRunService = String(process.env.K_SERVICE || '').trim() || null;
     const cloudRunRevision = String(process.env.K_REVISION || '').trim() || null;
     const vpcNetwork = String(process.env.VPC_NETWORK || '').trim() || null;

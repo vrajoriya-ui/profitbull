@@ -910,7 +910,7 @@ export async function verifySubscriberProxyIp(
  * Minimal outbound SmartAPI routing hook for subscribers.
  * - Strictly fail-closed when `proxy_enabled === true` in Firestore OR when `clientCode`
  *   matches a pinned dedicated proxy subscriber (e.g. Lavi `AABP960143` -> `82.38.233.67`):
- *     - NEVER falls back to the shared Cloud Run subnet IP (`35.221.206.159`), even on cold start
+ *     - NEVER falls back to the shared Cloud Run subnet IP (`34.93.207.42`), even on cold start
  *       or Firestore errors.
  *     - Verifies live egress IP equals the pinned IP (`82.38.233.67`) before sending any login/order.
  *     - Routes SmartAPI through `HttpsProxyAgent` (`proxy: false`).
@@ -961,7 +961,7 @@ export async function dispatchSmartApiThroughSubscriberProxyIfEnabled(params: {
       const fresh = await readSubscriberProxyFromFirestore(cleanEmail, explicitCc);
       record = fresh.record;
     } catch (err: any) {
-      // STRICT FAIL-CLOSED: Never fall back to default Cloud Run IP (35.221.206.159)
+      // STRICT FAIL-CLOSED: Never fall back to default Cloud Run IP (34.93.207.42)
       // for pinned clients (AABP960143) or any subscriber known to use a static proxy.
       if (
         isCallerPinned ||

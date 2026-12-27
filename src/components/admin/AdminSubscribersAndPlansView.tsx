@@ -1069,7 +1069,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                       foRow?.role === 'ADMIN'
                         ? foOverview?.angelConnectivityStatus?.reservedStaticIp ||
                           foOverview?.angelConnectivityStatus?.registeredStaticIp ||
-                          '35.221.206.159'
+                          '34.93.207.42'
                         : '82.38.233.67';
                     const subAutoOn =
                       rec.autoTradingEnabled !== false && state !== 'DEACTIVATED';

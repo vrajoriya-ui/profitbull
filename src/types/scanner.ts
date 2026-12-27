@@ -347,7 +347,12 @@ export interface AngelApiConnectivityStatus {
   lastSuccessfulIpVerificationAt: string | null;
   lastAuthError?: string | null;
   lastAuthErrorCode?: string | null;
+  lastAuthHttpStatus?: number | null;
   lastLoginAttemptAt?: string | null;
+  lastIpifyEgressIp?: string | null;
+  lastIpifyCheckedAt?: string | null;
+  lastIpifyError?: string | null;
+  lastRoute?: 'DIRECT_NAT' | 'PROXY' | null;
   lastOrderApiResponse: {
     received: boolean;
     status: boolean | null;

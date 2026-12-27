@@ -586,7 +586,7 @@ export const AdminFOMonitorTab: React.FC = () => {
         const auditLogs = conn?.ipVerificationAuditLog || [];
         const checks = report?.checks || [];
         const passedChecks = checks.filter((c) => c.passed).length;
-        const targetRegion = report?.cloudRun.region || conn?.cloudRegion || 'asia-south2';
+        const targetRegion = report?.cloudRun.region || conn?.cloudRegion || 'asia-south1';
 
         return (
           <section
@@ -854,7 +854,7 @@ export const AdminFOMonitorTab: React.FC = () => {
                   onClick={() => setShowCloudNatGuide((prev) => !prev)}
                   className="text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 cursor-pointer whitespace-nowrap"
                 >
-                  {showCloudNatGuide ? 'Hide Terraform & gcloud Guide' : 'GCP Cloud NAT Guide (asia-south2)'}
+                  {showCloudNatGuide ? 'Hide Terraform & gcloud Guide' : 'GCP Cloud NAT Guide (asia-south1)'}
                 </button>
               </div>
 
@@ -911,16 +911,16 @@ export const AdminFOMonitorTab: React.FC = () => {
 
               {showCloudNatGuide && (() => {
                 const natCmd = [
-                  '# Option 1 — Automated gcloud Provisioning + Cloud Run Deploy + Verification (asia-south2 Delhi)',
+                  '# Option 1 — Automated gcloud Provisioning + Cloud Run Deploy + Verification (asia-south1 Mumbai)',
                   'export PROJECT_ID="your-gcp-project-id"',
-                  'export REGION="asia-south2"',
+                  'export REGION="asia-south1"',
                   'export DEPLOY_VERIFY_TOKEN="$(openssl rand -hex 24)"',
                   'bash infra/setup-cloud-nat.sh',
                   '',
                   '# Option 2 — Terraform IaC (with prevent_destroy on the reserved Static IPv4)',
                   'cd infra/terraform && cp terraform.tfvars.example terraform.tfvars',
                   'terraform init && terraform apply',
-                  'PROJECT_ID="your-gcp-project-id" REGION="asia-south2" DEPLOY_VERIFY_TOKEN="$DEPLOY_VERIFY_TOKEN" bash ../verify-static-ip.sh',
+                  'PROJECT_ID="your-gcp-project-id" REGION="asia-south1" DEPLOY_VERIFY_TOKEN="$DEPLOY_VERIFY_TOKEN" bash ../verify-static-ip.sh',
                 ].join('\n');
                 return (
                   <div className="p-3 rounded-lg bg-[#050914] border border-slate-800 space-y-2">

@@ -519,7 +519,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
     const timer = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 18000);
+    }, 42000);
     try {
       const res = await authFetch('/api/admin/angel/test-reconnect', {
         method: 'POST',
@@ -531,12 +531,23 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       }
       if (!res.ok || !json?.success) {
         const errCode = json?.connectivity?.lastAuthErrorCode;
+        const httpStatus = json?.connectivity?.lastAuthHttpStatus;
+        const route = json?.connectivity?.lastRoute || 'DIRECT_NAT';
+        const egressIp = json?.connectivity?.lastIpifyEgressIp || json?.connectivity?.actualOutgoingIp;
         const errMsg =
           json?.connectivity?.lastAuthError ||
           json?.message ||
           json?.error ||
           `HTTP ${res.status}: SmartAPI handshake failed.`;
-        onNotify('error', errCode ? `[${errCode}] ${errMsg}` : errMsg);
+        const prefix = [
+          errCode ? `[${errCode}]` : '',
+          httpStatus ? `(HTTP ${httpStatus})` : '',
+          `[Route: ${route}]`,
+          egressIp ? `[Egress: ${egressIp}]` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        onNotify('error', prefix ? `${prefix} ${errMsg}` : errMsg);
         return;
       }
       onNotify('success', json.message || 'Angel One SmartAPI connected.');
@@ -544,7 +555,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       if (timedOut) {
         onNotify(
           'error',
-          '[LOGIN_TIMEOUT] Angel One SmartAPI handshake timed out after 18s. Please check credentials and static IP routing.'
+          '[LOGIN_TIMEOUT_15S] Angel One SmartAPI handshake timed out after 15s (max 1 retry, route=DIRECT_NAT). Check Mumbai Cloud NAT egress IP (34.93.207.42) and logs.'
         );
       } else {
         onNotify('error', err?.message || 'Unable to reach SmartAPI reconnect endpoint.');
@@ -1780,6 +1791,46 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
               <div className="text-[11px] font-mono text-slate-400 mt-1">
                 Client: {conn?.brokerClientCode || 'Not linked'}
               </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-mono tabular-nums">
+                {(() => {
+                  const route = conn?.lastRoute || 'DIRECT_NAT';
+                  const egressIp = conn?.lastIpifyEgressIp || conn?.actualOutgoingIp || null;
+                  const expectedIp = conn?.reservedStaticIp || conn?.registeredStaticIp || '34.93.207.42';
+                  const matches = Boolean(egressIp && egressIp === expectedIp);
+                  return (
+                    <>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${
+                          route === 'DIRECT_NAT'
+                            ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+                            : 'bg-amber-500/12 border-amber-500/35 text-amber-200'
+                        }`}
+                      >
+                        Route: {route}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${
+                          egressIp
+                            ? matches
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : 'bg-amber-500/12 border-amber-500/35 text-amber-200'
+                            : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        <span>Egress (ipify): {egressIp || 'Checking...'}</span>
+                        {egressIp && !matches && (
+                          <span className="text-[9px] text-amber-300">(expected {expectedIp})</span>
+                        )}
+                      </span>
+                    </>
+                  );
+                })()}
+              </div>
+              {!isConnected && conn?.lastIpifyError && !conn?.lastIpifyEgressIp && (
+                <div className="text-[10px] text-amber-300/90 mt-1 break-words">
+                  ipify check: {conn.lastIpifyError}
+                </div>
+              )}
               {conn?.lastLoginAttemptAt && (
                 <div className="text-[10px] font-mono tabular-nums text-slate-500 mt-1">
                   Last attempt:{' '}
@@ -1800,8 +1851,13 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
                   })()}
                 </div>
               )}
-              {!isConnected && (conn?.lastAuthErrorCode || conn?.lastAuthError) && (
+              {!isConnected && (conn?.lastAuthErrorCode || conn?.lastAuthError || conn?.lastAuthHttpStatus) && (
                 <div className="mt-2 rounded-lg bg-rose-500/10 border border-rose-500/30 px-2.5 py-1.5 text-[10px] text-rose-200 leading-snug break-words">
+                  {conn?.lastAuthHttpStatus && (
+                    <span className="font-mono font-bold text-rose-300 mr-1">
+                      [HTTP {conn.lastAuthHttpStatus}]
+                    </span>
+                  )}
                   {conn?.lastAuthErrorCode && (
                     <span className="font-mono font-bold text-rose-300 mr-1">
                       [{conn.lastAuthErrorCode}]

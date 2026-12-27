@@ -28,7 +28,7 @@ interface AdminLoginPageProps {
 
 const REMEMBERED_ADMIN_EMAIL_KEY = 'pb_remembered_admin_email';
 const CLOUD_RUN_ADMIN_LOGIN_URL =
-  'https://nse-smart-intraday-scanner-575708052750.asia-east1.run.app/api/admin/login';
+  'https://nse-smart-intraday-scanner-575708052750.asia-south1.run.app/api/admin/login';
 
 function readLocalItem(key: string): string {
   try {

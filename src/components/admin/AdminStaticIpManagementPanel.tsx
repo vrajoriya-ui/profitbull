@@ -548,7 +548,7 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
                 id="pb-ip-change-reason"
                 type="text"
                 maxLength={200}
-                placeholder="e.g. Migrated Cloud NAT static IP in asia-south2"
+                placeholder="e.g. Migrated Cloud NAT static IP in asia-south1 (Mumbai)"
                 value={changeReason}
                 onChange={(e) => setChangeReason(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-lg bg-[#070D1A] border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
@@ -697,7 +697,7 @@ export const AdminStaticIpManagementPanel: React.FC<AdminStaticIpManagementPanel
             <div>
               <dt className="text-slate-500">Region</dt>
               <dd className="text-slate-200 font-mono">
-                {overview?.cloudNatStatus.region || 'asia-south2'}
+                {overview?.cloudNatStatus.region || 'asia-south1'}
               </dd>
             </div>
             <div>

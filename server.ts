@@ -850,7 +850,7 @@ async function startServer() {
   });
 
   const UPSTREAM_ADMIN_LOGIN_URL =
-    'https://nse-smart-intraday-scanner-575708052750.asia-east1.run.app/api/admin/login';
+    'https://nse-smart-intraday-scanner-575708052750.asia-south1.run.app/api/admin/login';
 
   const handleAdminLogin = async (req: Request, res: Response) => {
     try {
@@ -6239,7 +6239,7 @@ async function startServer() {
     }
   });
 
-  // Manual "Test & Reconnect SmartAPI" action with strict 15-second hard timeout
+  // Manual "Test & Reconnect SmartAPI" action over direct Mumbai Cloud NAT (15s timeout, max 1 fast retry + ipify check)
   app.post('/api/admin/angel/test-reconnect', requireAdmin, async (req, res) => {
     try {
       const admin = (req as any).authSession;
@@ -6250,21 +6250,28 @@ async function startServer() {
           message: string;
           connectivity: ReturnType<typeof angelBrokerService.getConnectivityStatus>;
         }>((resolve) =>
-          setTimeout(
-            () =>
-              resolve({
-                success: false,
-                message: 'Angel One SmartAPI login handshake timed out after 15 seconds.',
-                connectivity: {
-                  ...angelBrokerService.getConnectivityStatus(),
-                  apiConnectionStatus: 'DISCONNECTED',
-                  lastAuthErrorCode: 'LOGIN_TIMEOUT_15S',
-                  lastAuthError: 'Angel One SmartAPI login handshake timed out after 15 seconds.',
-                  lastLoginAttemptAt: new Date().toISOString(),
-                },
-              }),
-            15000
-          )
+          setTimeout(() => {
+            const currentConn = angelBrokerService.getConnectivityStatus();
+            const egressIp = currentConn.lastIpifyEgressIp || currentConn.actualOutgoingIp || 'UNKNOWN';
+            const route = currentConn.lastRoute || 'DIRECT_NAT';
+            const msg = `Angel One SmartAPI login handshake timed out after 15s (max 1 retry) [route=${route}, egressIp=${egressIp}].`;
+            console.error(
+              `[ANGEL_SMARTAPI][TEST_RECONNECT_TIMEOUT] stage=TIMEOUT route=${route} egressIp=${egressIp} code=LOGIN_TIMEOUT_15S detail=${msg}`
+            );
+            resolve({
+              success: false,
+              message: msg,
+              connectivity: {
+                ...currentConn,
+                apiConnectionStatus: 'DISCONNECTED',
+                lastAuthErrorCode: 'LOGIN_TIMEOUT_15S',
+                lastAuthHttpStatus: null,
+                lastRoute: route,
+                lastAuthError: msg,
+                lastLoginAttemptAt: new Date().toISOString(),
+              },
+            });
+          }, 38000)
         ),
       ]);
       subscriptionService.logAudit({
@@ -6276,6 +6283,9 @@ async function startServer() {
         details: {
           success: result.success,
           errorCode: result.connectivity.lastAuthErrorCode || null,
+          httpStatus: result.connectivity.lastAuthHttpStatus ?? null,
+          route: result.connectivity.lastRoute || 'DIRECT_NAT',
+          egressIp: result.connectivity.lastIpifyEgressIp || result.connectivity.actualOutgoingIp || null,
           message: result.message,
         },
         ipAddress: req.ip,
