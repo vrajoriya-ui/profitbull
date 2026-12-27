@@ -4403,12 +4403,25 @@ async function startServer() {
           }
         | undefined;
 
-      if (!row) {
+      const adminSession = (req as any).authSession;
+      const isDirectAdminId = targetId.toUpperCase() === 'AACN805612';
+
+      if (!row && !isDirectAdminId) {
         return res.status(404).json({
           success: false,
           error: 'Subscriber record not found.',
         });
       }
+
+      const targetEmail = row?.email || adminSession?.email || '';
+      const targetName = row?.full_name || (isDirectAdminId ? 'Administrator' : targetEmail);
+      const targetClientCode = String(row?.client_code || (isDirectAdminId ? 'AACN805612' : ''))
+        .trim()
+        .toUpperCase();
+      const isAdminTarget =
+        isDirectAdminId ||
+        (Boolean(row?.email) && subscriptionService.isAdminEmail(row!.email)) ||
+        targetClientCode === 'AACN805612';
 
       const sysMasterCfg = systemTradingConfigService.getConfig();
       const globalConfig = foTradingEngine.getStrategyConfig();
@@ -4416,31 +4429,172 @@ async function startServer() {
         sysMasterCfg?.auto_trading_enabled ?? globalConfig.isAutoEnabled
       );
       const globalMode = tradingModeService.getMode();
+      const requestedSymbol = String(req.body?.symbol || 'NIFTY').trim().toUpperCase();
 
+      // Admin account (AACN805612) routes directly through Google Cloud NAT (asia-south1: 34.93.207.42).
+      // Never require subscriber Firestore proxy fields or reference subscriber proxy records.
+      if (isAdminTarget) {
+        const brokerStatus = angelBrokerService.getStatus();
+        const adminClientId =
+          String(brokerStatus.clientCode || targetClientCode || 'AACN805612')
+            .trim()
+            .toUpperCase() || 'AACN805612';
+
+        const connectivity = await angelBrokerService.verifyStaticOutboundIp(true);
+        const reservedInfo = angelBrokerService.getReservedStaticIpInfo();
+        const expectedIp =
+          connectivity.registeredStaticIp || reservedInfo.ip || '34.93.207.42';
+        const actualIp = connectivity.actualOutgoingIp || null;
+        const ipMatch = Boolean(
+          actualIp &&
+            expectedIp &&
+            actualIp === expectedIp &&
+            connectivity.staticIpVerificationStatus === 'VERIFIED'
+        );
+
+        const sessionLive = angelBrokerService.hasVerifiedLiveSession();
+        let rmsAvailable: number | null = null;
+        let rmsError: string | null = null;
+        let oneLotReady = false;
+        let oneLotContract: string | null = null;
+        let oneLotError: string | null = null;
+
+        if (!sessionLive) {
+          rmsError = 'Connect SmartAPI session using MPIN first';
+          oneLotError = 'Connect SmartAPI session using MPIN first';
+        } else {
+          try {
+            const rms = await angelBrokerService.fetchRMSBalance({ role: 'ADMIN' });
+            rmsAvailable =
+              typeof rms?.availableLimitMargin === 'number' && Number.isFinite(rms.availableLimitMargin)
+                ? rms.availableLimitMargin
+                : typeof rms?.net === 'number' && Number.isFinite(rms.net)
+                ? rms.net
+                : null;
+          } catch (err: any) {
+            rmsError = String(err?.message || 'Admin RMS fetch failed via Cloud NAT.').slice(0, 220);
+          }
+
+          // Dry-run 1-lot Scrip Master contract check (does NOT place a live order)
+          try {
+            await angelBrokerService.ensureScripMasterLoaded().catch(() => {});
+            const sampleSym =
+              requestedSymbol === 'BANKNIFTY'
+                ? 'BANKNIFTY FUT'
+                : requestedSymbol === 'SENSEX'
+                ? 'SENSEX'
+                : 'NIFTY FUT';
+            const sampleExch = requestedSymbol === 'SENSEX' ? 'BFO' : 'NFO';
+            const resolved = await angelBrokerService.resolveContractToken(
+              sampleSym,
+              sampleExch,
+              undefined,
+              { subscriberEmail: null, role: 'ADMIN' }
+            );
+            if (resolved && resolved.resolved && resolved.tradingsymbol) {
+              oneLotReady = true;
+              oneLotContract = `${resolved.tradingsymbol} (${sampleExch}, lot=${resolved.lotsize || 'std'})`;
+            } else {
+              oneLotError =
+                resolved && !resolved.resolved
+                  ? resolved.error
+                  : `Could not resolve 1-lot contract for ${requestedSymbol}.`;
+            }
+          } catch (err: any) {
+            oneLotError = String(err?.message || 'Scrip Master 1-lot check failed.').slice(0, 200);
+          }
+        }
+
+        const checkedAtIst =
+          new Date().toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }) + ' IST';
+
+        const cloudNatError = ipMatch
+          ? null
+          : actualIp
+          ? `Outbound Cloud NAT IP mismatch: detected ${actualIp}, expected locked Static Outbound IP ${expectedIp}.`
+          : `Unable to detect outbound Cloud NAT IP (expected locked Static Outbound IP ${expectedIp}).`;
+
+        const executionMode = String(globalMode || 'PAPER').toUpperCase();
+        const overallReady = Boolean(
+          ipMatch &&
+            sessionLive &&
+            oneLotReady &&
+            !rmsError &&
+            masterAutoEnabled &&
+            executionMode === 'LIVE'
+        );
+
+        return res.json({
+          success: true,
+          ready: overallReady,
+          ok: Boolean(ipMatch && masterAutoEnabled && executionMode === 'LIVE'),
+          isAdminDirect: true,
+          routeMode: 'DIRECT_CLOUD_NAT',
+          subscriberId: row?.id || adminClientId,
+          subscriberName: targetName,
+          email: targetEmail,
+          clientId: adminClientId,
+          isPinned: false,
+          expectedIp,
+          proxyEnabled: false,
+          proxyHost: 'Google Cloud NAT (Direct)',
+          proxyPort: null,
+          proxyUserMasked: null,
+          hasPassword: false,
+          proxyIpUsed: actualIp,
+          ipMatch,
+          firestoreReadable: true,
+          firestoreError: null,
+          autoTradingEnabled: masterAutoEnabled,
+          globalAutoTradingEnabled: masterAutoEnabled,
+          executionMode,
+          autoTradingSynced: true,
+          proxyError: cloudNatError,
+          sessionLive,
+          rmsAvailable,
+          rmsError,
+          oneLotReady,
+          oneLotContract,
+          oneLotError,
+          dryRunOnly: true,
+          checkedAtIst,
+        });
+      }
+
+      const subscriberRow = row!;
       const report = await testSubscriberProxyAndReadiness({
-        subscriberId: row.id,
-        email: row.email,
-        clientCode: row.client_code || null,
-        fallbackAutoTradingEnabled: row.auto_trading_enabled !== 0,
+        subscriberId: subscriberRow.id,
+        email: subscriberRow.email,
+        clientCode: subscriberRow.client_code || null,
+        fallbackAutoTradingEnabled: subscriberRow.auto_trading_enabled !== 0,
         fallbackGlobalAutoEnabled: masterAutoEnabled,
         fallbackExecutionMode: globalMode,
       });
 
-      let sessionLive = angelBrokerService.hasVerifiedSubscriberSession(row.email);
+      let sessionLive = angelBrokerService.hasVerifiedSubscriberSession(subscriberRow.email);
       let rmsAvailable: number | null = null;
       let rmsError: string | null = null;
 
       // Only attempt live session / RMS check through proxy if proxy IP check passed!
       if (report.ipMatch && !report.proxyError) {
-        if (!sessionLive && row.connection_status === 'CONNECTED') {
+        if (!sessionLive && subscriberRow.connection_status === 'CONNECTED') {
           sessionLive = await angelBrokerService
-            .ensureSubscriberSessionLive(row.email)
+            .ensureSubscriberSessionLive(subscriberRow.email)
             .catch(() => false);
         }
         if (sessionLive) {
           try {
             const rms = await angelBrokerService.fetchRMSBalance({
-              subscriberEmail: row.email,
+              subscriberEmail: subscriberRow.email,
               role: 'SUBSCRIBER',
             });
             rmsAvailable =
@@ -4456,7 +4610,6 @@ async function startServer() {
       }
 
       // Check 1-lot Scrip Master readiness (dry-run — does NOT place a live order)
-      const requestedSymbol = String(req.body?.symbol || 'NIFTY').trim().toUpperCase();
       let oneLotReady = false;
       let oneLotContract: string | null = null;
       let oneLotError: string | null = null;
@@ -4493,7 +4646,7 @@ async function startServer() {
       return res.json({
         success: true,
         ready: overallReady,
-        subscriberName: row.full_name || row.email,
+        subscriberName: subscriberRow.full_name || subscriberRow.email,
         ...report,
         sessionLive,
         rmsAvailable,

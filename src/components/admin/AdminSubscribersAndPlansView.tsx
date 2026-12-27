@@ -1396,7 +1396,9 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                 <div className="flex items-center gap-2">
                   <ShieldCheck size={16} className="text-sky-400" />
                   <h3 className="text-sm font-bold text-white">
-                    Proxy &amp; 1-Lot Verification — {proxyTestResult.targetLabel}
+                    {proxyTestResult.data?.isAdminDirect
+                      ? `Direct Cloud NAT & 1-Lot Verification — ${proxyTestResult.targetLabel}`
+                      : `Proxy & 1-Lot Verification — ${proxyTestResult.targetLabel}`}
                   </h3>
                 </div>
                 <button
@@ -1418,7 +1420,7 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
               <div className="p-4 space-y-3 text-xs">
                 {proxyTestResult.loading ? (
                   <div className="py-6 text-center text-slate-300">
-                    Checking Firestore proxy settings, outbound IP egress, live session &amp; 1-lot contract...
+                    Checking route &amp; static IP egress, live session &amp; 1-lot contract...
                   </div>
                 ) : proxyTestResult.error ? (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-200">
@@ -1434,7 +1436,11 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                       }`}
                     >
                       {proxyTestResult.data.ready
-                        ? 'READY: Strict proxy IP verified, live session active, auto-trading synced & 1-lot contract valid.'
+                        ? proxyTestResult.data.isAdminDirect
+                          ? 'READY: Direct Cloud NAT static IP verified, live session active, auto-trading synced & 1-lot contract valid.'
+                          : 'READY: Strict proxy IP verified, live session active, auto-trading synced & 1-lot contract valid.'
+                        : !proxyTestResult.data.sessionLive && proxyTestResult.data.isAdminDirect
+                        ? 'NOT READY: Connect SmartAPI session using MPIN first.'
                         : 'NOT READY (Fail-Closed): Review the failed checks below before live trading.'}
                     </div>
                     <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
@@ -1451,19 +1457,31 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                         </div>
                       </div>
                       <div className="rounded bg-[#070D19] border border-slate-800 p-2">
-                        <div className="text-slate-500">Actual Proxy Egress IP</div>
+                        <div className="text-slate-500">
+                          {proxyTestResult.data.isAdminDirect
+                            ? 'Actual Cloud NAT Egress IP'
+                            : 'Actual Proxy Egress IP'}
+                        </div>
                         <div
                           className={`font-bold ${
                             proxyTestResult.data.ipMatch ? 'text-emerald-300' : 'text-rose-300'
                           }`}
                         >
-                          {proxyTestResult.data.proxyIpUsed || 'BLOCKED'}
+                          {proxyTestResult.data.isAdminDirect
+                            ? proxyTestResult.data.proxyIpUsed
+                              ? `${proxyTestResult.data.proxyIpUsed}${proxyTestResult.data.ipMatch ? ' (PASS)' : ' (MISMATCH)'}`
+                              : 'UNREACHABLE'
+                            : proxyTestResult.data.proxyIpUsed || 'BLOCKED'}
                         </div>
                       </div>
                       <div className="rounded bg-[#070D19] border border-slate-800 p-2">
-                        <div className="text-slate-500">Proxy Host / Port</div>
+                        <div className="text-slate-500">
+                          {proxyTestResult.data.isAdminDirect ? 'Outbound Route' : 'Proxy Host / Port'}
+                        </div>
                         <div className="text-slate-200">
-                          {proxyTestResult.data.proxyHost
+                          {proxyTestResult.data.isAdminDirect
+                            ? 'Direct Cloud NAT (No Proxy)'
+                            : proxyTestResult.data.proxyHost
                             ? `${proxyTestResult.data.proxyHost}:${proxyTestResult.data.proxyPort || '—'}`
                             : 'Missing'}
                         </div>
@@ -1479,9 +1497,9 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                               : 'text-amber-300 font-semibold'
                           }
                         >
-                          sub={String(proxyTestResult.data.autoTradingEnabled)} · global=
-                          {String(proxyTestResult.data.globalAutoTradingEnabled)} ·{' '}
-                          {proxyTestResult.data.executionMode}
+                          {proxyTestResult.data.isAdminDirect
+                            ? `master=${String(proxyTestResult.data.globalAutoTradingEnabled)} · ${proxyTestResult.data.executionMode}`
+                            : `sub=${String(proxyTestResult.data.autoTradingEnabled)} · global=${String(proxyTestResult.data.globalAutoTradingEnabled)} · ${proxyTestResult.data.executionMode}`}
                         </div>
                       </div>
                       <div className="rounded bg-[#070D19] border border-slate-800 p-2">
@@ -1502,11 +1520,17 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                       <div className="text-slate-500">1-Lot Scrip Master Check (Dry-Run)</div>
                       <div
                         className={
-                          proxyTestResult.data.oneLotReady ? 'text-emerald-300 font-mono' : 'text-rose-300'
+                          proxyTestResult.data.oneLotReady
+                            ? 'text-emerald-300 font-mono'
+                            : !proxyTestResult.data.sessionLive && proxyTestResult.data.isAdminDirect
+                            ? 'text-amber-300'
+                            : 'text-rose-300'
                         }
                       >
                         {proxyTestResult.data.oneLotReady
                           ? proxyTestResult.data.oneLotContract
+                          : !proxyTestResult.data.sessionLive && proxyTestResult.data.isAdminDirect
+                          ? 'Connect SmartAPI session using MPIN first'
                           : proxyTestResult.data.oneLotError || 'Unavailable'}
                       </div>
                     </div>
@@ -1514,7 +1538,12 @@ export const AdminSubscribersAndPlansView: React.FC<AdminSubscribersAndPlansView
                       proxyTestResult.data.firestoreError ||
                       proxyTestResult.data.rmsError) && (
                       <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-200 space-y-1">
-                        {proxyTestResult.data.proxyError && <div>Proxy: {proxyTestResult.data.proxyError}</div>}
+                        {proxyTestResult.data.proxyError && (
+                          <div>
+                            {proxyTestResult.data.isAdminDirect ? 'Cloud NAT' : 'Proxy'}:{' '}
+                            {proxyTestResult.data.proxyError}
+                          </div>
+                        )}
                         {proxyTestResult.data.firestoreError && (
                           <div>Firestore: {proxyTestResult.data.firestoreError}</div>
                         )}
