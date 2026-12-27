@@ -685,6 +685,8 @@ export class AngelBrokerService {
   private refreshToken: string | null = null;
   private feedToken: string | null = null;
   private lastLoginTime: string | null = null;
+  private lastLoginAttemptAt: string | null = null;
+  private lastAuthErrorCode: string | null = null;
   private lastAuthError: string | null =
     'Angel One SmartAPI is not authenticated. Connect with valid API Key, Client Code, MPIN, and 6-digit TOTP to enable real live execution.';
   private accountName: string = 'Angel One (Not Connected)';
@@ -3194,6 +3196,9 @@ export class AngelBrokerService {
       lastSuccessfulIpVerificationAt: this.lastSuccessfulIpVerificationAt
         ? new Date(this.lastSuccessfulIpVerificationAt).toISOString()
         : null,
+      lastAuthError: sessionVerified ? null : this.lastAuthError,
+      lastAuthErrorCode: sessionVerified ? null : this.lastAuthErrorCode,
+      lastLoginAttemptAt: this.lastLoginAttemptAt,
       lastOrderApiResponse: {
         received: Boolean(lastResp.received),
         status: lastResp.status,
@@ -3272,6 +3277,8 @@ export class AngelBrokerService {
       headers?: Record<string, string>;
       body?: string;
       timeoutMs?: number;
+      maxAttempts?: number;
+      noFetchFallback?: boolean;
       subscriberEmail?: string | null;
       clientCode?: string | null;
     },
@@ -3420,7 +3427,12 @@ export class AngelBrokerService {
         );
       };
 
-      const maxAttempts = isAngelHost ? 3 : 2;
+      const maxAttempts =
+        typeof options.maxAttempts === 'number' && options.maxAttempts >= 1
+          ? Math.floor(options.maxAttempts)
+          : isAngelHost
+          ? 3
+          : 2;
       let lastIpv4Err: any = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -3436,6 +3448,11 @@ export class AngelBrokerService {
       }
 
       const ipv4Reason = describeOutboundNetworkError(lastIpv4Err, timeoutMs);
+      if (options.noFetchFallback) {
+        throw new Error(
+          `SmartAPI request to ${targetUrl.hostname} failed: ${ipv4Reason}`
+        );
+      }
       // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
       const fetchTimeoutMs = Math.max(timeoutMs, 12000);
       const controller = new AbortController();
@@ -3602,19 +3619,32 @@ export class AngelBrokerService {
     proxyIpUsed: string | null;
   }> {
     if (!params.subscriberEmail && !isPinnedProxyClientCode(params.clientCode)) {
-      await this.ensureOutboundIpDetected();
+      if (!this.detectedPublicIp) {
+        await Promise.race([
+          this.ensureOutboundIpDetected().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      }
     }
+    const cleanApiKey = String(params.apiKey || '').trim();
+    const cleanClientCode = String(params.clientCode || '').trim().toUpperCase();
+    const cleanMpin = String(params.mpin || '').trim();
+    const cleanTotp = String(params.totp || '').replace(/\D/g, '').slice(0, 6);
+    const loginTimeoutMs = Math.min(15000, Math.max(5000, params.timeoutMs || 15000));
+
     const res = await this.httpRequestThroughOptionalProxy(SMARTAPI_LOGIN_URL, {
       method: 'POST',
-      timeoutMs: params.timeoutMs || 12000,
-      headers: this.buildSmartApiHeaders(false, { apiKey: params.apiKey.trim() }),
+      timeoutMs: loginTimeoutMs,
+      maxAttempts: 1,
+      noFetchFallback: true,
+      headers: this.buildSmartApiHeaders(false, { apiKey: cleanApiKey }),
       body: JSON.stringify({
-        clientcode: params.clientCode.trim().toUpperCase(),
-        password: params.mpin.trim(),
-        totp: params.totp.trim(),
+        clientcode: cleanClientCode,
+        password: cleanMpin,
+        totp: cleanTotp,
       }),
       subscriberEmail: params.subscriberEmail,
-      clientCode: params.clientCode,
+      clientCode: cleanClientCode,
     });
 
     let json: any = null;
@@ -4104,27 +4134,36 @@ export class AngelBrokerService {
     totpSecret?: string;
   }): Promise<{ success: boolean; message: string; data?: any }> {
     const { apiKey, clientCode, mpin, totp, totpSecret } = params;
+    this.lastLoginAttemptAt = new Date().toISOString();
 
     if (apiKey && apiKey.trim()) {
       this.apiKey = apiKey.trim();
+    } else if (this.apiKey) {
+      this.apiKey = this.apiKey.trim();
     }
     if (!this.apiKey) {
       this.isConnected = false;
       this.isRealSessionAuthenticated = false;
+      this.lastAuthErrorCode = 'MISSING_API_KEY';
       this.lastAuthError = 'Angel One SmartAPI Key is required.';
       return { success: false, message: this.lastAuthError };
     }
-    if (!clientCode || !mpin) {
+    const cleanClientCode = String(clientCode || '').trim().toUpperCase();
+    const cleanMpin = String(mpin || '').trim();
+    if (!cleanClientCode || !cleanMpin) {
       this.isConnected = false;
       this.isRealSessionAuthenticated = false;
+      this.lastAuthErrorCode = 'MISSING_CREDENTIALS';
       this.lastAuthError = 'Client Code and MPIN are required to connect Angel One SmartAPI.';
       return { success: false, message: this.lastAuthError };
     }
 
-    this.clientCode = clientCode.trim().toUpperCase();
-    this.mpin = mpin.trim();
+    this.clientCode = cleanClientCode;
+    this.mpin = cleanMpin;
     if (totpSecret && totpSecret.trim()) {
-      this.totpSecret = totpSecret.trim();
+      this.totpSecret = totpSecret.replace(/\s+/g, '').trim();
+    } else if (this.totpSecret) {
+      this.totpSecret = this.totpSecret.replace(/\s+/g, '').trim();
     }
 
     let currentTotp = totp ? totp.replace(/\D/g, '').slice(0, 6) : '';
@@ -4136,6 +4175,7 @@ export class AngelBrokerService {
       this.isRealSessionAuthenticated = false;
       this.jwtToken = null;
       this.isRealMoneyActive = false;
+      this.lastAuthErrorCode = 'INVALID_TOTP_CONFIG';
       this.lastAuthError =
         'A valid 6-digit TOTP (or Base32 TOTP Secret) is required for real Angel One SmartAPI login.';
       return { success: false, message: this.lastAuthError };
@@ -4147,7 +4187,7 @@ export class AngelBrokerService {
         clientCode: this.clientCode,
         mpin: this.mpin,
         totp: currentTotp,
-        timeoutMs: 12000,
+        timeoutMs: 15000,
       });
 
       const json = loginRes.json;
@@ -4163,6 +4203,7 @@ export class AngelBrokerService {
         this.isRealMoneyActive = true;
         this.lastLoginTime = nowStr;
         this.lastAuthError = null;
+        this.lastAuthErrorCode = null;
         this.lastSuccessfulApiConnectionAt = Date.now();
         this.markOutboundIpAcceptedByBroker();
         this.pendingApprovalIp = null;
@@ -4215,7 +4256,9 @@ export class AngelBrokerService {
       this.refreshToken = null;
       this.feedToken = null;
       this.isRealMoneyActive = false;
+      const rawErrCode = json?.errorcode ? String(json.errorcode).trim() : `HTTP_${loginRes.status}`;
       const errCode = json?.errorcode ? ` [${json.errorcode}]` : '';
+      this.lastAuthErrorCode = rawErrCode;
       if (loginRes.formattedError) {
         this.lastAuthError = `${loginRes.formattedError}${errCode}`;
       } else {
@@ -4230,7 +4273,7 @@ export class AngelBrokerService {
         operation: 'SMARTAPI_LOGIN',
         endpoint: SMARTAPI_LOGIN_URL,
         activeIp: this.detectedPublicIp,
-        errorCode: json?.errorcode ? String(json.errorcode) : `HTTP_${loginRes.status}`,
+        errorCode: rawErrCode,
         message: this.lastAuthError,
         recoveryAction: loginRes.unregisteredIp
           ? 'HALTED_ORDERS_AWAITING_ADMIN_IP_APPROVAL'
@@ -4242,9 +4285,10 @@ export class AngelBrokerService {
         message: loginRes.formattedError ? this.lastAuthError : `Angel One login rejected: ${this.lastAuthError}`,
         data: {
           httpStatus: loginRes.status,
-          errorCode: json?.errorcode || null,
+          errorCode: rawErrCode,
           unregisteredIp: loginRes.unregisteredIp,
           serverOutboundIp: this.getEffectivePublicIp(),
+          lastLoginAttemptAt: this.lastLoginAttemptAt,
         },
       };
     } catch (err: any) {
@@ -4253,20 +4297,74 @@ export class AngelBrokerService {
       this.jwtToken = null;
       this.isRealMoneyActive = false;
       const loginErrMsg = err?.message || 'Network error while reaching Angel One SmartAPI login.';
-      this.lastAuthError = loginErrMsg;
+      const isTimeout = /timeout|ETIMEDOUT|timed out|abort/i.test(loginErrMsg);
+      this.lastAuthErrorCode = isTimeout ? 'LOGIN_TIMEOUT_15S' : 'LOGIN_NETWORK_ERROR';
+      const errorMessage: string = isTimeout
+        ? `SmartAPI login timed out after 15 seconds (${loginErrMsg}).`
+        : loginErrMsg;
+      this.lastAuthError = errorMessage;
       this.recordApiErrorLog({
         operation: 'SMARTAPI_LOGIN',
         endpoint: SMARTAPI_LOGIN_URL,
         activeIp: this.detectedPublicIp,
-        errorCode: 'LOGIN_NETWORK_ERROR',
-        message: loginErrMsg,
+        errorCode: this.lastAuthErrorCode,
+        message: errorMessage,
         recoveryAction: 'TRIGGER_AUTO_RECOVERY',
       });
       return {
         success: false,
         message: `Angel One SmartAPI connection failed: ${this.lastAuthError}`,
+        data: {
+          errorCode: this.lastAuthErrorCode,
+          lastLoginAttemptAt: this.lastLoginAttemptAt,
+        },
       };
     }
+  }
+
+  /**
+   * Fresh manual SmartAPI session handshake strictly bounded to 15 seconds.
+   * Uses stored trimmed credentials without modifying static IP routing (35.221.206.159).
+   */
+  public async testAndReconnectAdminSession(): Promise<{
+    success: boolean;
+    message: string;
+    connectivity: AngelApiConnectivityStatus;
+  }> {
+    this.lastLoginAttemptAt = new Date().toISOString();
+    const cleanApiKey = String(this.apiKey || '').trim();
+    const cleanClientCode = String(this.clientCode || '').trim().toUpperCase();
+    const cleanMpin = String(this.mpin || '').trim();
+    const cleanTotpSecret = String(this.totpSecret || '').replace(/\s+/g, '').trim();
+
+    if (!cleanApiKey || !cleanClientCode || !cleanMpin || !cleanTotpSecret) {
+      const missing: string[] = [];
+      if (!cleanApiKey) missing.push('API Key');
+      if (!cleanClientCode) missing.push('Client Code');
+      if (!cleanMpin) missing.push('MPIN');
+      if (!cleanTotpSecret) missing.push('TOTP Secret');
+      this.isConnected = false;
+      this.isRealSessionAuthenticated = false;
+      this.lastAuthErrorCode = 'MISSING_CREDENTIALS';
+      this.lastAuthError = `Missing stored Angel One credentials: ${missing.join(', ')}. Use "Connect Angel One" to enter them.`;
+      return {
+        success: false,
+        message: this.lastAuthError,
+        connectivity: this.getConnectivityStatus(),
+      };
+    }
+
+    const res = await this.connect({
+      apiKey: cleanApiKey,
+      clientCode: cleanClientCode,
+      mpin: cleanMpin,
+      totpSecret: cleanTotpSecret,
+    });
+    return {
+      success: res.success,
+      message: res.message,
+      connectivity: this.getConnectivityStatus(),
+    };
   }
 
   /**

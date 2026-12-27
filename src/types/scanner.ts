@@ -345,6 +345,9 @@ export interface AngelApiConnectivityStatus {
   natGatewayDetail: string;
   lastIpVerificationAt: string | null;
   lastSuccessfulIpVerificationAt: string | null;
+  lastAuthError?: string | null;
+  lastAuthErrorCode?: string | null;
+  lastLoginAttemptAt?: string | null;
   lastOrderApiResponse: {
     received: boolean;
     status: boolean | null;

@@ -167,6 +167,9 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const savedToastTimerRef = useRef<number | null>(null);
 
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
+  const [optimisticMasterAuto, setOptimisticMasterAuto] = useState<boolean | null>(null);
+  const [armedNotice, setArmedNotice] = useState<string | null>(null);
+  const masterAutoLockUntilRef = useRef<number>(0);
   const subInFlightRef = useRef(false);
   const foInFlightRef = useRef(false);
   const lastValidSubDataRef = useRef<AdminDashboardData | null>(null);
@@ -375,7 +378,18 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
         return;
       }
       lastValidFoOverviewRef.current = overview;
-      setFoOverview(overview);
+      setFoOverview((prev) => {
+        if (prev && Date.now() < masterAutoLockUntilRef.current) {
+          return {
+            ...overview,
+            config: {
+              ...overview.config,
+              isAutoEnabled: prev.config.isAutoEnabled,
+            },
+          };
+        }
+        return overview;
+      });
     } catch {
       if (lastValidFoOverviewRef.current) {
         setSyncWarning(
@@ -491,6 +505,10 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const handleHeaderMasterAutoToggle = async (nextEnabled: boolean) => {
     if (controlBusy === 'master-auto') return;
     setControlBusy('master-auto');
+    setOptimisticMasterAuto(nextEnabled);
+    masterAutoLockUntilRef.current = Date.now() + 4000;
+    setArmedNotice(null);
+    setBanner(null);
     try {
       const res = await authFetch('/api/admin/fo/config', {
         method: 'POST',
@@ -499,15 +517,48 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
       });
       const json = await safeJsonResponse(res);
       if (!res.ok || !json?.success) {
-        throw new Error(json?.error || 'Unable to update Master Auto-Trading state.');
+        const msg = json?.error || json?.message || res.statusText || 'Request rejected';
+        throw new Error(`HTTP ${res.status}: ${msg}`);
       }
-      if (json.overview) {
-        setFoOverview(json.overview);
+      const nextOverview: AdminFOMonitorOverview | undefined = json.overview;
+      if (nextOverview) {
+        lastValidFoOverviewRef.current = nextOverview;
+        setFoOverview(nextOverview);
       } else {
-        void loadFoOverview(true);
+        setFoOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: {
+                  ...prev.config,
+                  isAutoEnabled: nextEnabled,
+                },
+              }
+            : prev
+        );
       }
-      showSavedToast(nextEnabled ? 'Saved! Auto-Trading ON' : 'Saved! Auto-Trading OFF');
+      masterAutoLockUntilRef.current = Date.now() + 4000;
+      setOptimisticMasterAuto(null);
+
+      const smartApiConnected =
+        nextOverview?.angelConnectivityStatus?.apiConnectionStatus === 'CONNECTED' ||
+        (!nextOverview &&
+          (foOverview?.angelConnectivityStatus?.apiConnectionStatus === 'CONNECTED' ||
+            Boolean(foOverview?.apiHealth?.brokerConnected)));
+
+      if (nextEnabled && !smartApiConnected) {
+        setArmedNotice(
+          'Master Auto-Trading is ON (Armed). Orders will stay blocked until Angel One SmartAPI connects.'
+        );
+        showSavedToast('Saved! Auto-Trading ON (Armed)');
+      } else {
+        setArmedNotice(null);
+        showSavedToast(nextEnabled ? 'Saved! Auto-Trading ON' : 'Saved! Auto-Trading OFF');
+      }
     } catch (err: any) {
+      masterAutoLockUntilRef.current = 0;
+      setOptimisticMasterAuto(null);
+      setArmedNotice(null);
       notify('error', err?.message || 'Unable to update Master Auto-Trading.');
     } finally {
       setControlBusy(null);
@@ -562,7 +613,10 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   }, [subData]);
 
   const cfg = foOverview?.config;
-  const masterAutoOn = Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive);
+  const masterAutoOn =
+    optimisticMasterAuto !== null
+      ? optimisticMasterAuto
+      : Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive);
   const todayTotalPnl = Number(foOverview?.aggregate?.totalNetPnl ?? 0);
   const activePositionsCount = Number(
     foOverview?.aggregate?.openPositionsTotal ?? scannerState?.algoEngine?.activePositions?.length ?? 0
@@ -779,7 +833,10 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             {/* Right: Master Auto-Trading Toggle + Emergency Square-Off All + Refresh */}
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <div className="px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-[#1E293B] flex items-center gap-2.5">
-                <span className="text-[11px] font-semibold text-slate-200 whitespace-nowrap">
+                <span className="text-[11px] font-semibold text-slate-200 whitespace-nowrap inline-flex items-center gap-1.5">
+                  {controlBusy === 'master-auto' && (
+                    <RefreshCw size={12} strokeWidth={PB_ICON_STROKE} className="animate-spin text-emerald-400" />
+                  )}
                   Master Auto-Trading
                 </span>
                 <ToggleSwitch
@@ -841,6 +898,26 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
           )}
           <InlineBanner banner={banner} onDismiss={() => setBanner(null)} />
 
+          {armedNotice && (
+            <div
+              role="status"
+              className="rounded-xl px-4 py-3 bg-amber-500/12 border border-amber-500/40 text-amber-200 flex items-start justify-between gap-3 text-xs pb-fade-in"
+            >
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert size={15} strokeWidth={PB_ICON_STROKE} className="text-amber-400 shrink-0 mt-0.5" />
+                <span>{armedNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setArmedNotice(null)}
+                aria-label="Dismiss notice"
+                className="text-amber-300 hover:text-white p-0.5 cursor-pointer shrink-0"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           {/* Emergency Stop Active Banner */}
           {cfg?.emergencyStopActive && (
             <div className="rounded-xl px-4 py-3 bg-rose-500/10 border border-rose-500/35 text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs pb-fade-in">
@@ -870,6 +947,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                   role="ADMIN"
                   scannerState={scannerState}
                   foOverview={foOverview}
+                  masterAutoOnOverride={masterAutoOn}
                 />
               </ErrorBoundary>
               <ErrorBoundary compact sectionTitle="Broker-Side Stop-Loss Guard">
@@ -923,6 +1001,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                       role="ADMIN"
                       scannerState={scannerState}
                       foOverview={foOverview}
+                      masterAutoOnOverride={masterAutoOn}
                     />
                   </ErrorBoundary>
                   <ErrorBoundary compact sectionTitle="Broker-Side Stop-Loss Guard">

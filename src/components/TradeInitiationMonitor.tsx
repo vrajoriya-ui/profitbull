@@ -66,6 +66,7 @@ export interface TradeInitiationMonitorProps {
   subscriberLockReason?: string | null;
   subscriberFailClosedReason?: string | null;
   subscriberStaticIp?: string | null;
+  masterAutoOnOverride?: boolean;
 }
 
 const MILESTONES: ReadonlyArray<{
@@ -274,6 +275,7 @@ export const TradeInitiationMonitor: React.FC<TradeInitiationMonitorProps> = ({
   subscriberLockReason = null,
   subscriberFailClosedReason = null,
   subscriberStaticIp = null,
+  masterAutoOnOverride,
 }) => {
   const [selectedSubscriberId, setSelectedSubscriberId] = useState<string>('ALL');
   const [webhookLogs, setWebhookLogs] = useState<RealtimeWebhookLogDoc[]>([]);
@@ -316,7 +318,9 @@ export const TradeInitiationMonitor: React.FC<TradeInitiationMonitorProps> = ({
   // Read-only system status pills
   const masterAutoOn =
     role === 'ADMIN'
-      ? Boolean(foOverview?.config?.isAutoEnabled) && !foOverview?.config?.emergencyStopActive
+      ? masterAutoOnOverride !== undefined
+        ? Boolean(masterAutoOnOverride)
+        : Boolean(foOverview?.config?.isAutoEnabled) && !foOverview?.config?.emergencyStopActive
       : Boolean(subscriberMasterAutoOn) && !subscriberEmergencyStop;
 
   const emergencyStopActive =

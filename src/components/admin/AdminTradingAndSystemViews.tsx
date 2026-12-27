@@ -199,6 +199,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [totpSecretInput, setTotpSecretInput] = useState('');
   const [connectingBroker, setConnectingBroker] = useState(false);
+  const [testingSmartApi, setTestingSmartApi] = useState(false);
   const [showConnectForm, setShowConnectForm] = useState(false);
 
   // (Reports & standalone alerts moved out to keep Settings & navigation lean)
@@ -507,6 +508,50 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       onNotify('error', err?.message || 'Static IP check failed.');
     } finally {
       setVerifyingIp(false);
+    }
+  };
+
+  const handleTestReconnectSmartApi = async () => {
+    if (testingSmartApi) return;
+    setTestingSmartApi(true);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 18000);
+    try {
+      const res = await authFetch('/api/admin/angel/test-reconnect', {
+        method: 'POST',
+        signal: controller.signal,
+      });
+      const json = await safeJsonResponse(res);
+      if (json?.overview) {
+        onFoOverviewUpdated(json.overview);
+      }
+      if (!res.ok || !json?.success) {
+        const errCode = json?.connectivity?.lastAuthErrorCode;
+        const errMsg =
+          json?.connectivity?.lastAuthError ||
+          json?.message ||
+          json?.error ||
+          `HTTP ${res.status}: SmartAPI handshake failed.`;
+        onNotify('error', errCode ? `[${errCode}] ${errMsg}` : errMsg);
+        return;
+      }
+      onNotify('success', json.message || 'Angel One SmartAPI connected.');
+    } catch (err: any) {
+      if (timedOut) {
+        onNotify(
+          'error',
+          '[LOGIN_TIMEOUT] Angel One SmartAPI handshake timed out after 18s. Please check credentials and static IP routing.'
+        );
+      } else {
+        onNotify('error', err?.message || 'Unable to reach SmartAPI reconnect endpoint.');
+      }
+    } finally {
+      window.clearTimeout(timer);
+      setTestingSmartApi(false);
     }
   };
 
@@ -1715,25 +1760,71 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
         {renderSettingsSubTabs()}
         {/* Core Status Summary Row */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>Angel One SmartAPI</span>
-              <IconBadge
-                icon={isConnected ? Link2 : WifiOff}
-                tone={isConnected ? 'green' : 'red'}
-                size="xs"
-              />
+          <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Angel One SmartAPI</span>
+                <IconBadge
+                  icon={isConnected ? Link2 : WifiOff}
+                  tone={isConnected ? 'green' : 'red'}
+                  size="xs"
+                />
+              </div>
+              <div
+                className={`mt-2 text-base font-bold flex items-center gap-1.5 ${
+                  isConnected ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                <span>{isConnected ? 'Connected' : 'Disconnected'}</span>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 mt-1">
+                Client: {conn?.brokerClientCode || 'Not linked'}
+              </div>
+              {conn?.lastLoginAttemptAt && (
+                <div className="text-[10px] font-mono tabular-nums text-slate-500 mt-1">
+                  Last attempt:{' '}
+                  {(() => {
+                    const d = new Date(conn.lastLoginAttemptAt);
+                    if (Number.isNaN(d.getTime())) return conn.lastLoginAttemptAt;
+                    return (
+                      d.toLocaleString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                        day: '2-digit',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                        hour12: false,
+                      }) + ' IST'
+                    );
+                  })()}
+                </div>
+              )}
+              {!isConnected && (conn?.lastAuthErrorCode || conn?.lastAuthError) && (
+                <div className="mt-2 rounded-lg bg-rose-500/10 border border-rose-500/30 px-2.5 py-1.5 text-[10px] text-rose-200 leading-snug break-words">
+                  {conn?.lastAuthErrorCode && (
+                    <span className="font-mono font-bold text-rose-300 mr-1">
+                      [{conn.lastAuthErrorCode}]
+                    </span>
+                  )}
+                  <span>{conn?.lastAuthError || 'Authentication failed.'}</span>
+                </div>
+              )}
             </div>
-            <div
-              className={`mt-2 text-base font-bold flex items-center gap-1.5 ${
-                isConnected ? 'text-emerald-400' : 'text-rose-400'
-              }`}
+            <button
+              type="button"
+              disabled={testingSmartApi}
+              onClick={() => void handleTestReconnectSmartApi()}
+              className="mt-3 w-full min-h-[32px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-100 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
             >
-              <span>{isConnected ? 'Connected' : 'Disconnected'}</span>
-            </div>
-            <div className="text-[11px] font-mono text-slate-400 mt-1">
-              Client: {conn?.brokerClientCode || 'Not linked'}
-            </div>
+              <RefreshCw
+                size={12}
+                className={testingSmartApi ? 'animate-spin text-emerald-400' : 'text-emerald-400'}
+              />
+              <span>
+                {testingSmartApi ? 'Reconnecting...' : 'Test & Reconnect SmartAPI'}
+              </span>
+            </button>
           </div>
 
           <div className="bg-[#0B1221] border border-slate-800/90 rounded-xl p-4">

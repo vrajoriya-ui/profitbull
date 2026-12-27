@@ -21,6 +21,7 @@ import type {
 export const APP_CONFIG_COLLECTION = 'app_config';
 export const GLOBAL_ADMIN_SETTINGS_DOC_ID = 'global_admin_settings';
 export const ADMIN_CONSOLE_STATE_DOC_ID = 'admin_console_state';
+export const TRADING_STATE_DOC_ID = 'trading_state';
 export const SUBSCRIBERS_COLLECTION = 'subscribers';
 export const SUBSCRIBER_EXECUTION_STATE_COLLECTION = 'subscriber_execution_state';
 export const SUBSCRIBER_EXECUTION_STATUS_COLLECTION = 'subscriber_execution_status';
@@ -979,5 +980,61 @@ export async function upsertSubscriberExecutionStateInFirestore(
       .catch(() => {});
   } catch (err) {
     throw classifyFirestoreError(err, 'write', path);
+  }
+}
+
+export interface PersistentTradingStateDoc {
+  masterAutoTrading: boolean;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+/**
+ * Persists Master Auto-Trading state to `app_config/trading_state`.
+ * Always awaited by the API handler before returning HTTP 200.
+ */
+export async function writeTradingStateToFirestore(params: {
+  masterAutoTrading: boolean;
+  updatedBy: string;
+}): Promise<PersistentTradingStateDoc> {
+  const path = `${APP_CONFIG_COLLECTION}/${TRADING_STATE_DOC_ID}`;
+  const updatedAt = new Date().toISOString();
+  const updatedBy = String(params.updatedBy || 'admin').trim().slice(0, 160);
+  const masterAutoTrading = Boolean(params.masterAutoTrading);
+  try {
+    const db = getAdminFirestore();
+    await db
+      .collection(APP_CONFIG_COLLECTION)
+      .doc(TRADING_STATE_DOC_ID)
+      .set(
+        {
+          masterAutoTrading,
+          updatedAt,
+          updatedBy,
+          firestoreUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    return { masterAutoTrading, updatedAt, updatedBy };
+  } catch (err) {
+    throw classifyFirestoreError(err, 'write', path);
+  }
+}
+
+export async function readTradingStateFromFirestore(): Promise<PersistentTradingStateDoc | null> {
+  const path = `${APP_CONFIG_COLLECTION}/${TRADING_STATE_DOC_ID}`;
+  try {
+    const db = getAdminFirestore();
+    const snap = await db.collection(APP_CONFIG_COLLECTION).doc(TRADING_STATE_DOC_ID).get();
+    if (!snap.exists) return null;
+    const data = (snap.data() || {}) as Record<string, any>;
+    if (typeof data.masterAutoTrading !== 'boolean') return null;
+    return {
+      masterAutoTrading: data.masterAutoTrading,
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
+      updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : 'system',
+    };
+  } catch (err) {
+    throw classifyFirestoreError(err, 'read', path);
   }
 }

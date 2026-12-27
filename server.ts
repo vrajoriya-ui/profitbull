@@ -39,7 +39,9 @@ import {
   FirestorePersistenceError,
   mergeAdminConsoleStateInFirestore,
   readAdminConsoleStateFromFirestore,
+  readTradingStateFromFirestore,
   writeGlobalAdminSettingsToFirestore,
+  writeTradingStateToFirestore,
 } from './server/firebaseAdminFirestore.ts';
 import { gcpStaticIpService } from './server/gcpStaticIpService.ts';
 import { androidReleaseService } from './server/androidReleaseService.ts';
@@ -5041,8 +5043,15 @@ async function startServer() {
         admin.email,
         typeof sanitizedBody.subscriberId === 'string' ? sanitizedBody.subscriberId : undefined
       );
+      let tradingState: { masterAutoTrading: boolean; updatedAt: string; updatedBy: string } | null = null;
       if (!sanitizedBody.subscriberId) {
         algoEngine.setAlgoEnabled(Boolean(config.isAutoEnabled && !config.emergencyStopActive));
+        // Always persist dedicated app_config/trading_state BEFORE returning HTTP 200.
+        // Never block arming ON when SmartAPI is disconnected or markets are closed.
+        tradingState = await writeTradingStateToFirestore({
+          masterAutoTrading: Boolean(config.isAutoEnabled),
+          updatedBy: admin.email || 'admin',
+        });
         await systemTradingConfigService.saveAndApplyAllPersistent(
           {
             auto_trading_enabled: Boolean(config.isAutoEnabled),
@@ -5090,10 +5099,12 @@ async function startServer() {
       });
       const state = marketEngine.refreshMarketData(false);
       const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
         config,
         overview,
+        tradingState,
       });
     } catch (err: any) {
       const statusCode = err instanceof FirestorePersistenceError ? err.statusCode : 400;
@@ -6224,6 +6235,65 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Failed to run SmartAPI auto-recovery.',
+      });
+    }
+  });
+
+  // Manual "Test & Reconnect SmartAPI" action with strict 15-second hard timeout
+  app.post('/api/admin/angel/test-reconnect', requireAdmin, async (req, res) => {
+    try {
+      const admin = (req as any).authSession;
+      const result = await Promise.race([
+        angelBrokerService.testAndReconnectAdminSession(),
+        new Promise<{
+          success: boolean;
+          message: string;
+          connectivity: ReturnType<typeof angelBrokerService.getConnectivityStatus>;
+        }>((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                success: false,
+                message: 'Angel One SmartAPI login handshake timed out after 15 seconds.',
+                connectivity: {
+                  ...angelBrokerService.getConnectivityStatus(),
+                  apiConnectionStatus: 'DISCONNECTED',
+                  lastAuthErrorCode: 'LOGIN_TIMEOUT_15S',
+                  lastAuthError: 'Angel One SmartAPI login handshake timed out after 15 seconds.',
+                  lastLoginAttemptAt: new Date().toISOString(),
+                },
+              }),
+            15000
+          )
+        ),
+      ]);
+      subscriptionService.logAudit({
+        actorEmail: admin?.email || 'admin',
+        actorRole: 'ADMIN',
+        action: 'ANGEL_SMARTAPI_TEST_RECONNECT',
+        entityType: 'Angel_Connectivity',
+        entityId: result.connectivity.brokerClientCode || 'admin',
+        details: {
+          success: result.success,
+          errorCode: result.connectivity.lastAuthErrorCode || null,
+          message: result.message,
+        },
+        ipAddress: req.ip,
+      });
+      const state = marketEngine.refreshMarketData(false);
+      const overview = foTradingEngine.getAdminMonitorOverview(state);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: result.success,
+        message: result.message,
+        connectivity: result.connectivity,
+        overview,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'SmartAPI test & reconnect failed.',
+        connectivity: angelBrokerService.getConnectivityStatus(),
       });
     }
   });
@@ -8422,6 +8492,25 @@ async function startServer() {
     console.error('[Boot] Firestore app_config startup hydration failed (FAIL-CLOSED active):', errMsg);
     systemTradingConfigService.markPersistentConfigFailed(errMsg);
     systemTradingConfigService.bootstrapAndSyncAllEngines('system-boot');
+  }
+
+  try {
+    const persistedTradingState = await readTradingStateFromFirestore();
+    if (persistedTradingState) {
+      foTradingEngine.updateStrategyConfig(
+        { isAutoEnabled: persistedTradingState.masterAutoTrading },
+        persistedTradingState.updatedBy || 'firestore-boot'
+      );
+      const cfgNow = foTradingEngine.getStrategyConfig();
+      algoEngine.setAlgoEnabled(
+        Boolean(persistedTradingState.masterAutoTrading && !cfgNow.emergencyStopActive)
+      );
+      console.log(
+        `[Boot] Hydrated app_config/trading_state (masterAutoTrading=${persistedTradingState.masterAutoTrading}).`
+      );
+    }
+  } catch (err: any) {
+    console.warn('[Boot] Firestore trading_state hydration skipped:', err?.message || err);
   }
 
   try {
