@@ -5045,16 +5045,17 @@ async function startServer() {
       );
       let tradingState: { masterAutoTrading: boolean; updatedAt: string; updatedBy: string } | null = null;
       if (!sanitizedBody.subscriberId) {
-        algoEngine.setAlgoEnabled(Boolean(config.isAutoEnabled && !config.emergencyStopActive));
-        // Always persist dedicated app_config/trading_state BEFORE returning HTTP 200.
+        const masterAutoFlag =
+          typeof sanitizedBody.isAutoEnabled === 'boolean'
+            ? Boolean(sanitizedBody.isAutoEnabled)
+            : Boolean(config.isAutoEnabled);
+        algoEngine.setAlgoEnabled(Boolean(masterAutoFlag && !config.emergencyStopActive));
+        // Single source of truth: persist app_config/global_admin_settings.auto_trading_enabled
+        // and keep mirrored app_config/trading_state.masterAutoTrading in lockstep BEFORE returning HTTP 200.
         // Never block arming ON when SmartAPI is disconnected or markets are closed.
-        tradingState = await writeTradingStateToFirestore({
-          masterAutoTrading: Boolean(config.isAutoEnabled),
-          updatedBy: admin.email || 'admin',
-        });
         await systemTradingConfigService.saveAndApplyAllPersistent(
           {
-            auto_trading_enabled: Boolean(config.isAutoEnabled),
+            auto_trading_enabled: masterAutoFlag,
             scanner_enabled: Boolean(config.scannerEnabled),
             trailing_sl_enabled: Boolean(config.trailingSlEnabled),
             min_risk_reward_ratio: Math.max(2.0, Number(config.riskRewardRatio || 2.0)),
@@ -5068,9 +5069,13 @@ async function startServer() {
           },
           admin.email
         );
+        tradingState = await writeTradingStateToFirestore({
+          masterAutoTrading: masterAutoFlag,
+          updatedBy: admin.email || 'admin',
+        });
         subscriptionService
           .syncAllSubscriberExecutionStatesToFirestore({
-            globalAutoTradingEnabled: Boolean(config.isAutoEnabled && !config.emergencyStopActive),
+            globalAutoTradingEnabled: Boolean(masterAutoFlag && !config.emergencyStopActive),
             executionMode: tradingModeService.getMode(),
             actorEmail: admin.email,
           })
@@ -7611,7 +7616,20 @@ async function startServer() {
         ipAddress: req.ip,
       });
 
+      // Mirror dedicated app_config/trading_state to stay identical to app_config/global_admin_settings.auto_trading_enabled
+      await writeTradingStateToFirestore({
+        masterAutoTrading: Boolean(updatedConfig.auto_trading_enabled),
+        updatedBy: admin.email || 'admin',
+      }).catch((syncErr: any) => {
+        console.warn(
+          '[SystemConfig] Mirrored app_config/trading_state sync skipped:',
+          syncErr?.message || syncErr
+        );
+      });
+
       const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
+      const freshMarketState = marketEngine.refreshMarketData(false);
+      const freshOverview = foTradingEngine.getAdminMonitorOverview(freshMarketState);
       subscriptionService
         .syncAllSubscriberExecutionStatesToFirestore({
           globalAutoTradingEnabled: Boolean(updatedConfig.auto_trading_enabled),
@@ -7623,6 +7641,7 @@ async function startServer() {
       res.json({
         success: true,
         config: updatedConfig,
+        overview: freshOverview,
         globalTradingModeStatus,
         configReadiness: systemTradingConfigService.getConfigReadiness(),
         message: 'All settings saved to Firestore and applied across Paper & Live engines.',
@@ -8425,8 +8444,10 @@ async function startServer() {
   // Always hydrate persistent Admin Settings (`app_config`) & Subscribers (`subscribers`)
   // directly from Google Cloud Firestore BEFORE starting HTTP listener & trading engines
   drawdownTradeSettingsService.ensureSchema();
+  let hydratedGlobalAutoTrading: boolean | null = null;
   try {
     const bootCloud = await systemTradingConfigService.bootstrapAndSyncAllEnginesAsync('system-boot');
+    hydratedGlobalAutoTrading = Boolean(bootCloud.config.auto_trading_enabled);
     tradingModeService.applyPersistedModeFromFirestore({
       tradingMode: bootCloud.globalTradingMode,
       ...(bootCloud.adminConsoleState?.tradingMode || {}),
@@ -8513,7 +8534,23 @@ async function startServer() {
 
   try {
     const persistedTradingState = await readTradingStateFromFirestore();
-    if (persistedTradingState) {
+    if (hydratedGlobalAutoTrading !== null) {
+      // Single source of truth: app_config/global_admin_settings.auto_trading_enabled wins on boot.
+      // Reconcile mirrored app_config/trading_state if it drifted from global_admin_settings.
+      if (
+        !persistedTradingState ||
+        persistedTradingState.masterAutoTrading !== hydratedGlobalAutoTrading
+      ) {
+        await writeTradingStateToFirestore({
+          masterAutoTrading: hydratedGlobalAutoTrading,
+          updatedBy: 'boot-reconcile',
+        }).catch(() => {});
+        console.log(
+          `[Boot] Reconciled app_config/trading_state -> masterAutoTrading=${hydratedGlobalAutoTrading} (from app_config/global_admin_settings.auto_trading_enabled).`
+        );
+      }
+    } else if (persistedTradingState) {
+      // Fallback only if app_config/global_admin_settings could not be hydrated
       foTradingEngine.updateStrategyConfig(
         { isAutoEnabled: persistedTradingState.masterAutoTrading },
         persistedTradingState.updatedBy || 'firestore-boot'
@@ -8523,11 +8560,11 @@ async function startServer() {
         Boolean(persistedTradingState.masterAutoTrading && !cfgNow.emergencyStopActive)
       );
       console.log(
-        `[Boot] Hydrated app_config/trading_state (masterAutoTrading=${persistedTradingState.masterAutoTrading}).`
+        `[Boot] Fallback hydrated app_config/trading_state (masterAutoTrading=${persistedTradingState.masterAutoTrading}).`
       );
     }
   } catch (err: any) {
-    console.warn('[Boot] Firestore trading_state hydration skipped:', err?.message || err);
+    console.warn('[Boot] Firestore trading_state reconciliation skipped:', err?.message || err);
   }
 
   try {

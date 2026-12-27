@@ -2258,6 +2258,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
         forcingLogoutSubscribers={busyActionId === 'logout-all'}
         onNotify={onNotify}
         onConfirm={onConfirm}
+        onFoOverviewUpdated={onFoOverviewUpdated}
         onSaved={() => {
           onRefreshAll(true);
         }}

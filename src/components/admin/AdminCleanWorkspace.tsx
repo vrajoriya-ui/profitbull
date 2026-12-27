@@ -36,6 +36,7 @@ import {
   subscribeAdminEvents,
   subscribeNetworkProfile,
 } from '../../utils/authClient';
+import { subscribeGlobalAutoTradingState } from '../../services/firebaseConfigService';
 import { alertSoundManager } from '../../utils/audioAlert';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { OfflineIndicator } from '../OfflineIndicator';
@@ -168,6 +169,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
   const [networkProfile, setNetworkProfile] = useState<NetworkProfile>(() => getNetworkProfile());
   const [optimisticMasterAuto, setOptimisticMasterAuto] = useState<boolean | null>(null);
+  const [globalAutoTradingFlag, setGlobalAutoTradingFlag] = useState<boolean | null>(null);
   const [armedNotice, setArmedNotice] = useState<string | null>(null);
   const masterAutoLockUntilRef = useRef<number>(0);
   const subInFlightRef = useRef(false);
@@ -215,6 +217,42 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
   useEffect(() => {
     return subscribeNetworkProfile((next) => setNetworkProfile(next));
+  }, []);
+
+  // Single source of truth: listen to app_config/global_admin_settings.auto_trading_enabled
+  useEffect(() => {
+    const unsubscribe = subscribeGlobalAutoTradingState((snap) => {
+      if (!snap) return;
+      if (!snap.autoTradingEnabled && !snap.isExplicitlyFalse) return;
+      if (Date.now() < masterAutoLockUntilRef.current) return;
+      setGlobalAutoTradingFlag(snap.autoTradingEnabled);
+    });
+
+    const onMasterAutoEvent = (evt: Event) => {
+      const custom = evt as CustomEvent<{ enabled?: boolean }>;
+      if (typeof custom.detail?.enabled !== 'boolean') return;
+      const enabled = custom.detail.enabled;
+      masterAutoLockUntilRef.current = Date.now() + 2500;
+      setOptimisticMasterAuto(null);
+      setGlobalAutoTradingFlag(enabled);
+      setFoOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              config: {
+                ...prev.config,
+                isAutoEnabled: enabled,
+              },
+            }
+          : prev
+      );
+    };
+    window.addEventListener('profitbull:master-auto-updated', onMasterAutoEvent);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('profitbull:master-auto-updated', onMasterAutoEvent);
+    };
   }, []);
 
   const showSavedToast = useCallback((text = 'Saved!') => {
@@ -504,6 +542,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
 
   const handleHeaderMasterAutoToggle = async (nextEnabled: boolean) => {
     if (controlBusy === 'master-auto') return;
+    const prevGlobalFlag = globalAutoTradingFlag;
     setControlBusy('master-auto');
     setOptimisticMasterAuto(nextEnabled);
     masterAutoLockUntilRef.current = Date.now() + 4000;
@@ -537,8 +576,14 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             : prev
         );
       }
+      setGlobalAutoTradingFlag(nextEnabled);
       masterAutoLockUntilRef.current = Date.now() + 4000;
       setOptimisticMasterAuto(null);
+      window.dispatchEvent(
+        new CustomEvent('profitbull:master-auto-updated', {
+          detail: { enabled: nextEnabled },
+        })
+      );
 
       const smartApiConnected =
         nextOverview?.angelConnectivityStatus?.apiConnectionStatus === 'CONNECTED' ||
@@ -558,6 +603,7 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
     } catch (err: any) {
       masterAutoLockUntilRef.current = 0;
       setOptimisticMasterAuto(null);
+      setGlobalAutoTradingFlag(prevGlobalFlag);
       setArmedNotice(null);
       notify('error', err?.message || 'Unable to update Master Auto-Trading.');
     } finally {
@@ -581,6 +627,13 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
             throw new Error(json?.error || 'Emergency square-off failed.');
           }
           if (json.overview) setFoOverview(json.overview);
+          setGlobalAutoTradingFlag(false);
+          masterAutoLockUntilRef.current = Date.now() + 4000;
+          window.dispatchEvent(
+            new CustomEvent('profitbull:master-auto-updated', {
+              detail: { enabled: false },
+            })
+          );
           notify(
             'success',
             `Emergency Square-Off complete. Closed ${Number(json?.result?.closedPositionsCount ?? 0)} position(s), cancelled ${Number(json?.result?.cancelledPendingCount ?? 0)} pending order(s).`
@@ -616,6 +669,8 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
   const masterAutoOn =
     optimisticMasterAuto !== null
       ? optimisticMasterAuto
+      : globalAutoTradingFlag !== null
+      ? globalAutoTradingFlag && !cfg?.emergencyStopActive
       : Boolean(cfg?.isAutoEnabled && !cfg?.emergencyStopActive);
   const todayTotalPnl = Number(foOverview?.aggregate?.totalNetPnl ?? 0);
   const activePositionsCount = Number(
@@ -1131,6 +1186,10 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
               setNotificationsEnabled={setNotificationsEnabled}
               onNotify={notify}
               onConfirm={openConfirm}
+              onFoOverviewUpdated={(next) => {
+                lastValidFoOverviewRef.current = next;
+                setFoOverview(next);
+              }}
               onSaved={() => {
                 refreshAll(true);
               }}

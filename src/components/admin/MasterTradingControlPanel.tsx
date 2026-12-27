@@ -56,6 +56,7 @@ import {
   signInFirebaseAdminWithGoogle,
   subscribeFirebaseAdminAuth,
   subscribeGlobalAdminSettingsRuleSets,
+  subscribeGlobalAutoTradingState,
 } from '../../services/firebaseConfigService';
 import { TradingModeBadge } from '../TradingModeBadge';
 import {
@@ -97,6 +98,7 @@ interface MasterTradingControlPanelProps {
   forcingLogoutSubscribers?: boolean;
   onNotify?: (type: 'success' | 'error', text: string) => void;
   onConfirm?: (dialog: ConfirmDialogState) => void;
+  onFoOverviewUpdated?: (next: AdminFOMonitorOverview) => void;
   onSaved?: (config: SystemTradingConfig) => void;
 }
 
@@ -227,6 +229,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   forcingLogoutSubscribers = false,
   onNotify,
   onConfirm,
+  onFoOverviewUpdated,
   onSaved,
 }) => {
   const [activeTab, setActiveTab] = useState<MasterControlTab>(initialTab);
@@ -304,6 +307,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
   const pendingTvToggleRef = useRef<{ value: boolean; startedAt: number; failed?: boolean } | null>(
     null
   );
+  const pendingMasterAutoRef = useRef<{ value: boolean; startedAt: number } | null>(null);
 
   useEffect(() => {
     return subscribeFirebaseAdminAuth((user) => {
@@ -713,6 +717,57 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       setDraft((prev) => applyIncomingTv(prev));
     });
     return unsubscribe;
+  }, []);
+
+  const savingRef = useRef(saving);
+  useEffect(() => {
+    savingRef.current = saving;
+  }, [saving]);
+
+  // Single source of truth: real-time Firestore & same-tab sync for master auto_trading_enabled
+  useEffect(() => {
+    const applyAutoFlag = (enabled: boolean) => {
+      setSavedConfig((prev) =>
+        prev && prev.auto_trading_enabled !== enabled
+          ? { ...prev, auto_trading_enabled: enabled }
+          : prev
+      );
+      setDraft((prev) =>
+        prev && prev.auto_trading_enabled !== enabled
+          ? { ...prev, auto_trading_enabled: enabled }
+          : prev
+      );
+    };
+
+    const unsubscribe = subscribeGlobalAutoTradingState((snap) => {
+      if (!snap) return;
+      if (!snap.autoTradingEnabled && !snap.isExplicitlyFalse) return;
+      const pending = pendingMasterAutoRef.current;
+      if (pending) {
+        if (snap.autoTradingEnabled !== pending.value && Date.now() - pending.startedAt < 8000) {
+          return;
+        }
+        if (snap.autoTradingEnabled === pending.value) {
+          pendingMasterAutoRef.current = null;
+        }
+      }
+      if (savingRef.current) return;
+      applyAutoFlag(snap.autoTradingEnabled);
+    });
+
+    const onMasterAutoEvent = (evt: Event) => {
+      const custom = evt as CustomEvent<{ enabled?: boolean }>;
+      if (typeof custom.detail?.enabled !== 'boolean') return;
+      const enabled = custom.detail.enabled;
+      pendingMasterAutoRef.current = { value: enabled, startedAt: Date.now() };
+      applyAutoFlag(enabled);
+    };
+    window.addEventListener('profitbull:master-auto-updated', onMasterAutoEvent);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('profitbull:master-auto-updated', onMasterAutoEvent);
+    };
   }, []);
 
   useEffect(() => {
@@ -1224,7 +1279,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
     }
   };
 
-  const persistConfig = async (configToSave: SystemTradingConfig) => {
+  const persistConfig = async (configToSave: SystemTradingConfig): Promise<boolean> => {
     setSaving(true);
     setLocalError(null);
     setLocalSuccess(null);
@@ -1232,7 +1287,9 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       const tvEnabledToSave = Boolean(
         configToSave.rule_sets?.new_rules_items?.tradingview_jay_ganesh_v3 ?? false
       );
+      const masterAutoToSave = Boolean(configToSave.auto_trading_enabled);
       pendingTvToggleRef.current = { value: tvEnabledToSave, startedAt: Date.now(), failed: false };
+      pendingMasterAutoRef.current = { value: masterAutoToSave, startedAt: Date.now() };
       setTvToggleError(null);
 
       // 1. Write directly to the centralized persistent Firestore document first
@@ -1279,6 +1336,11 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       };
       setSavedConfig(persisted);
       setDraft(persisted);
+      window.dispatchEvent(
+        new CustomEvent('profitbull:master-auto-updated', {
+          detail: { enabled: Boolean(persisted.auto_trading_enabled) },
+        })
+      );
       window.setTimeout(() => {
         if (
           pendingTvToggleRef.current &&
@@ -1310,15 +1372,21 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
       if (json.configReadiness) {
         setConfigReadiness(json.configReadiness);
       }
+      if (json.overview) {
+        onFoOverviewUpdated?.(json.overview);
+      }
       const msg =
         'Settings Console saved to Firestore Cloud Database and synced across all trading engines.';
       setLocalSuccess(msg);
       onNotify?.('success', msg);
       onSaved?.(persisted);
+      return true;
     } catch (err: any) {
+      pendingMasterAutoRef.current = null;
       const msg = formatPersistenceError(err);
       setLocalError(msg);
       onNotify?.('error', msg);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -1332,12 +1400,16 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
 
   const handleInstantMasterAutoToggle = async (nextEnabled: boolean) => {
     if (!draft || saving) return;
+    const prevEnabled = Boolean(savedConfig?.auto_trading_enabled ?? draft.auto_trading_enabled);
     const nextDraft: SystemTradingConfig = {
       ...draft,
       auto_trading_enabled: nextEnabled,
     };
     setDraft(nextDraft);
-    await persistConfig(nextDraft);
+    const ok = await persistConfig(nextDraft);
+    if (!ok) {
+      setDraft((prev) => (prev ? { ...prev, auto_trading_enabled: prevEnabled } : prev));
+    }
   };
 
   const handleResetUnsaved = () => {

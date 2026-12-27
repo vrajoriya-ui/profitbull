@@ -799,10 +799,10 @@ async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
   }
 
   const masterAutoTrading =
-    typeof cfgSource.masterAutoTrading === 'boolean'
-      ? cfgSource.masterAutoTrading
-      : typeof cfgSource.auto_trading_enabled === 'boolean'
+    typeof cfgSource.auto_trading_enabled === 'boolean'
       ? cfgSource.auto_trading_enabled
+      : typeof cfgSource.masterAutoTrading === 'boolean'
+      ? cfgSource.masterAutoTrading
       : false;
 
   const globalTradingMode: 'LIVE' | 'PAPER' =
