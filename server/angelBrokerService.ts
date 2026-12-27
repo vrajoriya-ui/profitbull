@@ -36,6 +36,15 @@ const IPV4_HTTPS_AGENT = new https.Agent({
   family: 4,
 } as https.AgentOptions);
 
+const RETIRED_EAST1_STATIC_IP = '35.221.206.159';
+const MUMBAI_CLOUD_NAT_STATIC_IP = '34.93.207.42';
+
+function isPreviewSandboxProxyActive(): boolean {
+  if (process.env.NODE_USE_ENV_PROXY !== '1') return false;
+  const proxy = String(process.env.HTTPS_PROXY || process.env.https_proxy || '').trim();
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(proxy);
+}
+
 function maskSecretsInText(raw: string, secrets: Array<string | null | undefined>): string {
   let out = String(raw || '');
   for (const s of secrets) {
@@ -1764,7 +1773,14 @@ export class AngelBrokerService {
         this.isValidIpv4(row.primary_ip)
       ) {
         // Priority 2: Explicitly Admin-locked single reserved IPv4 stored in SQLite
-        const adminIp = row.primary_ip.trim();
+        const rawAdminIp = row.primary_ip.trim();
+        const adminIp =
+          rawAdminIp === RETIRED_EAST1_STATIC_IP ? MUMBAI_CLOUD_NAT_STATIC_IP : rawAdminIp;
+        if (rawAdminIp === RETIRED_EAST1_STATIC_IP) {
+          console.log(
+            `[Static IP Migration] Replaced retired asia-east1 IP ${RETIRED_EAST1_STATIC_IP} with Mumbai Cloud NAT IP ${MUMBAI_CLOUD_NAT_STATIC_IP} (SQLite).`
+          );
+        }
         this.persistedPrimaryIp = adminIp;
         this.persistedSecondaryIp = null;
         this.approvedOutboundIps = [adminIp];
@@ -1972,9 +1988,13 @@ export class AngelBrokerService {
       process.env.ANGEL_REGISTERED_STATIC_IP,
       process.env.ANGEL_PUBLIC_IP,
     ];
+    const region = String(process.env.GCP_REGION || process.env.CLOUD_RUN_REGION || '').trim();
     for (const raw of candidates) {
       const trimmed = String(raw || '').trim();
       if (this.isValidIpv4(trimmed)) {
+        if (trimmed === RETIRED_EAST1_STATIC_IP && region === 'asia-south1') {
+          return MUMBAI_CLOUD_NAT_STATIC_IP;
+        }
         return trimmed;
       }
     }
@@ -2214,19 +2234,30 @@ export class AngelBrokerService {
     if (vault.totpSecret) this.totpSecret = vault.totpSecret.trim();
 
     if (vault.verifiedStaticIpv4 && this.isValidIpv4(vault.verifiedStaticIpv4)) {
-      this.persistedPrimaryIp = vault.verifiedStaticIpv4;
-      this.vaultStaticIp = vault.verifiedStaticIpv4;
-      if (!this.approvedOutboundIps.includes(vault.verifiedStaticIpv4)) {
-        this.approvedOutboundIps = [vault.verifiedStaticIpv4, ...this.approvedOutboundIps];
+      const envOverrideIp = this.getEnvReservedStaticIp();
+      const rawVaultIp = vault.verifiedStaticIpv4.trim();
+      const effectiveVaultIp =
+        !envOverrideIp && rawVaultIp === RETIRED_EAST1_STATIC_IP
+          ? MUMBAI_CLOUD_NAT_STATIC_IP
+          : envOverrideIp || rawVaultIp;
+      if (!envOverrideIp && rawVaultIp === RETIRED_EAST1_STATIC_IP) {
+        console.log(
+          `[Static IP Migration] Replaced retired asia-east1 IP ${RETIRED_EAST1_STATIC_IP} with Mumbai Cloud NAT IP ${MUMBAI_CLOUD_NAT_STATIC_IP} (Vault/Firestore).`
+        );
       }
-      if (vault.staticIpVerified) {
+      this.persistedPrimaryIp = effectiveVaultIp;
+      this.vaultStaticIp = effectiveVaultIp;
+      if (!this.approvedOutboundIps.includes(effectiveVaultIp)) {
+        this.approvedOutboundIps = [effectiveVaultIp, ...this.approvedOutboundIps];
+      }
+      if (vault.staticIpVerified && effectiveVaultIp === rawVaultIp) {
         this.vaultStaticIpVerified = true;
         this.vaultStaticIpVerifiedAt = vault.verifiedAt || new Date().toISOString();
         this.staticIpVerificationStatus = 'VERIFIED';
         this.ipCircuitBreakerTripped = false;
         this.ipMismatchErrorDetails = null;
         if (!this.detectedPublicIp) {
-          this.detectedPublicIp = vault.verifiedStaticIpv4;
+          this.detectedPublicIp = effectiveVaultIp;
         }
       }
     }
@@ -3613,8 +3644,13 @@ export class AngelBrokerService {
         );
         (directErr as any).stage = ipv4Stage;
         (directErr as any).code = lastIpv4Err?.cause?.code || lastIpv4Err?.code;
-        console.error(
-          `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${(directErr as any).code || 'NONE'} detail=${ipv4Reason}`
+        const errCode = String((directErr as any).code || 'NONE').toUpperCase();
+        const isSandboxProxyTunnel =
+          isPreviewSandboxProxyActive() &&
+          (errCode === 'ERR_PROXY_TUNNEL' || ipv4Stage === 'PROXY');
+        const logFn = isSandboxProxyTunnel ? console.warn : console.error;
+        logFn(
+          `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} detail=${ipv4Reason}`
         );
         throw directErr;
       }
@@ -3919,13 +3955,15 @@ export class AngelBrokerService {
           cleanMpin,
           cleanTotp,
         ]);
-        console.error(
-          `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
-        );
         const isProxyTunnelErr =
           stage === 'PROXY' ||
           errCode === 'ERR_PROXY_TUNNEL' ||
           /proxy tunnel/i.test(String(err?.message || ''));
+        const logFail =
+          isPreviewSandboxProxyActive() && isProxyTunnelErr ? console.warn : console.error;
+        logFail(
+          `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
+        );
         const isTimeoutErr =
           !isProxyTunnelErr &&
           (stage === 'TIMEOUT' ||
@@ -4641,7 +4679,9 @@ export class AngelBrokerService {
         ? `SmartAPI login timed out after 15s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
         : `SmartAPI login failed [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`;
       this.lastAuthError = errorMessage;
-      console.error(
+      const logConnectErr =
+        isPreviewSandboxProxyActive() && isProxyTunnel ? console.warn : console.error;
+      logConnectErr(
         `[ANGEL_SMARTAPI][CONNECT_ERROR] client=${this.clientCode} stage=${stage} route=${routeLabel} egressIp=${egressIpLabel} code=${this.lastAuthErrorCode} detail=${errorMessage}`
       );
       this.recordApiErrorLog({

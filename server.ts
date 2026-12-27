@@ -94,8 +94,8 @@ const __dirname = path.dirname(__filename);
 async function startServer() {
   const app = express();
   const isProd = process.env.NODE_ENV === 'production';
-  // Dev server must always run on port 3000; production honors PORT env var if provided
-  const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
+  // Dev server must always run on port 3000; production honors PORT env var (default 8080 for Cloud Run)
+  const PORT = isProd ? Number(process.env.PORT) || 8080 : 3000;
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -8486,9 +8486,16 @@ async function startServer() {
       bootCloud.adminConsoleState?.brokerVault?.verifiedStaticIpv4 &&
       !angelBrokerService.getConnectivityStatus().reservedStaticIp
     ) {
+      const rawBootIp = bootCloud.adminConsoleState.brokerVault.verifiedStaticIpv4.trim();
+      const migratedBootIp = rawBootIp === '35.221.206.159' ? '34.93.207.42' : rawBootIp;
+      if (rawBootIp === '35.221.206.159') {
+        console.log(
+          '[Boot] Migrated retired asia-east1 static IP 35.221.206.159 -> 34.93.207.42 (Mumbai asia-south1).'
+        );
+      }
       await angelBrokerService
         .updateRegisteredStaticIps({
-          reservedStaticIp: bootCloud.adminConsoleState.brokerVault.verifiedStaticIpv4,
+          reservedStaticIp: migratedBootIp,
           explicitAdminAuthorization: true,
           actorEmail: 'system-boot',
         })
