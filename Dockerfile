@@ -34,6 +34,7 @@ COPY --from=builder /app/server ./server
 COPY --from=builder /app/src/types ./src/types
 COPY --from=builder /app/src/utils ./src/utils
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json
 
 RUN chown -R profitbull:profitbull /app
 USER profitbull

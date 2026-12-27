@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import {
   FieldValue,
@@ -5,7 +8,6 @@ import {
   Timestamp,
   type Firestore,
 } from 'firebase-admin/firestore';
-import firebaseAppletConfig from '../firebase-applet-config.json';
 import type {
   GlobalTradingMode,
   SystemTradingConfig,
@@ -162,12 +164,61 @@ export interface FirestoreSubscriberExecutionStateDoc {
   updatedAt: string;
 }
 
+interface FirebaseAppletConfigShape {
+  projectId?: string;
+  firestoreDatabaseId?: string;
+}
+
+let cachedAppletConfig: FirebaseAppletConfigShape | null = null;
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfigShape {
+  if (cachedAppletConfig) return cachedAppletConfig;
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(moduleDir, '../firebase-applet-config.json'),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          cachedAppletConfig = parsed as FirebaseAppletConfigShape;
+          return cachedAppletConfig;
+        }
+      }
+    } catch (err: any) {
+      console.warn(
+        `[Firestore Config] Failed to parse ${filePath}, falling back to env vars:`,
+        err?.message || err
+      );
+    }
+  }
+  cachedAppletConfig = {};
+  return cachedAppletConfig;
+}
+
 let cachedAdminApp: App | null = null;
 let cachedAdminDb: Firestore | null = null;
 
 function resolveFirestoreIdentifiers(): { projectId: string; databaseId: string } {
-  const projectId = String(firebaseAppletConfig?.projectId || '').trim();
-  const databaseId = String(firebaseAppletConfig?.firestoreDatabaseId || '').trim();
+  const fileCfg = loadFirebaseAppletConfig();
+  const projectId = String(
+    fileCfg?.projectId ||
+      process.env.FIREBASE_PROJECT_ID ||
+      process.env.GCP_PROJECT_ID ||
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      process.env.GCLOUD_PROJECT ||
+      process.env.VITE_FIREBASE_PROJECT_ID ||
+      ''
+  ).trim();
+  const databaseId = String(
+    fileCfg?.firestoreDatabaseId ||
+      process.env.FIRESTORE_DATABASE_ID ||
+      process.env.FIREBASE_DATABASE_ID ||
+      process.env.VITE_FIREBASE_DATABASE_ID ||
+      ''
+  ).trim();
 
   if (
     !projectId ||
@@ -238,8 +289,17 @@ function classifyFirestoreError(
     lower.includes('unauthenticated');
 
   if (isPermissionDenied) {
+    const fileCfg = loadFirebaseAppletConfig();
+    const projectLabel =
+      String(
+        fileCfg?.projectId ||
+          process.env.FIREBASE_PROJECT_ID ||
+          process.env.GCP_PROJECT_ID ||
+          process.env.GOOGLE_CLOUD_PROJECT ||
+          'unknown'
+      ).trim() || 'unknown';
     return new FirestorePersistenceError(
-      `Firestore ${operation} denied on ${path}. Verify Cloud Run / preview service account has roles/datastore.user on project ${firebaseAppletConfig.projectId}.`,
+      `Firestore ${operation} denied on ${path}. Verify Cloud Run / preview service account has roles/datastore.user on project ${projectLabel}.`,
       {
         statusCode: 503,
         errorCode: 'FIRESTORE_PERMISSION_DENIED',

@@ -3648,10 +3648,15 @@ export class AngelBrokerService {
         const isSandboxProxyTunnel =
           isPreviewSandboxProxyActive() &&
           (errCode === 'ERR_PROXY_TUNNEL' || ipv4Stage === 'PROXY');
-        const logFn = isSandboxProxyTunnel ? console.warn : console.error;
-        logFn(
-          `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} detail=${ipv4Reason}`
-        );
+        if (isSandboxProxyTunnel) {
+          console.log(
+            `[ANGEL_SMARTAPI][PREVIEW_SANDBOX_NOTE] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} (outbound blocked by preview sandbox proxy)`
+          );
+        } else {
+          console.error(
+            `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} detail=${ipv4Reason}`
+          );
+        }
         throw directErr;
       }
       // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
@@ -3877,7 +3882,8 @@ export class AngelBrokerService {
           `[ANGEL_SMARTAPI][EGRESS_IP_CHECK] source=api.ipify.org route=DIRECT_NAT egressIp=${ip} expected=${expectedStaticIp} match=true`
         );
       } else {
-        console.error(
+        const logMismatch = isPreviewSandboxProxyActive() ? console.log : console.error;
+        logMismatch(
           `[ANGEL_SMARTAPI][EGRESS_IP_MISMATCH] source=api.ipify.org route=DIRECT_NAT egressIp=${ip} expected=${expectedStaticIp} match=false`
         );
       }
@@ -3959,11 +3965,15 @@ export class AngelBrokerService {
           stage === 'PROXY' ||
           errCode === 'ERR_PROXY_TUNNEL' ||
           /proxy tunnel/i.test(String(err?.message || ''));
-        const logFail =
-          isPreviewSandboxProxyActive() && isProxyTunnelErr ? console.warn : console.error;
-        logFail(
-          `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
-        );
+        if (isPreviewSandboxProxyActive() && isProxyTunnelErr) {
+          console.log(
+            `[ANGEL_SMARTAPI][PREVIEW_SANDBOX_NOTE] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} elapsedMs=${elapsedMs} code=${errCode} (live SmartAPI requires Mumbai asia-south1 Cloud Run)`
+          );
+        } else {
+          console.error(
+            `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
+          );
+        }
         const isTimeoutErr =
           !isProxyTunnelErr &&
           (stage === 'TIMEOUT' ||
@@ -4679,11 +4689,15 @@ export class AngelBrokerService {
         ? `SmartAPI login timed out after 15s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
         : `SmartAPI login failed [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`;
       this.lastAuthError = errorMessage;
-      const logConnectErr =
-        isPreviewSandboxProxyActive() && isProxyTunnel ? console.warn : console.error;
-      logConnectErr(
-        `[ANGEL_SMARTAPI][CONNECT_ERROR] client=${this.clientCode} stage=${stage} route=${routeLabel} egressIp=${egressIpLabel} code=${this.lastAuthErrorCode} detail=${errorMessage}`
-      );
+      if (isPreviewSandboxProxyActive() && isProxyTunnel) {
+        console.log(
+          `[ANGEL_SMARTAPI][PREVIEW_SANDBOX_NOTE] client=${this.clientCode} route=${routeLabel} egressIp=${egressIpLabel} code=${this.lastAuthErrorCode} (expected in preview sandbox; connects live from asia-south1 Cloud Run)`
+        );
+      } else {
+        console.error(
+          `[ANGEL_SMARTAPI][CONNECT_ERROR] client=${this.clientCode} stage=${stage} route=${routeLabel} egressIp=${egressIpLabel} code=${this.lastAuthErrorCode} detail=${errorMessage}`
+        );
+      }
       this.recordApiErrorLog({
         operation: 'SMARTAPI_LOGIN',
         endpoint: SMARTAPI_LOGIN_URL,
