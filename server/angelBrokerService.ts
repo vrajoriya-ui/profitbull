@@ -7,6 +7,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import tls from 'tls';
+import zlib from 'zlib';
 import axios from 'axios';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import {
@@ -270,10 +271,20 @@ const SCRIP_MASTER_BROWSER_HEADERS: Record<string, string> = {
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   Accept: 'application/json,text/plain,*/*',
   'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
+  'Accept-Encoding': 'gzip, deflate',
   Referer: 'https://www.angelone.in/',
+  Connection: 'keep-alive',
 };
-const SCRIP_MASTER_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const SCRIP_MASTER_BACKOFF_STEPS_MS = [
+  5 * 60 * 1000, // 5 min
+  7.5 * 60 * 1000, // 7.5 min
+  10 * 60 * 1000, // 10 min max
+];
 const SCRIP_MASTER_CACHE_FILE = path.join(os.tmpdir(), 'profitbull_angel_scrip_master_cache.json');
+const SCRIP_MASTER_ALLOWED_HOSTS = new Set([
+  'margincalculator.angelbroking.com',
+  'margincalculator.angelone.in',
+]);
 
 /**
  * Base32 decode for RFC 6238 TOTP generation
@@ -839,6 +850,8 @@ export class AngelBrokerService {
   private scripMasterLoadingPromise: Promise<void> | null = null;
   private scripMasterLastError: string | null = null;
   private scripMasterLastFailedAt: number = 0;
+  private scripMasterFailureCount: number = 0;
+  private scripMasterLastLogAt: number = 0;
   private scripMasterCacheHydrationAttempted: boolean = false;
   // Short read-only cache to respect Angel One's 1 req/sec getOrderBook limit across rapid UI polls
   private orderBookCache: Map<
@@ -4888,6 +4901,14 @@ export class AngelBrokerService {
    * Automatically refreshes once per IST trading date (pre-session), when BFO Sensex contracts are missing,
    * or every 6 hours so weekly Sensex expiries and dynamic lot sizes never go stale.
    */
+  private getScripMasterBackoffMs(): number {
+    const idx = Math.max(
+      0,
+      Math.min(SCRIP_MASTER_BACKOFF_STEPS_MS.length - 1, this.scripMasterFailureCount - 1)
+    );
+    return SCRIP_MASTER_BACKOFF_STEPS_MS[idx];
+  }
+
   private saveScripMasterCacheToDisk(): void {
     try {
       const payload = {
@@ -4901,7 +4922,9 @@ export class AngelBrokerService {
         byTradingSymbolEntries: Array.from(this.nfoByTradingSymbol.entries()),
         nseEqEntries: Array.from(this.nseEqBySymbol.entries()),
       };
-      fs.writeFileSync(SCRIP_MASTER_CACHE_FILE, JSON.stringify(payload), 'utf8');
+      const tmpFile = `${SCRIP_MASTER_CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpFile, SCRIP_MASTER_CACHE_FILE);
     } catch {
       // Cache persistence is best-effort
     }
@@ -4950,6 +4973,106 @@ export class AngelBrokerService {
     }
   }
 
+  /**
+   * Direct IPv4 HTTPS download (DIRECT_NAT, zero proxy) for OpenAPIScripMaster.json.
+   * Uses browser headers, gzip/deflate decoding, explicit IPv4 keep-alive agent, and 35s timeout.
+   */
+  private fetchScripMasterDirectIpv4(
+    urlStr: string,
+    timeoutMs = 35000,
+    redirectsLeft = 3
+  ): Promise<{ status: number; bodyText: string }> {
+    return new Promise((resolve, reject) => {
+      let targetUrl: URL;
+      try {
+        targetUrl = new URL(urlStr);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (
+        targetUrl.protocol !== 'https:' ||
+        !SCRIP_MASTER_ALLOWED_HOSTS.has(targetUrl.hostname.toLowerCase())
+      ) {
+        reject(new Error(`Blocked disallowed Scrip Master host: ${targetUrl.hostname}`));
+        return;
+      }
+
+      let settled = false;
+      const finish = (err?: Error, res?: { status: number; bodyText: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        if (err) reject(err);
+        else resolve(res!);
+      };
+
+      const req = https.get(
+        {
+          protocol: 'https:',
+          hostname: targetUrl.hostname,
+          port: Number(targetUrl.port || 443),
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          agent: IPV4_HTTPS_AGENT,
+          family: 4,
+          servername: targetUrl.hostname,
+          headers: {
+            Host: targetUrl.host,
+            ...SCRIP_MASTER_BROWSER_HEADERS,
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const status = Number(res.statusCode || 0);
+          const location = res.headers.location;
+          if (status >= 300 && status < 400 && location && redirectsLeft > 0) {
+            res.resume();
+            const nextUrl = new URL(location, targetUrl).toString();
+            this.fetchScripMasterDirectIpv4(nextUrl, timeoutMs, redirectsLeft - 1)
+              .then((r) => finish(undefined, r))
+              .catch((e) => finish(e));
+            return;
+          }
+
+          const encoding = String(res.headers['content-encoding'] || '').toLowerCase();
+          let stream: NodeJS.ReadableStream = res;
+          if (encoding.includes('gzip')) {
+            stream = res.pipe(zlib.createGunzip());
+          } else if (encoding.includes('deflate')) {
+            stream = res.pipe(zlib.createInflate());
+          }
+
+          const chunks: Buffer[] = [];
+          stream.on('data', (chunk) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          stream.on('end', () => {
+            finish(undefined, {
+              status,
+              bodyText: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+          stream.on('error', (err) => {
+            finish(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      );
+
+      const hardTimer = setTimeout(() => {
+        req.destroy(new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname} [DIRECT_NAT]`));
+      }, timeoutMs + 250);
+      hardTimer.unref?.();
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname} [DIRECT_NAT]`));
+      });
+      req.on('error', (err: any) => {
+        const code = err?.code ? ` [${err.code}]` : '';
+        finish(new Error(`${err?.message || 'Network error'}${code}`));
+      });
+    });
+  }
+
   public async ensureScripMasterLoaded(force = false): Promise<void> {
     const SIX_HOURS = 6 * 60 * 60 * 1000;
     const todayIst = this.getCurrentIstDateString();
@@ -4976,13 +5099,13 @@ export class AngelBrokerService {
       }
     }
 
-    // Back off repeated network attempts after HTTP 403 / WAF block to prevent console spam
-    if (
-      !force &&
-      this.scripMasterLastFailedAt > 0 &&
-      Date.now() - this.scripMasterLastFailedAt < SCRIP_MASTER_RETRY_COOLDOWN_MS
-    ) {
-      return;
+    // Escalating 5–10 minute backoff after failures (prevents repeated Cloud Run log spam even on force retries)
+    if (this.scripMasterLastFailedAt > 0) {
+      const backoffMs = this.getScripMasterBackoffMs();
+      const elapsed = Date.now() - this.scripMasterLastFailedAt;
+      if (elapsed < backoffMs && (!force || elapsed < SCRIP_MASTER_BACKOFF_STEPS_MS[0])) {
+        return;
+      }
     }
 
     if (this.scripMasterLoadingPromise) {
@@ -4994,63 +5117,36 @@ export class AngelBrokerService {
         let list: any[] | null = null;
         let lastStatus = 0;
         let lastErrMsg = '';
-        const hasStaticProxy = Boolean(this.getValidatedProxyUrl());
 
+        // Always fetch directly over DIRECT_NAT IPv4 with browser headers (no dead/removed proxy).
         for (const candidateUrl of SMARTAPI_SCRIP_MASTER_URLS) {
-          // 1) Try via configured static IP proxy first (bypasses AWS ELB geo-block on non-Indian cloud IPs)
-          if (hasStaticProxy) {
-            try {
-              const proxyRes = await this.httpRequestThroughOptionalProxy(candidateUrl, {
-                method: 'GET',
-                timeoutMs: 30000,
-                headers: SCRIP_MASTER_BROWSER_HEADERS,
-              });
-              lastStatus = proxyRes.status;
-              if (proxyRes.ok && proxyRes.rawText.trim().startsWith('[')) {
-                const parsed = JSON.parse(proxyRes.rawText);
+          try {
+            const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 35000);
+            lastStatus = directRes.status;
+            if (directRes.status >= 200 && directRes.status < 300) {
+              const trimmed = directRes.bodyText.trim();
+              if (trimmed.startsWith('[')) {
+                const parsed = JSON.parse(trimmed);
                 if (Array.isArray(parsed)) {
                   list = parsed;
                   break;
                 }
               }
-            } catch (proxyErr: any) {
-              lastErrMsg = proxyErr?.message || String(proxyErr);
-            }
-          }
-
-          // 2) Direct fetch with browser headers as fallback
-          const controller = new AbortController();
-          // OpenAPIScripMaster.json is ~42 MB; allow 30s so download never aborts prematurely
-          const timer = setTimeout(() => controller.abort(), 30000);
-          timer.unref?.();
-          try {
-            const res = await fetch(candidateUrl, {
-              headers: SCRIP_MASTER_BROWSER_HEADERS,
-              signal: controller.signal,
-            });
-            lastStatus = res.status;
-            if (res.ok) {
-              const parsed = await res.json();
-              if (Array.isArray(parsed)) {
-                list = parsed;
-                break;
-              }
-              lastErrMsg = 'Unexpected Scrip Master JSON structure';
+              lastErrMsg = `Unexpected Scrip Master payload from ${new URL(candidateUrl).hostname}`;
             } else {
-              lastErrMsg = `Scrip Master HTTP ${res.status}`;
+              lastErrMsg = `Scrip Master HTTP ${directRes.status} from ${new URL(candidateUrl).hostname}`;
             }
           } catch (fetchErr: any) {
             lastErrMsg = fetchErr?.message || String(fetchErr);
-          } finally {
-            clearTimeout(timer);
           }
         }
 
         if (!Array.isArray(list)) {
           throw new Error(
-            lastStatus > 0
-              ? `Scrip Master HTTP ${lastStatus}`
-              : lastErrMsg || 'Failed to download OpenAPIScripMaster.json'
+            lastErrMsg ||
+              (lastStatus > 0
+                ? `Scrip Master HTTP ${lastStatus}`
+                : 'Failed to download OpenAPIScripMaster.json')
           );
         }
 
@@ -5206,6 +5302,7 @@ export class AngelBrokerService {
         this.scripMasterLoadedIstDate = this.getCurrentIstDateString();
         this.scripMasterLastError = null;
         this.scripMasterLastFailedAt = 0;
+        this.scripMasterFailureCount = 0;
         this.saveScripMasterCacheToDisk();
         if (nextBfoSensexList.length === 0) {
           console.warn(
@@ -5217,20 +5314,46 @@ export class AngelBrokerService {
         }
       } catch (err: any) {
         const msg = err?.message || 'Failed to load Angel One NFO Scrip Master.';
-        this.scripMasterLastFailedAt = Date.now();
-        if (this.bfoSensexContracts.length === 0 && this.loadScripMasterCacheFromDisk()) {
-          console.warn(
-            `[SENSEX_BFO] Live Scrip Master refresh skipped (${msg}); serving cached active contracts from disk.`
-          );
+        const nowMs = Date.now();
+        this.scripMasterLastFailedAt = nowMs;
+        this.scripMasterFailureCount += 1;
+        const nextRetryMin = (this.getScripMasterBackoffMs() / 60000).toFixed(1).replace(/\.0$/, '');
+        const shouldLog =
+          nowMs - this.scripMasterLastLogAt >= SCRIP_MASTER_BACKOFF_STEPS_MS[0] ||
+          this.scripMasterFailureCount === 1;
+
+        const hasExistingMemoryCache =
+          this.nfoOptionIndex.size > 0 || this.bfoSensexContracts.length > 0;
+        if (!hasExistingMemoryCache && this.loadScripMasterCacheFromDisk()) {
+          if (shouldLog) {
+            this.scripMasterLastLogAt = nowMs;
+            console.warn(
+              `[SENSEX_BFO] Live Scrip Master refresh deferred [route=DIRECT_NAT] (${msg}); serving cached active contracts from disk (retrying in ${nextRetryMin} min).`
+            );
+          }
+          return;
+        }
+        if (hasExistingMemoryCache) {
+          if (shouldLog) {
+            this.scripMasterLastLogAt = nowMs;
+            console.warn(
+              `[SENSEX_BFO] Live Scrip Master refresh deferred [route=DIRECT_NAT] (${msg}); keeping in-memory cache active (retrying in ${nextRetryMin} min).`
+            );
+          }
           return;
         }
         this.scripMasterLastError = msg;
-        if (/HTTP 403/i.test(msg)) {
-          console.warn(
-            `[SENSEX_BFO] Scrip Master returned HTTP 403 (Angel One AWS ELB blocks unproxied non-Indian cloud IPs). Will retry in 5 min; configure an Indian static IP proxy or rely on authenticated searchScrip fallback.`
-          );
-        } else {
-          console.warn(`[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] ${msg} (retrying in 5 min).`);
+        if (shouldLog) {
+          this.scripMasterLastLogAt = nowMs;
+          if (/HTTP 403/i.test(msg)) {
+            console.warn(
+              `[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] HTTP 403 [route=DIRECT_NAT] (${msg}); retrying in ${nextRetryMin} min and relying on authenticated searchScrip fallback.`
+            );
+          } else {
+            console.warn(
+              `[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] ${msg} [route=DIRECT_NAT] (attempt=${this.scripMasterFailureCount}, retrying in ${nextRetryMin} min; searchScrip fallback active).`
+            );
+          }
         }
       } finally {
         this.scripMasterLoadingPromise = null;

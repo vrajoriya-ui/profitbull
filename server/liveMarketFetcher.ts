@@ -2,8 +2,43 @@
  * Live Market Data Fetcher for NSE & NIFTY 50
  * Queries live market data for NSE F&O universe and NIFTY 50 index.
  */
+import dns from 'dns';
 import { EventEmitter } from 'events';
+import https from 'https';
 import { MCX_COMMODITIES } from '../src/utils/optionUtils';
+
+const YAHOO_IPV4_LOOKUP: typeof dns.lookup = ((
+  hostname: string,
+  options: any,
+  callback: any
+) => {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts =
+    typeof options === 'object' && options !== null
+      ? { ...options, family: 4, all: Boolean(options.all) }
+      : { family: 4 };
+  return dns.lookup(hostname, opts, cb);
+}) as typeof dns.lookup;
+
+const DIRECT_NAT_IPV4_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 6,
+  lookup: YAHOO_IPV4_LOOKUP,
+  family: 4,
+} as https.AgentOptions);
+
+const INDEX_BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json,text/plain,*/*',
+  'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
+  Referer: 'https://finance.yahoo.com/',
+  Connection: 'keep-alive',
+};
+
+const INDEX_LOG_THROTTLE_MS = 60_000;
+const INDEX_FETCH_TIMEOUT_MS = 6_500;
 
 export const marketFetcherEvents = new EventEmitter();
 marketFetcherEvents.setMaxListeners(50);
@@ -119,6 +154,10 @@ class LiveMarketFetcher {
   private lastFetchTimestamp: number = 0;
   private lastSuccessTimestamp: number = 0;
   private consecutiveFailures: number = 0;
+  private lastNiftyFailLogAt: number = 0;
+  private suppressedNiftyFailLogs: number = 0;
+  private lastBankNiftyFailLogAt: number = 0;
+  private suppressedBankNiftyFailLogs: number = 0;
   private forcedOfflineReason: string | null = null;
   private isFetching: boolean = false;
   private isRefreshingSymbols: boolean = false;
@@ -392,6 +431,107 @@ class LiveMarketFetcher {
     return Array.from(this.cachedCommodities.values());
   }
 
+  private formatFetchErrorReason(err: any, timeoutMs: number): string {
+    const code = err?.code || err?.cause?.code || '';
+    const msg = String(err?.message || err || 'unknown error');
+    if (err?.name === 'AbortError' || /aborted|timeout/i.test(msg)) {
+      return `TIMEOUT after ${timeoutMs}ms${code ? ` [${code}]` : ''} (${msg})`;
+    }
+    return code && !msg.includes(code) ? `${msg} [${code}]` : msg;
+  }
+
+  private directIpv4GetJson(
+    urlStr: string,
+    timeoutMs: number = INDEX_FETCH_TIMEOUT_MS
+  ): Promise<{ status: number; json: any }> {
+    return new Promise((resolve, reject) => {
+      const targetUrl = new URL(urlStr);
+      let settled = false;
+      const finish = (err?: Error, result?: { status: number; json: any }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        if (err) reject(err);
+        else resolve(result!);
+      };
+
+      const req = https.get(
+        {
+          protocol: 'https:',
+          hostname: targetUrl.hostname,
+          port: Number(targetUrl.port || 443),
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          agent: DIRECT_NAT_IPV4_AGENT,
+          family: 4,
+          servername: targetUrl.hostname,
+          headers: {
+            Host: targetUrl.host,
+            ...INDEX_BROWSER_HEADERS,
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const status = Number(res.statusCode || 0);
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            if (status < 200 || status >= 300) {
+              finish(undefined, { status, json: null });
+              return;
+            }
+            try {
+              finish(undefined, { status, json: JSON.parse(text) });
+            } catch (parseErr: any) {
+              finish(new Error(`Invalid JSON response (${parseErr?.message || 'parse error'})`));
+            }
+          });
+          res.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+        }
+      );
+
+      const hardTimer = setTimeout(() => {
+        const timeoutErr = new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname}`);
+        (timeoutErr as any).code = 'ETIMEDOUT';
+        req.destroy(timeoutErr);
+      }, timeoutMs + 200);
+      hardTimer.unref?.();
+
+      req.on('timeout', () => {
+        const timeoutErr = new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname}`);
+        (timeoutErr as any).code = 'ETIMEDOUT';
+        req.destroy(timeoutErr);
+      });
+      req.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+  }
+
+  private async fetchIndexChartDirect(
+    encodedTicker: string,
+    label: string
+  ): Promise<any> {
+    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+    let lastReason = '';
+    for (const host of hosts) {
+      const url = `https://${host}/v8/finance/chart/${encodedTicker}?interval=5m&range=1d`;
+      try {
+        const { status, json } = await this.directIpv4GetJson(url, INDEX_FETCH_TIMEOUT_MS);
+        if (status >= 200 && status < 300 && json?.chart?.result?.[0]) {
+          return json.chart.result[0];
+        }
+        lastReason =
+          status >= 200 && status < 300
+            ? `No chart result for ${label} from ${host}`
+            : `${label} HTTP ${status} from ${host}`;
+      } catch (err: any) {
+        lastReason = `${this.formatFetchErrorReason(err, INDEX_FETCH_TIMEOUT_MS)} (${host})`;
+      }
+    }
+    throw new Error(lastReason || `${label} direct fetch failed`);
+  }
+
   private async fetchWithTimeout(
     url: string,
     init: RequestInit = {},
@@ -454,28 +594,10 @@ class LiveMarketFetcher {
     };
   }
 
-  // Fetch live NIFTY 50 Index Chart
+  // Fetch live NIFTY 50 Index Chart directly over DIRECT_NAT IPv4
   public async fetchLiveNifty(): Promise<LiveNiftyData> {
     try {
-      const res = await this.fetchWithTimeout(
-        'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=5m&range=1d',
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            Accept: 'application/json',
-          },
-        },
-        3500
-      );
-
-      if (!res.ok) {
-        throw new Error(`NIFTY HTTP ${res.status}`);
-      }
-
-      const json = await res.json();
-      const result = json?.chart?.result?.[0];
-      if (!result) throw new Error('No chart result for NIFTY');
+      const result = await this.fetchIndexChartDirect('%5ENSEI', 'NIFTY');
 
       const meta = result.meta;
       const timestamps: number[] = result.timestamp || [];
@@ -549,7 +671,20 @@ class LiveMarketFetcher {
       return niftyData;
     } catch (err: any) {
       this.consecutiveFailures++;
-      console.warn('Live NIFTY fetch fallback:', err.message);
+      const nowMs = Date.now();
+      if (nowMs - this.lastNiftyFailLogAt >= INDEX_LOG_THROTTLE_MS) {
+        const suppressedNote =
+          this.suppressedNiftyFailLogs > 0
+            ? ` (suppressed ${this.suppressedNiftyFailLogs} similar log${this.suppressedNiftyFailLogs === 1 ? '' : 's'} in last minute)`
+            : '';
+        this.lastNiftyFailLogAt = nowMs;
+        this.suppressedNiftyFailLogs = 0;
+        console.warn(
+          `Live NIFTY fetch fallback [DIRECT_NAT]: ${this.formatFetchErrorReason(err, INDEX_FETCH_TIMEOUT_MS)}${suppressedNote}`
+        );
+      } else {
+        this.suppressedNiftyFailLogs++;
+      }
       if (this.cachedNifty) return this.cachedNifty;
       const fallback = this.getDefaultFallbackNifty();
       this.cachedNifty = fallback;
@@ -557,28 +692,10 @@ class LiveMarketFetcher {
     }
   }
 
-  // Fetch live BANK NIFTY Index Chart (^NSEBANK)
+  // Fetch live BANK NIFTY Index Chart (^NSEBANK) directly over DIRECT_NAT IPv4
   public async fetchLiveBankNifty(): Promise<LiveNiftyData> {
     try {
-      const res = await this.fetchWithTimeout(
-        'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEBANK?interval=5m&range=1d',
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            Accept: 'application/json',
-          },
-        },
-        3500
-      );
-
-      if (!res.ok) {
-        throw new Error(`BANKNIFTY HTTP ${res.status}`);
-      }
-
-      const json = await res.json();
-      const result = json?.chart?.result?.[0];
-      if (!result) throw new Error('No chart result for BANKNIFTY');
+      const result = await this.fetchIndexChartDirect('%5ENSEBANK', 'BANKNIFTY');
 
       const meta = result.meta;
       const timestamps: number[] = result.timestamp || [];
@@ -646,7 +763,20 @@ class LiveMarketFetcher {
       this.cachedBankNifty = bankNiftyData;
       return bankNiftyData;
     } catch (err: any) {
-      console.warn('Live BANK NIFTY fetch fallback:', err.message);
+      const nowMs = Date.now();
+      if (nowMs - this.lastBankNiftyFailLogAt >= INDEX_LOG_THROTTLE_MS) {
+        const suppressedNote =
+          this.suppressedBankNiftyFailLogs > 0
+            ? ` (suppressed ${this.suppressedBankNiftyFailLogs} similar log${this.suppressedBankNiftyFailLogs === 1 ? '' : 's'} in last minute)`
+            : '';
+        this.lastBankNiftyFailLogAt = nowMs;
+        this.suppressedBankNiftyFailLogs = 0;
+        console.warn(
+          `Live BANK NIFTY fetch fallback [DIRECT_NAT]: ${this.formatFetchErrorReason(err, INDEX_FETCH_TIMEOUT_MS)}${suppressedNote}`
+        );
+      } else {
+        this.suppressedBankNiftyFailLogs++;
+      }
       if (this.cachedBankNifty) return this.cachedBankNifty;
       const fallback = this.getDefaultFallbackBankNifty();
       this.cachedBankNifty = fallback;
