@@ -6235,7 +6235,7 @@ export class AngelBrokerService {
    * Fetch 1-minute or 5-minute historical OHLCV candles from Angel One SmartAPI.
    */
   public async fetchHistoricalCandles(
-    exchange: 'BSE' | 'BFO' | 'NSE' | 'NFO',
+    exchange: 'BSE' | 'BFO' | 'NSE' | 'NFO' | 'MCX',
     symboltoken: string,
     interval: 'ONE_MINUTE' | 'FIVE_MINUTE',
     fromdate: string,
@@ -7443,6 +7443,77 @@ export class AngelBrokerService {
    * Fetch live Angel One Order Book (read-only GET).
    * Supports isolated per-subscriber sessions via `ctx`, short read caching, and automatic rate-limit/JWT recovery.
    */
+  public async getOrderFillAvgPriceWithRetry(
+    orderId: string,
+    options?: {
+      exchange?: 'NFO' | 'BFO' | 'MCX';
+      tradingsymbol?: string;
+      symboltoken?: string | null;
+      fallbackPrice?: number;
+      maxRetries?: number;
+    },
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    avgPrice: number;
+    filledQuantity: number;
+    status: AngelOrderBookStatus;
+    source: 'ORDER_BOOK_AVG_PRICE' | 'LIVE_LTP_FALLBACK' | 'ENTRY_FALLBACK';
+  }> {
+    const cleanId = String(orderId || '').trim();
+    const maxRetries = Math.max(0, Math.min(2, options?.maxRetries ?? 2));
+    const retryDelaysMs = [700, 1000];
+    let lastStatus: AngelOrderBookStatus = 'NOT_CHECKED';
+    let lastFilledQty = 0;
+
+    if (cleanId) {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, retryDelaysMs[attempt - 1] ?? 1000));
+        }
+        const ob = await this.verifyOrderInOrderBook(cleanId, ctx).catch(() => null);
+        if (!ob) continue;
+        lastStatus = ob.status;
+        if (ob.filledShares > 0) lastFilledQty = ob.filledShares;
+        if (ob.averagePrice > 0) {
+          return {
+            avgPrice: Number(ob.averagePrice.toFixed(2)),
+            filledQuantity: lastFilledQty,
+            status: ob.status,
+            source: 'ORDER_BOOK_AVG_PRICE',
+          };
+        }
+        if (ob.status === 'REJECTED' || ob.status === 'CANCELLED') {
+          break;
+        }
+      }
+    }
+
+    if (options?.tradingsymbol && options?.symboltoken && options?.exchange) {
+      const liveLtp = await this.fetchLiveLtp(
+        options.exchange,
+        options.tradingsymbol,
+        options.symboltoken,
+        ctx
+      ).catch(() => null);
+      if (liveLtp && Number.isFinite(liveLtp) && liveLtp > 0) {
+        return {
+          avgPrice: Number(liveLtp.toFixed(2)),
+          filledQuantity: lastFilledQty,
+          status: lastStatus,
+          source: 'LIVE_LTP_FALLBACK',
+        };
+      }
+    }
+
+    const fallback = Number(options?.fallbackPrice || 0);
+    return {
+      avgPrice: Number.isFinite(fallback) && fallback > 0 ? Number(fallback.toFixed(2)) : 0,
+      filledQuantity: lastFilledQty,
+      status: lastStatus,
+      source: 'ENTRY_FALLBACK',
+    };
+  }
+
   public async fetchOrderBook(
     ctx?: AngelBrokerSessionContext,
     forceFresh = false

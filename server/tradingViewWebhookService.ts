@@ -24,7 +24,7 @@ import {
   isPostHardSquareOffBlockedIst,
 } from './globalRiskProtectionService';
 import { isEnginePausedToPaper } from './enginePerformanceService';
-import { placeInitialBrokerSlWithFailClosed } from './brokerStopLossGuard';
+import { attachWebhookAtrSlAndRegisterTsl } from './webhookAtrSlWatcher';
 
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
@@ -2416,69 +2416,60 @@ export async function handleIncomingTradingViewWebhook(params: {
 
       if (orderRes.success && orderRes.orderId) {
         placedOrderIds.push(orderRes.orderId);
-        const approxEntryPrice =
+        const fallbackEntryPrice =
           orderRes.executionPrice && orderRes.executionPrice > 0
             ? orderRes.executionPrice
             : resolvedContract.limitPrice > 0
             ? resolvedContract.limitPrice
-            : resolvedContract.ltp || 100;
-        const initialSlPrice = Math.max(
-          0.05,
-          Number((Math.round((approxEntryPrice * 0.85) / 0.05) * 0.05).toFixed(2))
-        );
-        const targetPrice = Number(
-          (Math.round((approxEntryPrice * 1.3) / 0.05) * 0.05).toFixed(2)
-        );
+            : resolvedContract.ltp || 0;
         const tvTradeId = `TVW-${orderRes.orderId}-${(resolvedClientId || acct.role).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 100);
-        const slGuardRes = await placeInitialBrokerSlWithFailClosed(
-          {
-            tradeId: tvTradeId,
-            engine: 'TRADINGVIEW_WEBHOOK',
-            subscriberId: acct.account,
-            subscriberEmail: acct.subscriberEmail || acct.account,
-            clientCode: resolvedClientId,
-            exchange: resolvedContract.exchange,
-            tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
-            symboltoken: resolvedContract.symboltoken,
-            side: 'BUY',
-            quantity: orderRes.quantity || resolvedContract.orderQuantityForApi,
-            lots: gateState.lockedLots,
-            producttype: 'INTRADAY',
-            executionMode: 'BROKER_LIVE',
-            entryOrderId: orderRes.orderId,
-            entryPrice: approxEntryPrice,
-            initialStopLoss: initialSlPrice,
-            targetPrice,
-          },
-          acct.ctx
-        );
-        const slNote = slGuardRes.isBrokerOrder
-          ? `SL_OK:${slGuardRes.slOrderId}`
-          : slGuardRes.emergencyExitTriggered
-          ? `SL_FAIL_EMERGENCY_EXIT:${slGuardRes.emergencyExitOrderId || 'FAILED'}`
-          : `SL_${slGuardRes.brokerSLStatus}`;
+        const slCtx = acct.ctx;
+        const slParams = {
+          tradeId: tvTradeId,
+          subscriberId: acct.account,
+          subscriberEmail: acct.subscriberEmail || acct.account,
+          clientCode: resolvedClientId,
+          exchange: resolvedContract.exchange,
+          tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+          symboltoken: resolvedContract.symboltoken,
+          underlyingSymbol: normalizedTarget.symbol,
+          mappedAction,
+          quantity: orderRes.quantity || resolvedContract.orderQuantityForApi,
+          lots: gateState.lockedLots,
+          producttype: 'INTRADAY' as const,
+          executionMode: 'BROKER_LIVE' as const,
+          entryOrderId: orderRes.orderId,
+          fallbackEntryPrice,
+          tickSize: resolvedContract.tickSize,
+        };
+
+        // Async post-entry registration: fetches avgPrice + 5m ATR(14), places fail-closed SL, and starts upward-only TSL
+        // without blocking the fast 200 OK ACK to TradingView.
+        setImmediate(() => {
+          void attachWebhookAtrSlAndRegisterTsl(slParams, slCtx).catch((slErr: any) => {
+            console.error(
+              `[WEBHOOK_ATR_SL][FAILED] symbol=${slParams.tradingsymbol} orderId=${slParams.entryOrderId} reason=${slErr?.message || String(slErr)}`
+            );
+          });
+        });
 
         accountResults.push({
           account: acct.account,
           role: acct.role,
           clientId: resolvedClientId,
           proxyIpUsed: resolvedProxyIpUsed,
-          orderStatus: slGuardRes.emergencyExitTriggered ? 'ORDER_FAILED' : 'ORDER_PLACED',
-          status: slGuardRes.emergencyExitTriggered ? 'ORDER_FAILED' : 'ORDER_PLACED',
+          orderStatus: 'ORDER_PLACED',
+          status: 'ORDER_PLACED',
           orderId: orderRes.orderId,
-          tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
-          quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
-          errorCode: slGuardRes.emergencyExitTriggered ? 'FAILCLOSED_SL_EMERGENCY_EXIT' : null,
-          message: slGuardRes.emergencyExitTriggered
-            ? `Entry ${orderRes.orderId} exited fail-closed because broker SL failed after 2 retries: ${slGuardRes.errorMessage}`
-            : `${slNote} @ ₹${slGuardRes.activeSL.toFixed(2)}`,
+          tradingsymbol: slParams.tradingsymbol,
+          quantity: slParams.quantity,
+          errorCode: null,
+          message: `Entry placed · ATR(14) SL & TSL registration queued`,
         });
         console.log(
           `[TV_WEBHOOK][ORDER_PLACED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
             resolvedProxyIpUsed || 'DEFAULT'
-          } orderStatus=${slGuardRes.brokerSLStatus} orderid=${orderRes.orderId} slOrderId=${
-            slGuardRes.slOrderId || 'NONE'
-          } symbol=${orderRes.tradingsymbol || resolvedContract.tradingsymbol}`
+          } orderStatus=ATR_SL_QUEUED orderid=${orderRes.orderId} symbol=${slParams.tradingsymbol}`
         );
       } else {
         const errCode = orderRes.errorCode || 'BROKER_REJECTED';
