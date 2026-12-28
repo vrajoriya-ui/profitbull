@@ -33,10 +33,8 @@ const ipv4DnsLookup: typeof dns.lookup = ((
 }) as typeof dns.lookup;
 
 const IPV4_HTTPS_AGENT = new https.Agent({
-  keepAlive: true,
-  keepAliveMsecs: 15000,
+  keepAlive: false,
   maxSockets: 10,
-  maxFreeSockets: 4,
   lookup: ipv4DnsLookup,
   family: 4,
 } as https.AgentOptions);
@@ -277,7 +275,7 @@ const SCRIP_MASTER_BROWSER_HEADERS: Record<string, string> = {
   'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
   'Accept-Encoding': 'gzip, deflate',
   Referer: 'https://www.angelone.in/',
-  Connection: 'keep-alive',
+  Connection: 'close',
 };
 const SCRIP_MASTER_BACKOFF_STEPS_MS = [
   5 * 60 * 1000, // 5 min
@@ -3518,20 +3516,18 @@ export class AngelBrokerService {
       this.lastRoute = 'DIRECT_NAT';
     }
 
-    // Direct IPv4 HTTPS request using https.Agent with keep-alive, explicit IPv4 resolution (family: 4),
-    // TLS SNI servername, and fast automatic retry (max 1 retry, 1s backoff on TIMEOUT/ECONNABORTED/ETIMEDOUT).
+    // Direct IPv4 HTTPS request with keepAlive disabled (Connection: close), explicit IPv4 resolution (family: 4),
+    // TLS SNI servername, and automatic retry (up to 2 retries, 500ms/1500ms backoff on ECONNRESET/EPIPE/ETIMEDOUT).
     if (!proxyUrl) {
-      const directIpv4Https = (
-        useFreshAgent: boolean
-      ): Promise<{ ok: boolean; status: number; rawText: string }> =>
+      const directIpv4Https = (): Promise<{ ok: boolean; status: number; rawText: string }> =>
         new Promise((resolve, reject) => {
           const bodyBuf =
             options.body !== undefined ? Buffer.from(options.body, 'utf8') : undefined;
           const reqHeaders: Record<string, string> = {
             Host: targetUrl.host,
             'User-Agent': 'Profitbull-Backend/1.0',
-            Connection: 'keep-alive',
             ...(options.headers || {}),
+            Connection: 'close',
           };
           if (bodyBuf && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
             reqHeaders['Content-Length'] = String(bodyBuf.length);
@@ -3549,15 +3545,7 @@ export class AngelBrokerService {
             else resolve(result!);
           };
 
-          const activeAgent = useFreshAgent
-            ? new https.Agent({
-                keepAlive: true,
-                keepAliveMsecs: 15000,
-                maxSockets: 4,
-                lookup: ipv4DnsLookup,
-                family: 4,
-              } as https.AgentOptions)
-            : IPV4_HTTPS_AGENT;
+          const activeAgent = IPV4_HTTPS_AGENT;
 
           const req = https.request(
             {
@@ -3642,19 +3630,23 @@ export class AngelBrokerService {
         typeof options.maxAttempts === 'number' && options.maxAttempts >= 1
           ? Math.floor(options.maxAttempts)
           : isAngelHost
-          ? 2
+          ? 3
           : 2;
       let lastIpv4Err: any = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          return await directIpv4Https(attempt > 1);
+          return await directIpv4Https();
         } catch (err: any) {
           lastIpv4Err = err;
           if (attempt < maxAttempts && isTransientSocketErr(err)) {
             const errCode = String(err?.cause?.code || err?.code || '').toUpperCase();
-            const isOneSecBackoff =
-              isTimeoutRetryErr(err) || errCode === 'ECONNRESET';
-            const backoffMs = isOneSecBackoff ? 1000 : 300 * attempt;
+            const isResetPipeOrTimeout =
+              isTimeoutRetryErr(err) || errCode === 'ECONNRESET' || errCode === 'EPIPE';
+            const backoffMs = isResetPipeOrTimeout
+              ? attempt === 1
+                ? 500
+                : 1500
+              : 500 * attempt;
             await new Promise((r) => setTimeout(r, backoffMs));
             continue;
           }
@@ -3847,7 +3839,7 @@ export class AngelBrokerService {
             headers: {
               Accept: 'application/json',
               'User-Agent': 'Profitbull-Backend/1.0',
-              Connection: 'keep-alive',
+              Connection: 'close',
             },
             agent: IPV4_HTTPS_AGENT,
             family: 4,
@@ -3949,11 +3941,11 @@ export class AngelBrokerService {
       liveEgressIp = await this.probeDirectEgressIpViaIpify(4500);
     }
 
-    // Admin AACN805612 uses DIRECT_NAT routing (34.93.207.42 in asia-south1 Mumbai), NO proxy, 30s timeout, max 1 fast retry (1s backoff on ETIMEDOUT/ECONNRESET).
+    // Admin AACN805612 uses DIRECT_NAT routing (34.93.207.42 in asia-south1 Mumbai), NO proxy, keepAlive=false, 30s timeout, up to 2 retries (500ms/1500ms backoff on ECONNRESET/EPIPE/ETIMEDOUT).
     const loginTimeoutMs = isAdminLogin
       ? Math.min(35000, Math.max(30000, params.timeoutMs || 30000))
       : Math.min(30000, Math.max(5000, params.timeoutMs || 15000));
-    const maxLoginAttempts = isAdminLogin ? 2 : 1;
+    const maxLoginAttempts = isAdminLogin ? 3 : 1;
     const routeLabel = isAdminLogin ? 'DIRECT_NAT' : 'SUBSCRIBER';
     if (isAdminLogin) {
       this.lastRoute = 'DIRECT_NAT';
@@ -4005,15 +3997,16 @@ export class AngelBrokerService {
         const isRetryableLoginErr =
           !isProxyTunnelErr &&
           (stage === 'TIMEOUT' ||
-            /^(ETIMEDOUT|ECONNABORTED|ECONNRESET)$/.test(errCode) ||
-            /TIMEOUT|ETIMEDOUT|ECONNABORTED|ECONNRESET|timed out|socket hang up/i.test(
+            /^(ETIMEDOUT|ECONNABORTED|ECONNRESET|EPIPE)$/.test(errCode) ||
+            /TIMEOUT|ETIMEDOUT|ECONNABORTED|ECONNRESET|EPIPE|timed out|socket hang up/i.test(
               String(err?.message || '')
             ));
         if (attempt < maxLoginAttempts && isRetryableLoginErr) {
+          const retryBackoffMs = attempt === 1 ? 500 : 1500;
           console.error(
-            `[ANGEL_SMARTAPI][LOGIN_RETRY] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} code=${errCode} waiting 1000ms before attempt ${attempt + 1}/${maxLoginAttempts}`
+            `[ANGEL_SMARTAPI][LOGIN_RETRY] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} code=${errCode} waiting ${retryBackoffMs}ms before attempt ${attempt + 1}/${maxLoginAttempts}`
           );
-          await new Promise((r) => setTimeout(r, 1000));
+          await new Promise((r) => setTimeout(r, retryBackoffMs));
           continue;
         }
         throw err;
