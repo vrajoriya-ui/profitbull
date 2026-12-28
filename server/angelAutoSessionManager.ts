@@ -1,6 +1,11 @@
 import speakeasy from 'speakeasy';
 import { systemConfigVaultService } from './systemConfigVaultService';
 import { angelBrokerService } from './angelBrokerService';
+import {
+  ADMIN_PERSISTENT_SESSION_ID,
+  getDecryptedPersistentSession,
+  savePersistentBrokerSession,
+} from './persistentBrokerSessionService';
 import type { BrokerStaticIpVaultPublic } from '../src/types/scanner';
 
 export interface AutoLoginExecutionResult {
@@ -63,7 +68,18 @@ class AngelAutoSessionManager {
 
     const task = (async (): Promise<AutoLoginExecutionResult> => {
       const vaultCreds = systemConfigVaultService.getDecryptedVault();
-      const { clientId, apiKey, mpin, totpSecret, verifiedStaticIpv4 } = vaultCreds;
+      let { clientId, apiKey, mpin, totpSecret, verifiedStaticIpv4 } = vaultCreds;
+
+      // Cloud Run cold-start fallback: hydrate encrypted credentials from Firestore if local SQLite vault is empty
+      if (!clientId || !apiKey || !mpin || !totpSecret) {
+        const persisted = await getDecryptedPersistentSession(ADMIN_PERSISTENT_SESSION_ID);
+        if (persisted && persisted.keepAliveOnLogout) {
+          clientId = clientId || persisted.clientCode;
+          apiKey = apiKey || persisted.apiKey;
+          mpin = mpin || persisted.mpin;
+          totpSecret = totpSecret || persisted.totpSecret;
+        }
+      }
 
       if (!clientId || !apiKey || !mpin || !totpSecret) {
         const missing: string[] = [];
@@ -72,6 +88,7 @@ class AngelAutoSessionManager {
         if (!mpin) missing.push('MPIN');
         if (!totpSecret) missing.push('TOTP Secret Key');
         const msg = `Auto-Session Manager skipped (${reason}): missing ${missing.join(', ')} in Broker & Static IP Vault.`;
+        console.warn(`[SESSION_PERSIST][FAILED] role=ADMIN clientCode=${clientId || 'NONE'} reason=${msg}`);
         const updatedVault = systemConfigVaultService.saveSessionTokens({
           status: 'FAILED',
           error: msg,
@@ -151,7 +168,39 @@ class AngelAutoSessionManager {
 
           // Hydrate active in-memory broker service immediately so all market-data, GTT, and order calls use the fresh JWT
           const refreshedDecrypted = systemConfigVaultService.getDecryptedVault();
-          angelBrokerService.hydrateFromVault(refreshedDecrypted);
+          angelBrokerService.hydrateFromVault({
+            ...refreshedDecrypted,
+            clientId,
+            apiKey,
+            mpin,
+            totpSecret,
+            jwtToken,
+            refreshToken: refreshToken || null,
+            feedToken: feedToken || null,
+            sessionUpdatedAt: updatedVault.sessionUpdatedAt || new Date().toISOString(),
+          });
+
+          const nowIso = new Date().toISOString();
+          await savePersistentBrokerSession({
+            accountKey: ADMIN_PERSISTENT_SESSION_ID,
+            role: 'ADMIN',
+            email: process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com',
+            clientCode: clientId,
+            apiKey,
+            mpin,
+            totpSecret,
+            jwtToken,
+            refreshToken: refreshToken || null,
+            feedToken: feedToken || null,
+            keepAliveOnLogout: true,
+            isConnected: true,
+            lastRefreshAt: nowIso,
+            lastVerifiedAt: nowIso,
+            lastError: null,
+          });
+          console.log(
+            `[SESSION_PERSIST][AUTO_RELOGIN] role=ADMIN clientCode=${clientId} reason=${reason}`
+          );
 
           return {
             success: true,
@@ -173,6 +222,9 @@ class AngelAutoSessionManager {
           actor: `auto-session:${reason}`,
         });
 
+        console.warn(
+          `[SESSION_PERSIST][FAILED] role=ADMIN clientCode=${clientId} reason=${errMsg} (${reason})`
+        );
         return {
           success: false,
           reason,
@@ -183,6 +235,9 @@ class AngelAutoSessionManager {
         };
       } catch (err: any) {
         const errMsg = String(err?.message || 'Network error contacting Angel One SmartAPI loginByPassword.');
+        console.warn(
+          `[SESSION_PERSIST][FAILED] role=ADMIN clientCode=${clientId} reason=${errMsg} (${reason})`
+        );
         const updatedVault = systemConfigVaultService.saveSessionTokens({
           status: 'FAILED',
           error: errMsg,

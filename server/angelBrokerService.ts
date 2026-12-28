@@ -2297,6 +2297,26 @@ export class AngelBrokerService {
     }
   }
 
+  public getAdminSessionTokensForPersistence(): {
+    clientCode: string;
+    apiKey: string;
+    mpin: string;
+    totpSecret: string;
+    jwtToken: string | null;
+    refreshToken: string | null;
+    feedToken: string | null;
+  } {
+    return {
+      clientCode: this.clientCode,
+      apiKey: this.apiKey,
+      mpin: this.mpin,
+      totpSecret: this.totpSecret,
+      jwtToken: this.jwtToken,
+      refreshToken: this.refreshToken,
+      feedToken: this.feedToken,
+    };
+  }
+
   public isStaticIpVerified(): boolean {
     if (this.ipCircuitBreakerTripped) return false;
     if (this.vaultStaticIpVerified && this.vaultStaticIp && this.isValidIpv4(this.vaultStaticIp)) {

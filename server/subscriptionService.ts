@@ -17,6 +17,11 @@ import {
 import { emailService } from './emailService';
 import { angelBrokerService, generateTOTPFromSecret } from './angelBrokerService';
 import {
+  buildSubscriberSessionAccountKey,
+  disablePersistentBrokerSession,
+  savePersistentBrokerSession,
+} from './persistentBrokerSessionService';
+import {
   deleteSubscriberFromFirestore,
   listSubscribersFromFirestore,
   mergeAdminConsoleStateInFirestore,
@@ -6528,6 +6533,27 @@ class SubscriptionService {
             refreshToken: json.data.refreshToken || null,
             feedToken: json.data.feedToken || null,
           });
+          const nowIso = new Date().toISOString();
+          void savePersistentBrokerSession({
+            accountKey: buildSubscriberSessionAccountKey(cleanEmail),
+            role: 'SUBSCRIBER',
+            email: cleanEmail,
+            clientCode: row.client_code,
+            brokerName: row.broker_name || 'Angel One SmartAPI',
+            apiKey,
+            mpin,
+            totpSecret: row.totp_secret_encrypted ? decryptSensitivePayload(row.totp_secret_encrypted) : null,
+            jwtToken: json.data.jwtToken,
+            refreshToken: json.data.refreshToken || null,
+            feedToken: json.data.feedToken || null,
+            keepAliveOnLogout: true,
+            isConnected: true,
+            accountName: json?.data?.name || `Angel One (${row.client_code})`,
+            lastLoginAt: nowIso,
+            lastRefreshAt: nowIso,
+            lastVerifiedAt: nowIso,
+            lastError: null,
+          });
           // Fetch live RMS margin balance immediately for this subscriber's session
           await angelBrokerService.fetchRMSBalance({
             subscriberEmail: cleanEmail,
@@ -6655,18 +6681,38 @@ class SubscriptionService {
             feedToken: json.data.feedToken || null,
           });
           this.subscriberSessionRestoreFailedUntil.delete(cleanEmail);
+          const nowIso = new Date().toISOString();
+          void savePersistentBrokerSession({
+            accountKey: buildSubscriberSessionAccountKey(cleanEmail),
+            role: 'SUBSCRIBER',
+            email: cleanEmail,
+            clientCode: row.client_code,
+            brokerName: row.broker_name || 'Angel One SmartAPI',
+            apiKey,
+            mpin,
+            totpSecret,
+            jwtToken: json.data.jwtToken,
+            refreshToken: json.data.refreshToken || null,
+            feedToken: json.data.feedToken || null,
+            keepAliveOnLogout: true,
+            isConnected: true,
+            accountName: json?.data?.name || `Angel One (${row.client_code})`,
+            lastRefreshAt: nowIso,
+            lastVerifiedAt: nowIso,
+            lastError: null,
+          });
           angelBrokerService
             .fetchRMSBalance({ subscriberEmail: cleanEmail, role: 'SUBSCRIBER' })
             .catch(() => {});
           console.log(
-            `[SubscriptionService] Auto-restored live Angel One session for subscriber ${row.client_code} (proxyIpUsed=${loginRes.proxyIpUsed || 'default'}).`
+            `[SESSION_PERSIST][AUTO_RELOGIN] role=SUBSCRIBER clientCode=${row.client_code} proxyIpUsed=${loginRes.proxyIpUsed || 'default'}`
           );
           return true;
         }
 
         const loginErrMsg = String(json?.message || loginRes.formattedError || `HTTP ${loginRes.status}`).slice(0, 260);
         console.warn(
-          `[SubscriptionService] Failed to auto-restore Angel One session for ${row.client_code} (proxyIpUsed=${loginRes.proxyIpUsed || 'none'}): ${loginErrMsg}`
+          `[SESSION_PERSIST][FAILED] role=SUBSCRIBER clientCode=${row.client_code} proxyIpUsed=${loginRes.proxyIpUsed || 'none'} reason=${loginErrMsg}`
         );
         this.subscriberSessionRestoreFailedUntil.set(cleanEmail, Date.now() + 30_000);
         return false;
@@ -6674,7 +6720,7 @@ class SubscriptionService {
         const errCode = err?.errorCode ? `[${err.errorCode}] ` : '';
         const errMsg = String(err?.message || err || 'Unknown session restore error').slice(0, 300);
         console.error(
-          `[SubscriptionService] Subscriber session restore error for ${cleanEmail}: ${errCode}${errMsg}`
+          `[SESSION_PERSIST][FAILED] role=SUBSCRIBER email=${cleanEmail} reason=${errCode}${errMsg}`
         );
         this.subscriberSessionRestoreFailedUntil.set(cleanEmail, Date.now() + 30_000);
         return false;
@@ -6723,6 +6769,10 @@ class SubscriptionService {
 
     db.prepare('DELETE FROM Subscriber_Broker_APIs WHERE id = ?').run(existing.id);
     angelBrokerService.clearSubscriberSession(cleanEmail);
+    void disablePersistentBrokerSession(
+      buildSubscriberSessionAccountKey(cleanEmail),
+      'SUBSCRIBER_MANUAL_DISCONNECT'
+    );
 
     this.logAudit({
       actorEmail: cleanEmail,

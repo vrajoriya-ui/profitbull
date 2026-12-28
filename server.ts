@@ -8,6 +8,15 @@ import { marketEngine } from './server/marketEngine.ts';
 import { algoEngine } from './server/algoEngine.ts';
 import { liveMarketFetcher } from './server/liveMarketFetcher.ts';
 import { angelBrokerService } from './server/angelBrokerService.ts';
+import { angelAutoSessionManager } from './server/angelAutoSessionManager.ts';
+import {
+  ADMIN_PERSISTENT_SESSION_ID,
+  disablePersistentBrokerSession,
+  hydratePersistentSessionsOnBoot,
+  savePersistentBrokerSession,
+  setPersistentAutoTradeEnabled,
+  startPersistentSessionWatchdog,
+} from './server/persistentBrokerSessionService.ts';
 import {
   subscriptionService,
   subscriptionEvents,
@@ -1145,11 +1154,15 @@ async function startServer() {
       role: auth.role,
       ipAddress: req.ip,
     });
+    console.log(
+      `[SESSION_PERSIST][UI_LOGOUT_IGNORED] role=${auth.role} email=${auth.email} — UI session cleared ONLY; Angel One SmartAPI connection, broker tokens, and autoTradeEnabled remain ACTIVE.`
+    );
     res.json({
       success: true,
       message:
-        'Logged out successfully. Backend 24/7 Auto Trading continues independently without active dashboard logins.',
+        'Logged out successfully. Backend 24/7 Auto Trading and Angel One SmartAPI session remain ACTIVE independently.',
       autonomousTradingUnaffected: true,
+      brokerSessionPreserved: true,
     });
   });
 
@@ -2533,6 +2546,34 @@ async function startServer() {
           },
           session.email
         );
+
+        const adminTokens = angelBrokerService.getAdminSessionTokensForPersistence();
+        const masterAutoFlag = Boolean(
+          systemTradingConfigService.getConfig().auto_trading_enabled
+        );
+        await savePersistentBrokerSession({
+          accountKey: ADMIN_PERSISTENT_SESSION_ID,
+          role: 'ADMIN',
+          email: session.email,
+          clientCode: String(clientCode || adminTokens.clientCode || '').trim().toUpperCase(),
+          apiKey: typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : adminTokens.apiKey,
+          mpin: typeof mpin === 'string' && mpin.trim() ? mpin.trim() : adminTokens.mpin,
+          totpSecret:
+            typeof totpSecret === 'string' && totpSecret.trim()
+              ? totpSecret.trim().toUpperCase().replace(/[\s-]/g, '')
+              : adminTokens.totpSecret,
+          jwtToken: adminTokens.jwtToken,
+          refreshToken: adminTokens.refreshToken,
+          feedToken: adminTokens.feedToken,
+          keepAliveOnLogout: true,
+          autoTradeEnabled: masterAutoFlag,
+          isConnected: Boolean(brokerStatusSnapshot.isConnected),
+          accountName: brokerStatusSnapshot.accountName || null,
+          lastLoginAt: nowIso,
+          lastRefreshAt: nowIso,
+          lastVerifiedAt: nowIso,
+          lastError: null,
+        });
       }
       res.status(result.success ? 200 : 400).json({
         ...result,
@@ -2565,6 +2606,10 @@ async function startServer() {
       }
 
       angelBrokerService.clearCredentials();
+      await disablePersistentBrokerSession(
+        ADMIN_PERSISTENT_SESSION_ID,
+        'ADMIN_MANUAL_DISCONNECT'
+      );
       algoEngine.setUseRealMoney(false);
       tradingModeService.forceSafePaperFallback(
         session.email,
@@ -5266,6 +5311,7 @@ async function startServer() {
           masterAutoTrading: masterAutoFlag,
           updatedBy: admin.email || 'admin',
         });
+        void setPersistentAutoTradeEnabled(ADMIN_PERSISTENT_SESSION_ID, masterAutoFlag);
         subscriptionService
           .syncAllSubscriberExecutionStatesToFirestore({
             globalAutoTradingEnabled: Boolean(masterAutoFlag && !config.emergencyStopActive),
@@ -7819,6 +7865,10 @@ async function startServer() {
           syncErr?.message || syncErr
         );
       });
+      void setPersistentAutoTradeEnabled(
+        ADMIN_PERSISTENT_SESSION_ID,
+        Boolean(updatedConfig.auto_trading_enabled)
+      );
 
       const globalTradingModeStatus = await tradingModeService.getStatus({ forceIpProbe: false });
       const freshMarketState = marketEngine.refreshMarketData(false);
@@ -8786,6 +8836,69 @@ async function startServer() {
     precisionTradingEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
     startWeeklyLossAnalysisScheduler();
+
+    // Hydrate persistent server-side SmartAPI sessions (Admin + Subscribers) & start 10-min watchdog
+    const persistentSessionHooks = {
+      hydrateAdminSession: (s: {
+        clientId: string;
+        apiKey: string;
+        mpin: string;
+        totpSecret: string;
+        jwtToken: string | null;
+        refreshToken: string | null;
+        feedToken: string | null;
+        sessionUpdatedAt: string | null;
+      }) => {
+        const connInfo = angelBrokerService.getConnectivityStatus();
+        angelBrokerService.hydrateFromVault({
+          ...s,
+          verifiedStaticIpv4: String(connInfo.reservedStaticIp || '34.93.207.42'),
+          staticIpVerified: connInfo.staticIpVerificationStatus === 'VERIFIED',
+          verifiedAt: connInfo.lastSuccessfulIpVerificationAt || null,
+        });
+      },
+      autoReloginAdmin: async (reason: string) => {
+        const res = await angelAutoSessionManager.autoLoginFromVault(reason);
+        return res.success;
+      },
+      verifyAdminSessionLive: async () => {
+        if (!angelBrokerService.hasVerifiedLiveSession()) return false;
+        const rms = await angelBrokerService.fetchRMSBalance({ role: 'ADMIN' });
+        return Boolean(rms && rms.fetched && angelBrokerService.hasVerifiedLiveSession());
+      },
+      hydrateSubscriberJwt: (s: {
+        email: string;
+        brokerName: string;
+        apiKey: string;
+        apiKeyMasked: string;
+        clientCode: string;
+        accountName: string;
+        jwtToken: string;
+        refreshToken: string | null;
+        feedToken: string | null;
+      }) => {
+        angelBrokerService.setSubscriberSession(s);
+      },
+      autoReloginSubscriber: async (email: string) => {
+        return subscriptionService.ensureSubscriberLiveSession(email);
+      },
+      verifySubscriberSessionLive: async (email: string) => {
+        if (!angelBrokerService.hasVerifiedSubscriberSession(email)) return false;
+        const rms = await angelBrokerService.fetchRMSBalance({
+          subscriberEmail: email,
+          role: 'SUBSCRIBER',
+        });
+        return Boolean(
+          rms && rms.fetched && angelBrokerService.hasVerifiedSubscriberSession(email)
+        );
+      },
+    };
+    void hydratePersistentSessionsOnBoot(persistentSessionHooks).catch((err: any) => {
+      console.warn(
+        `[SESSION_PERSIST][FAILED] accountKey=BOOT reason=${err?.message || String(err)}`
+      );
+    });
+    startPersistentSessionWatchdog(persistentSessionHooks);
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;
