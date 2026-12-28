@@ -410,14 +410,54 @@ async function startServer() {
     adminRateLimiter,
     async (req, res) => {
       try {
-        const result = await handleIncomingTradingViewWebhook({
+        const processingPromise = handleIncomingTradingViewWebhook({
           rawInput: req.body,
           headerSecret: req.headers['x-webhook-secret'],
           querySecret: req.query?.secret,
           contentType: String(req.headers['content-type'] || ''),
         });
+
+        let timedOut = false;
+        let fastAckTimer: ReturnType<typeof setTimeout> | null = null;
+        const fastAckPromise = new Promise<'FAST_ACK'>((resolve) => {
+          fastAckTimer = setTimeout(() => {
+            timedOut = true;
+            resolve('FAST_ACK');
+          }, 2500);
+          fastAckTimer.unref?.();
+        });
+
+        const raceOutcome = await Promise.race([
+          processingPromise
+            .then((r) => ({ kind: 'DONE' as const, r }))
+            .catch((err) => ({ kind: 'ERROR' as const, err })),
+          fastAckPromise.then(() => ({ kind: 'FAST_ACK' as const })),
+        ]);
+
+        if (fastAckTimer) clearTimeout(fastAckTimer);
         res.setHeader('Cache-Control', 'no-store');
-        return res.status(result.httpStatus).json(result.response);
+
+        if (raceOutcome.kind === 'DONE' && !timedOut) {
+          return res.status(raceOutcome.r.httpStatus).json(raceOutcome.r.response);
+        }
+        if (raceOutcome.kind === 'ERROR' && !timedOut) {
+          throw raceOutcome.err;
+        }
+
+        // Complete broker execution & Firestore webhook_logs update asynchronously without timing out TradingView
+        processingPromise.catch((bgErr: any) => {
+          console.error(
+            `[TRADINGVIEW_WEBHOOK][ASYNC_ERROR] ${bgErr?.message || String(bgErr)}`
+          );
+        });
+        return res.status(200).json({
+          success: true,
+          accepted: true,
+          status: 'ACCEPTED_PROCESSING',
+          executionStatus: 'RECEIVED',
+          message:
+            'TradingView webhook accepted and is processing asynchronously without blocking on Scrip Master download.',
+        });
       } catch (err: any) {
         return res.status(500).json({
           success: false,

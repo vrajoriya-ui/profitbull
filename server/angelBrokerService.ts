@@ -15,6 +15,10 @@ import {
   isPinnedProxyClientCode,
 } from './subscriberProxyService';
 
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
+
 const ipv4DnsLookup: typeof dns.lookup = ((
   hostname: string,
   options: any,
@@ -2532,7 +2536,7 @@ export class AngelBrokerService {
         {
           method: 'GET',
           headers: { Accept: 'application/json, text/html' },
-          timeoutMs: 15000,
+          timeoutMs: 30000,
           clientCode: this.clientCode || 'AACN805612',
           noFetchFallback: true,
         },
@@ -3468,8 +3472,13 @@ export class AngelBrokerService {
     const isAngelHost = targetUrl.hostname.toLowerCase() === 'apiconnect.angelone.in';
     const isAdminDirectSmartApiCall =
       isAngelHost && this.isAdminDirectClient(options.clientCode, options.subscriberEmail);
-    const baseTimeoutMs = options.timeoutMs || 12000;
-    const timeoutMs = isAngelHost ? Math.max(12000, baseTimeoutMs) : baseTimeoutMs;
+    const baseTimeoutMs = options.timeoutMs || 30000;
+    const timeoutMs =
+      isAngelHost && isAdminDirectSmartApiCall
+        ? Math.max(30000, baseTimeoutMs)
+        : isAngelHost
+        ? Math.max(12000, baseTimeoutMs)
+        : baseTimeoutMs;
 
     // Minimal per-subscriber dedicated static IP proxy hook (strictly isolated to subscriber sessions
     // and pinned clients like Lavi AABP960143 -> 82.38.233.67). Admin AACN805612 NEVER enters this path.
@@ -3580,6 +3589,7 @@ export class AngelBrokerService {
           );
 
           const hasRuntimeEnvProxy =
+            !isAdminDirectSmartApiCall &&
             process.env.NODE_USE_ENV_PROXY === '1' &&
             Boolean(process.env.HTTPS_PROXY || process.env.https_proxy);
 
@@ -3641,7 +3651,10 @@ export class AngelBrokerService {
         } catch (err: any) {
           lastIpv4Err = err;
           if (attempt < maxAttempts && isTransientSocketErr(err)) {
-            const backoffMs = isTimeoutRetryErr(err) ? 1000 : 300 * attempt;
+            const errCode = String(err?.cause?.code || err?.code || '').toUpperCase();
+            const isOneSecBackoff =
+              isTimeoutRetryErr(err) || errCode === 'ECONNRESET';
+            const backoffMs = isOneSecBackoff ? 1000 : 300 * attempt;
             await new Promise((r) => setTimeout(r, backoffMs));
             continue;
           }
@@ -3651,7 +3664,7 @@ export class AngelBrokerService {
 
       const ipv4Reason = describeOutboundNetworkError(lastIpv4Err, timeoutMs);
       const ipv4Stage = classifySmartApiNetworkStage(lastIpv4Err, false);
-      if (options.noFetchFallback) {
+      if (options.noFetchFallback || isAdminDirectSmartApiCall) {
         const directErr = new Error(
           `SmartAPI request to ${targetUrl.hostname} failed [${ipv4Stage}]: ${ipv4Reason}`
         );
@@ -3936,8 +3949,10 @@ export class AngelBrokerService {
       liveEgressIp = await this.probeDirectEgressIpViaIpify(4500);
     }
 
-    // Admin AACN805612 uses DIRECT_NAT routing (34.93.207.42 in asia-south1 Mumbai), NO proxy, 15s timeout, max 1 fast retry (1s backoff).
-    const loginTimeoutMs = Math.min(15000, Math.max(5000, params.timeoutMs || 15000));
+    // Admin AACN805612 uses DIRECT_NAT routing (34.93.207.42 in asia-south1 Mumbai), NO proxy, 30s timeout, max 1 fast retry (1s backoff on ETIMEDOUT/ECONNRESET).
+    const loginTimeoutMs = isAdminLogin
+      ? Math.min(35000, Math.max(30000, params.timeoutMs || 30000))
+      : Math.min(30000, Math.max(5000, params.timeoutMs || 15000));
     const maxLoginAttempts = isAdminLogin ? 2 : 1;
     const routeLabel = isAdminLogin ? 'DIRECT_NAT' : 'SUBSCRIBER';
     if (isAdminLogin) {
@@ -3987,14 +4002,16 @@ export class AngelBrokerService {
             `[ANGEL_SMARTAPI][LOGIN_FAIL] client=${cleanClientCode} stage=${stage} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} attempt=${attempt}/${maxLoginAttempts} elapsedMs=${elapsedMs} code=${errCode} detail=${detail}`
           );
         }
-        const isTimeoutErr =
+        const isRetryableLoginErr =
           !isProxyTunnelErr &&
           (stage === 'TIMEOUT' ||
-            /^(ETIMEDOUT|ECONNABORTED)$/.test(errCode) ||
-            /TIMEOUT|ETIMEDOUT|ECONNABORTED|timed out/i.test(String(err?.message || '')));
-        if (attempt < maxLoginAttempts && isTimeoutErr) {
+            /^(ETIMEDOUT|ECONNABORTED|ECONNRESET)$/.test(errCode) ||
+            /TIMEOUT|ETIMEDOUT|ECONNABORTED|ECONNRESET|timed out|socket hang up/i.test(
+              String(err?.message || '')
+            ));
+        if (attempt < maxLoginAttempts && isRetryableLoginErr) {
           console.error(
-            `[ANGEL_SMARTAPI][LOGIN_RETRY] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} waiting 1000ms before attempt ${attempt + 1}/${maxLoginAttempts}`
+            `[ANGEL_SMARTAPI][LOGIN_RETRY] client=${cleanClientCode} route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} code=${errCode} waiting 1000ms before attempt ${attempt + 1}/${maxLoginAttempts}`
           );
           await new Promise((r) => setTimeout(r, 1000));
           continue;
@@ -4552,7 +4569,7 @@ export class AngelBrokerService {
         clientCode: this.clientCode,
         mpin: this.mpin,
         totp: currentTotp,
-        timeoutMs: 15000,
+        timeoutMs: 30000,
       });
 
       const json = loginRes.json;
@@ -4699,7 +4716,7 @@ export class AngelBrokerService {
       const errorMessage: string = isProxyTunnel
         ? `SmartAPI unreachable through this container's runtime proxy tunnel [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
         : isTimeout
-        ? `SmartAPI login timed out after 15s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
+        ? `SmartAPI login timed out after 30s (max 1 retry) [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`
         : `SmartAPI login failed [stage=${stage}, route=${routeLabel}, egressIp=${egressIpLabel}]: ${loginErrMsg}${egressMismatchNote}`;
       this.lastAuthError = errorMessage;
       if (isPreviewSandboxProxyActive() && isProxyTunnel) {
@@ -5058,17 +5075,27 @@ export class AngelBrokerService {
         }
       );
 
+      const makeScripTimeoutErr = () => {
+        const timeoutErr = new Error(
+          `ETIMEDOUT after ${timeoutMs}ms reaching ${targetUrl.hostname} [DIRECT_NAT]`
+        );
+        (timeoutErr as any).code = 'ETIMEDOUT';
+        return timeoutErr;
+      };
+
       const hardTimer = setTimeout(() => {
-        req.destroy(new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname} [DIRECT_NAT]`));
+        req.destroy(makeScripTimeoutErr());
       }, timeoutMs + 250);
       hardTimer.unref?.();
 
       req.on('timeout', () => {
-        req.destroy(new Error(`TIMEOUT after ${timeoutMs}ms reaching ${targetUrl.hostname} [DIRECT_NAT]`));
+        req.destroy(makeScripTimeoutErr());
       });
       req.on('error', (err: any) => {
-        const code = err?.code ? ` [${err.code}]` : '';
-        finish(new Error(`${err?.message || 'Network error'}${code}`));
+        const code = err?.code ? String(err.code).toUpperCase() : '';
+        const wrapped = new Error(`${err?.message || 'Network error'}${code ? ` [${code}]` : ''}`);
+        if (code) (wrapped as any).code = code;
+        finish(wrapped);
       });
     });
   }
@@ -5119,26 +5146,42 @@ export class AngelBrokerService {
         let lastErrMsg = '';
 
         // Always fetch directly over DIRECT_NAT IPv4 with browser headers (no dead/removed proxy).
+        // Retry once with 1s backoff per host on ETIMEDOUT or ECONNRESET.
         for (const candidateUrl of SMARTAPI_SCRIP_MASTER_URLS) {
-          try {
-            const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 35000);
-            lastStatus = directRes.status;
-            if (directRes.status >= 200 && directRes.status < 300) {
-              const trimmed = directRes.bodyText.trim();
-              if (trimmed.startsWith('[')) {
-                const parsed = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) {
-                  list = parsed;
-                  break;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 35000);
+              lastStatus = directRes.status;
+              if (directRes.status >= 200 && directRes.status < 300) {
+                const trimmed = directRes.bodyText.trim();
+                if (trimmed.startsWith('[')) {
+                  const parsed = JSON.parse(trimmed);
+                  if (Array.isArray(parsed)) {
+                    list = parsed;
+                    break;
+                  }
                 }
+                lastErrMsg = `Unexpected Scrip Master payload from ${new URL(candidateUrl).hostname}`;
+              } else {
+                lastErrMsg = `HTTP ${directRes.status} from ${new URL(candidateUrl).hostname}`;
               }
-              lastErrMsg = `Unexpected Scrip Master payload from ${new URL(candidateUrl).hostname}`;
-            } else {
-              lastErrMsg = `Scrip Master HTTP ${directRes.status} from ${new URL(candidateUrl).hostname}`;
+              break;
+            } catch (fetchErr: any) {
+              const errCode = String(fetchErr?.code || '').toUpperCase();
+              const rawMsg = fetchErr?.message || String(fetchErr);
+              lastErrMsg = errCode && !rawMsg.includes(errCode) ? `${errCode}: ${rawMsg}` : rawMsg;
+              const isRetryable =
+                attempt === 1 &&
+                (/^(ETIMEDOUT|ECONNRESET)$/.test(errCode) ||
+                  /ETIMEDOUT|ECONNRESET|TIMEOUT/i.test(rawMsg));
+              if (isRetryable) {
+                await new Promise((r) => setTimeout(r, 1000));
+                continue;
+              }
+              break;
             }
-          } catch (fetchErr: any) {
-            lastErrMsg = fetchErr?.message || String(fetchErr);
           }
+          if (Array.isArray(list)) break;
         }
 
         if (!Array.isArray(list)) {
@@ -5345,15 +5388,9 @@ export class AngelBrokerService {
         this.scripMasterLastError = msg;
         if (shouldLog) {
           this.scripMasterLastLogAt = nowMs;
-          if (/HTTP 403/i.test(msg)) {
-            console.warn(
-              `[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] HTTP 403 [route=DIRECT_NAT] (${msg}); retrying in ${nextRetryMin} min and relying on authenticated searchScrip fallback.`
-            );
-          } else {
-            console.warn(
-              `[SENSEX_BFO][SCRIP_MASTER_LOAD_DEFERRED] ${msg} [route=DIRECT_NAT] (attempt=${this.scripMasterFailureCount}, retrying in ${nextRetryMin} min; searchScrip fallback active).`
-            );
-          }
+          console.warn(
+            `[SENSEX_BFO][SCRIP_MASTER_LOAD_FAILED] ${msg} [route=DIRECT_NAT, attempt=${this.scripMasterFailureCount}, nextRetry=${nextRetryMin}m, searchScripFallback=ACTIVE]`
+          );
         }
       } finally {
         this.scripMasterLoadingPromise = null;
@@ -5978,6 +6015,8 @@ export class AngelBrokerService {
     quantity: number;
     lots?: number;
     forceRefresh?: boolean;
+    skipScripMasterDownload?: boolean;
+    ctx?: AngelBrokerSessionContext;
   }): Promise<
     | {
         valid: true;
@@ -5999,7 +6038,13 @@ export class AngelBrokerService {
   > {
     const cleanSym = String(params.tradingsymbol || '').trim().toUpperCase();
     const cleanToken = String(params.symboltoken || '').trim();
-    await this.ensureScripMasterLoaded(Boolean(params.forceRefresh));
+    if (params.skipScripMasterDownload) {
+      if (this.bfoSensexContracts.length === 0) {
+        this.ensureScripMasterLoaded(false).catch(() => {});
+      }
+    } else {
+      await this.ensureScripMasterLoaded(Boolean(params.forceRefresh));
+    }
     const nowMs = Date.now();
     let entry =
       this.bfoSensexContracts.find(
@@ -6008,8 +6053,8 @@ export class AngelBrokerService {
           (cleanToken && !cleanToken.startsWith('FALLBACK_') && c.token === cleanToken)
       ) || null;
 
-    // Retry once with forced Scrip Master refresh if token looks missing or expired
-    if (!entry || entry.expiryMs < nowMs) {
+    // Retry once with Scrip Master refresh if token looks missing or expired (respects 5–10 min backoff)
+    if (!params.skipScripMasterDownload && (!entry || entry.expiryMs < nowMs)) {
       await this.ensureScripMasterLoaded(true);
       entry =
         this.bfoSensexContracts.find(
@@ -6017,6 +6062,31 @@ export class AngelBrokerService {
             (cleanSym && c.symbol === cleanSym) ||
             (cleanToken && !cleanToken.startsWith('FALLBACK_') && c.token === cleanToken)
         ) || null;
+    }
+
+    // Authenticated Angel One searchScrip fallback for BFO SENSEX when bulk Scrip Master fails/is missing
+    if ((!entry || entry.expiryMs < nowMs) && cleanSym) {
+      const liveBfo = await this.searchScripLive('BFO', cleanSym, params.ctx);
+      if (liveBfo && liveBfo.symboltoken && !liveBfo.symboltoken.startsWith('FALLBACK_')) {
+        const liveLotSize = 20;
+        const requestedLots =
+          typeof params.lots === 'number' && Number.isFinite(params.lots) && params.lots >= 1
+            ? Math.floor(params.lots)
+            : Math.max(1, Math.round(Math.max(1, params.quantity) / liveLotSize));
+        const alignedQuantity = requestedLots * liveLotSize;
+        return {
+          valid: true,
+          exchange: 'BFO',
+          tradingsymbol: liveBfo.tradingsymbol,
+          symboltoken: liveBfo.symboltoken,
+          lotSize: liveLotSize,
+          tickSize: 0.05,
+          freezeQty: 1000,
+          expiryRaw: '',
+          alignedQuantity,
+          alignedLots: requestedLots,
+        };
+      }
     }
 
     if (!entry || entry.expiryMs < nowMs || !entry.token || entry.token.startsWith('FALLBACK_')) {
@@ -6501,6 +6571,7 @@ export class AngelBrokerService {
         symboltoken: order.symboltoken,
         quantity,
         lots: order.lots,
+        ctx,
       });
       if (!bfoValidation.valid) {
         activeTel.lastApiResponse = {

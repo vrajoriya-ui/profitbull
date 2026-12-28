@@ -1263,6 +1263,8 @@ async function resolveWebhookSmartApiContract(params: {
       tradingsymbol: candidate.tradingsymbol,
       quantity: params.lockedLots * 20,
       lots: params.lockedLots,
+      skipScripMasterDownload: true,
+      ctx: adminCtx,
     });
     if (!validation.valid) {
       return {
