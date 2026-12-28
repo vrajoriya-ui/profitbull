@@ -92,8 +92,11 @@ import {
   getRecentWebhookLogs,
   getTradingViewWebhookConfig,
   handleIncomingTradingViewWebhook,
+  parseTradingViewWebhookRawBody,
   resolveConfiguredTradingViewSecret,
   setTradingViewLiveExecution,
+  verifyTradingViewSecretSync,
+  warmTradingViewSecretCache,
 } from './server/tradingViewWebhookService.ts';
 import type { Request, Response, NextFunction } from 'express';
 
@@ -413,65 +416,100 @@ async function startServer() {
 
   // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX & MCX:NATURALGAS1!)
   // Supports both /api/webhooks/tradingview and /api/webhooks/tradingview/ plus text/plain & application/json.
-  // Logs EVERY incoming POST hit to Firestore `webhook_logs` BEFORE secret validation, rules, or broker calls.
+  // Validates payload & secret synchronously, returns HTTP 200 ACCEPTED immediately (<100ms),
+  // and runs all broker/Scrip Master/ATR SL/TSL/DB work in a detached setImmediate background task.
   app.post(
     ['/api/webhooks/tradingview', '/api/webhooks/tradingview/'],
     adminRateLimiter,
-    async (req, res) => {
+    (req, res) => {
+      const ackStartedAt = Date.now();
+      const rawInput = req.body;
+      const headerSecret = req.headers['x-webhook-secret'];
+      const querySecret = req.query?.secret;
+      const contentType = String(req.headers['content-type'] || '');
+
       try {
-        const processingPromise = handleIncomingTradingViewWebhook({
-          rawInput: req.body,
-          headerSecret: req.headers['x-webhook-secret'],
-          querySecret: req.query?.secret,
-          contentType: String(req.headers['content-type'] || ''),
-        });
-
-        let timedOut = false;
-        let fastAckTimer: ReturnType<typeof setTimeout> | null = null;
-        const fastAckPromise = new Promise<'FAST_ACK'>((resolve) => {
-          fastAckTimer = setTimeout(() => {
-            timedOut = true;
-            resolve('FAST_ACK');
-          }, 2500);
-          fastAckTimer.unref?.();
-        });
-
-        const raceOutcome = await Promise.race([
-          processingPromise
-            .then((r) => ({ kind: 'DONE' as const, r }))
-            .catch((err) => ({ kind: 'ERROR' as const, err })),
-          fastAckPromise.then(() => ({ kind: 'FAST_ACK' as const })),
-        ]);
-
-        if (fastAckTimer) clearTimeout(fastAckTimer);
         res.setHeader('Cache-Control', 'no-store');
+        const parsed = parseTradingViewWebhookRawBody(rawInput);
+        const payload = parsed.payload || {};
+        const ackSymbol = String(payload.symbol || 'UNKNOWN').trim().slice(0, 48) || 'UNKNOWN';
+        const ackAction = String(payload.action || 'UNKNOWN').trim().slice(0, 32) || 'UNKNOWN';
 
-        if (raceOutcome.kind === 'DONE' && !timedOut) {
-          return res.status(raceOutcome.r.httpStatus).json(raceOutcome.r.response);
-        }
-        if (raceOutcome.kind === 'ERROR' && !timedOut) {
-          throw raceOutcome.err;
-        }
-
-        // Complete broker execution & Firestore webhook_logs update asynchronously without timing out TradingView
-        processingPromise.catch((bgErr: any) => {
-          console.error(
-            `[TRADINGVIEW_WEBHOOK][ASYNC_ERROR] ${bgErr?.message || String(bgErr)}`
+        if (parsed.parseMode === 'empty') {
+          const ackMs = Date.now() - ackStartedAt;
+          console.log(
+            `[WEBHOOK_ACK][FAST] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
           );
-        });
-        return res.status(200).json({
-          success: true,
-          accepted: true,
-          status: 'ACCEPTED_PROCESSING',
-          executionStatus: 'RECEIVED',
-          message:
-            'TradingView webhook accepted and is processing asynchronously without blocking on Scrip Master download.',
+          return res.status(400).json({
+            success: false,
+            errorCode: 'EMPTY_WEBHOOK_PAYLOAD',
+            error: 'Empty webhook payload received.',
+          });
+        }
+
+        const providedSecret =
+          (payload.secret !== undefined && String(payload.secret).trim() !== ''
+            ? payload.secret
+            : undefined) ??
+          headerSecret ??
+          querySecret ??
+          '';
+
+        const secretCheck = verifyTradingViewSecretSync(providedSecret);
+        if (!secretCheck.ok) {
+          const ackMs = Date.now() - ackStartedAt;
+          console.log(
+            `[WEBHOOK_ACK][FAST] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
+          );
+          return res.status(secretCheck.statusCode).json({
+            success: false,
+            errorCode: secretCheck.errorCode,
+            error: secretCheck.error,
+          });
+        }
+
+        // Send HTTP 200 ACK immediately BEFORE any Angel One, Scrip Master, ATR, order, or DB calls
+        res.status(200).json({ success: true, status: 'ACCEPTED' });
+        const ackMs = Date.now() - ackStartedAt;
+        console.log(
+          `[WEBHOOK_ACK][FAST] status=200 symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${ackMs}`
+        );
+
+        // Execute all trade processing, login/retry, order placement, DB writes, and ATR SL/TSL asynchronously
+        setImmediate(() => {
+          void (async () => {
+            const bgStartedAt = Date.now();
+            console.log(
+              `[WEBHOOK_BG][START] symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode}`
+            );
+            try {
+              const bgRes = await handleIncomingTradingViewWebhook({
+                rawInput,
+                headerSecret,
+                querySecret,
+                contentType,
+              });
+              console.log(
+                `[WEBHOOK_BG][DONE] symbol=${ackSymbol} action=${ackAction} httpStatus=${bgRes.httpStatus} status=${bgRes.response.status} elapsedMs=${Date.now() - bgStartedAt}`
+              );
+            } catch (bgErr: any) {
+              console.error(
+                `[WEBHOOK_BG][ERROR] symbol=${ackSymbol} action=${ackAction} elapsedMs=${Date.now() - bgStartedAt} reason=${bgErr?.message || String(bgErr)}`
+              );
+            }
+          })();
         });
       } catch (err: any) {
-        return res.status(500).json({
-          success: false,
-          error: err?.message || 'TradingView webhook processing error.',
-        });
+        const ackMs = Date.now() - ackStartedAt;
+        console.error(
+          `[WEBHOOK_ACK][FAST] status=500 elapsedMs=${ackMs} reason=${err?.message || String(err)}`
+        );
+        if (!res.headersSent) {
+          return res.status(500).json({
+            success: false,
+            error: err?.message || 'TradingView webhook processing error.',
+          });
+        }
       }
     }
   );
@@ -8899,6 +8937,7 @@ async function startServer() {
       );
     });
     startPersistentSessionWatchdog(persistentSessionHooks);
+    void warmTradingViewSecretCache();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;

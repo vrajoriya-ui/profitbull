@@ -449,13 +449,18 @@ export function parseTradingViewWebhookRawBody(rawInput: unknown): ParsedWebhook
   };
 }
 
+let cachedConfiguredWebhookSecret: string | null = null;
+
 /**
  * Resolves TV_WEBHOOK_SECRET from environment variables first, with an optional
  * trimmed fallback from Firestore `app_config/tradingview_webhook` if configured there.
  */
 export async function resolveConfiguredTradingViewSecret(): Promise<string> {
   const envSecret = String(process.env.TV_WEBHOOK_SECRET || '').trim();
-  if (envSecret) return envSecret;
+  if (envSecret) {
+    cachedConfiguredWebhookSecret = envSecret;
+    return envSecret;
+  }
 
   try {
     const db = getAdminFirestore();
@@ -466,13 +471,77 @@ export async function resolveConfiguredTradingViewSecret(): Promise<string> {
     if (snap.exists) {
       const data = snap.data() || {};
       const fsSecret = String(data.webhookSecret || data.tvWebhookSecret || '').trim();
-      if (fsSecret) return fsSecret;
+      if (fsSecret) {
+        cachedConfiguredWebhookSecret = fsSecret;
+        return fsSecret;
+      }
     }
   } catch {
     // Non-fatal fallback
   }
 
   return '';
+}
+
+export async function warmTradingViewSecretCache(): Promise<void> {
+  try {
+    await resolveConfiguredTradingViewSecret();
+  } catch {
+    // Non-fatal warm failure; background handler performs strict async check
+  }
+}
+
+function constantTimeSecretEqual(expected: string, provided: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  return (
+    expectedBuf.length === providedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, providedBuf)
+  );
+}
+
+/**
+ * Synchronous secret validation for the fast-ACK webhook path.
+ * Uses process.env.TV_WEBHOOK_SECRET or the boot-warmed in-memory Firestore cache.
+ * If neither is populated yet (rare cold-boot window), returns deferredAuth=true so
+ * the HTTP 200 ACK stays <100ms while the background handler enforces strict async auth.
+ */
+export function verifyTradingViewSecretSync(providedSecretRaw: unknown): {
+  ok: boolean;
+  statusCode: number;
+  errorCode?: string;
+  error?: string;
+  deferredAuth?: boolean;
+} {
+  const configuredSecret =
+    String(process.env.TV_WEBHOOK_SECRET || '').trim() ||
+    cachedConfiguredWebhookSecret ||
+    '';
+
+  if (!configuredSecret) {
+    return { ok: true, statusCode: 200, deferredAuth: true };
+  }
+
+  const providedSecret = String(providedSecretRaw ?? '').trim();
+  if (!providedSecret) {
+    return {
+      ok: false,
+      statusCode: 401,
+      errorCode: 'UNAUTHORIZED_WEBHOOK',
+      error: 'Unauthorized: Missing webhook secret in JSON payload or x-webhook-secret header.',
+    };
+  }
+
+  if (!constantTimeSecretEqual(configuredSecret, providedSecret)) {
+    return {
+      ok: false,
+      statusCode: 401,
+      errorCode: 'UNAUTHORIZED_WEBHOOK',
+      error: 'Unauthorized: Incoming webhook secret does not match TV_WEBHOOK_SECRET.',
+    };
+  }
+
+  return { ok: true, statusCode: 200 };
 }
 
 export async function verifyTradingViewSecret(providedSecretRaw: unknown): Promise<{
@@ -502,12 +571,7 @@ export async function verifyTradingViewSecret(providedSecretRaw: unknown): Promi
     };
   }
 
-  const expectedBuf = Buffer.from(configuredSecret, 'utf8');
-  const providedBuf = Buffer.from(providedSecret, 'utf8');
-  if (
-    expectedBuf.length !== providedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, providedBuf)
-  ) {
+  if (!constantTimeSecretEqual(configuredSecret, providedSecret)) {
     return {
       ok: false,
       statusCode: 401,
