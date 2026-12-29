@@ -1393,46 +1393,67 @@ async function resolveWebhookSmartApiContract(params: {
   };
 
   if (params.target.route === 'SENSEX_BFO') {
-    const candidate = await sensexOptionsEngine
-      .getBestWebhookCandidate(params.mappedAction)
-      .catch(() => null);
-    if (!candidate) {
+    await angelBrokerService.ensureScripMasterLoaded().catch(() => {});
+
+    // Determine target strike from live BSE SENSEX spot (token 99919000) or fallback chain candidate
+    let targetStrike: number | null = null;
+    const spotRes = await angelBrokerService.fetchLiveLtpWithDetails(
+      'BSE',
+      'SENSEX',
+      '99919000',
+      adminCtx,
+      { preferGetLtpDataFirst: true, maxRetries: 2 }
+    );
+    if (spotRes.ltp && Number.isFinite(spotRes.ltp) && spotRes.ltp > 0) {
+      targetStrike = calculateATMStrike(Number(spotRes.ltp), 'SENSEX');
+    } else {
+      const candidate = await sensexOptionsEngine
+        .getBestWebhookCandidate(params.mappedAction)
+        .catch(() => null);
+      const strikeMatch = candidate?.tradingsymbol?.match(/(\d{5,6})(?:CE|PE)$/i);
+      const parsedStrike = strikeMatch ? Number(strikeMatch[1]) : 0;
+      if (Number.isFinite(parsedStrike) && parsedStrike > 0) {
+        targetStrike = parsedStrike;
+      }
+    }
+
+    // Filter cached Scrip Master directly by exch_seg=BFO, name=SENSEX, instrumenttype=OPTIDX, expiry>=now, CE/PE, nearest strike
+    const bfoLookup = angelBrokerService.findNearestBfoSensexOptionContract(
+      params.mappedAction,
+      targetStrike
+    );
+    if (!bfoLookup.contract) {
+      const counts = angelBrokerService.getScripMasterCounts();
+      const errDetail = counts.lastError ? ` | lastLoadError=${counts.lastError}` : '';
       return {
         ok: false,
-        error: `Symbol token lookup failed: No active BFO SENSEX ${params.mappedAction} option contract found from live chain / Scrip Master.`,
+        error: `BFO Scrip Master lookup failed for SENSEX (${params.mappedAction}): No active unexpired BFO SENSEX OPTIDX ${params.mappedAction} contract found [totalMatching=${bfoLookup.totalMatching}, unexpired=${bfoLookup.unexpiredMatching}, BFO=${counts.bfoSensexCount}, NFO_OPT=${counts.nfoOptKeys}, MCX_OPT=${counts.mcxOptKeys}]${errDetail}`,
       };
     }
 
-    const validation = await angelBrokerService.validateSensexContractFromScripMaster({
-      tradingsymbol: candidate.tradingsymbol,
-      quantity: params.lockedLots * 20,
-      lots: params.lockedLots,
-      skipScripMasterDownload: true,
-      ctx: adminCtx,
-    });
-    if (!validation.valid) {
-      return {
-        ok: false,
-        error: `BFO Scrip Master validation failed for ${candidate.tradingsymbol}: ${validation.message}`,
-      };
-    }
-
-    const lotSize = validation.lotSize > 0 ? validation.lotSize : 20;
-    const tickSize = validation.tickSize >= 0.01 ? validation.tickSize : 0.05;
+    const picked = bfoLookup.contract;
+    const lotSize = picked.lotsize > 0 ? picked.lotsize : 20;
+    const tickSize = picked.tickSize >= 0.01 ? picked.tickSize : 0.05;
     const totalUnits = lotSize * params.lockedLots;
-    const liveLtp = await angelBrokerService
-      .fetchLiveLtp('BFO', validation.tradingsymbol, validation.symboltoken, adminCtx)
-      .catch(() => null);
+    const optLtpRes = await angelBrokerService.fetchLiveLtpWithDetails(
+      'BFO',
+      picked.symbol,
+      picked.token,
+      adminCtx,
+      { maxRetries: 2 }
+    );
     const ltp =
-      liveLtp && Number.isFinite(liveLtp) && liveLtp > 0 ? Number(liveLtp) : null;
+      optLtpRes.ltp && Number.isFinite(optLtpRes.ltp) && optLtpRes.ltp > 0
+        ? Number(optLtpRes.ltp)
+        : null;
     const limitPrice = ltp ? roundToTick(ltp * (1 + params.limitBufferPct), tickSize) : 0;
 
     return {
       ok: true,
       contract: {
         exchange: 'BFO',
-        tradingsymbol: validation.tradingsymbol,
-        symboltoken: validation.symboltoken,
+        tradingsymbol: picked.symbol,
+        symboltoken: picked.token,
         lotSize,
         tickSize,
         orderQuantityForApi: totalUnits,
@@ -2820,7 +2841,7 @@ export async function handleIncomingTradingViewWebhook(params: {
         const errCode = orderRes.errorCode || 'BROKER_REJECTED';
         const errMsg = sanitizeText(
           orderRes.message || 'Angel One SmartAPI rejected the order.',
-          220
+          10000
         );
         accountResults.push({
           account: acct.account,
@@ -2843,7 +2864,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       }
     } catch (err: any) {
       const errCode = err?.errorCode || 'EXECUTION_EXCEPTION';
-      const errMsg = sanitizeText(err?.message || 'Unexpected SmartAPI execution error.', 220);
+      const errMsg = sanitizeText(err?.message || 'Unexpected SmartAPI execution error.', 10000);
       accountResults.push({
         account: acct.account,
         role: acct.role,
@@ -2896,7 +2917,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       tradingsymbol: resolvedContract.tradingsymbol,
       orderId: combinedOrderId,
       accountResults,
-      errorReason: sanitizeText(summaryText, 480),
+      errorReason: sanitizeText(summaryText, 10000),
     });
   }
 
@@ -2914,7 +2935,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     tradingsymbol: resolvedContract.tradingsymbol,
     orderId: null,
     accountResults,
-    errorReason: sanitizeText(combinedErr, 480),
+    errorReason: sanitizeText(combinedErr, 10000),
   });
 }
 

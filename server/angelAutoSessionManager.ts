@@ -114,14 +114,19 @@ class AngelAutoSessionManager {
       const vaultCreds = systemConfigVaultService.getDecryptedVault();
       let { clientId, apiKey, mpin, totpSecret, verifiedStaticIpv4 } = vaultCreds;
 
-      // Cloud Run cold-start fallback: hydrate encrypted credentials from Firestore if local SQLite vault is empty
-      if (!clientId || !apiKey || !mpin || !totpSecret) {
-        const persisted = await getDecryptedPersistentSession(ADMIN_PERSISTENT_SESSION_ID);
-        if (persisted && persisted.keepAliveOnLogout) {
-          clientId = clientId || persisted.clientCode;
-          apiKey = apiKey || persisted.apiKey;
-          mpin = mpin || persisted.mpin;
-          totpSecret = totpSecret || persisted.totpSecret;
+      // Sync newer credentials from Persistent_Broker_Sessions if SQLite vault is empty OR holds a stale MPIN
+      const persisted = await getDecryptedPersistentSession(ADMIN_PERSISTENT_SESSION_ID);
+      if (persisted && persisted.keepAliveOnLogout) {
+        const persistedTime = Date.parse(persisted.updatedAt || '') || 0;
+        const vaultTime = Date.parse(vaultCreds.sessionUpdatedAt || '') || 0;
+        const vaultIsEmpty = !clientId || !apiKey || !mpin || !totpSecret;
+        const vaultFailedLast = systemConfigVaultService.getPublicVault().lastAutoLoginStatus === 'FAILED';
+        const hasDifferentMpin = Boolean(persisted.mpin && persisted.mpin !== mpin);
+        if (vaultIsEmpty || (hasDifferentMpin && (vaultFailedLast || persistedTime >= vaultTime))) {
+          clientId = persisted.clientCode || clientId;
+          apiKey = persisted.apiKey || apiKey;
+          mpin = persisted.mpin || mpin;
+          totpSecret = persisted.totpSecret || totpSecret;
         }
       }
 

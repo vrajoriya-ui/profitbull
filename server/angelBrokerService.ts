@@ -5177,11 +5177,11 @@ export class AngelBrokerService {
         let lastErrMsg = '';
 
         // Always fetch directly over DIRECT_NAT IPv4 with browser headers (no dead/removed proxy).
-        // Short 15s timeout with 2 retries (1s / 2s backoff) per host on transient errors.
+        // OpenAPIScripMaster.json is ~21MB uncompressed (~3-4MB gzipped), so use 45s timeout with retry on transient errors.
         for (const candidateUrl of SMARTAPI_SCRIP_MASTER_URLS) {
           for (let attempt = 1; attempt <= 2; attempt++) {
             try {
-              const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 15000);
+              const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 45000);
               lastStatus = directRes.status;
               if (directRes.status >= 200 && directRes.status < 300) {
                 const trimmed = directRes.bodyText.trim();
@@ -5387,6 +5387,9 @@ export class AngelBrokerService {
         this.scripMasterLastFailedAt = 0;
         this.scripMasterFailureCount = 0;
         this.saveScripMasterCacheToDisk();
+        console.log(
+          `[SCRIP_MASTER][LOADED] totalRows=${list.length} BFO_SENSEX=${nextBfoSensexList.length} BFO_OPT_KEYS=${nextBfoOptIndex.size} NFO_OPT_KEYS=${nextIndex.size} NFO_FUT_KEYS=${nextNfoFutIndex.size} MCX_OPT_KEYS=${nextMcxOptIndex.size} MCX_FUT_KEYS=${nextMcxFutIndex.size} date=${this.scripMasterLoadedIstDate}`
+        );
         if (nextBfoSensexList.length === 0) {
           console.warn(
             `[SENSEX_BFO][TOKEN_MISSING_OR_EXPIRED] OpenAPIScripMaster loaded (${list.length} rows) on ${this.scripMasterLoadedIstDate} IST but 0 active BFO SENSEX OPTIDX contracts were found.`
@@ -5456,6 +5459,94 @@ export class AngelBrokerService {
       .replace(/\s+/g, '')
       .replace(/(?:1!|2!|!)$/, '')
       .trim();
+  }
+
+  /**
+   * Returns current in-memory Scrip Master counts for startup logs and webhook_logs diagnostics.
+   */
+  public getScripMasterCounts(): {
+    loaded: boolean;
+    loadedIstDate: string;
+    bfoSensexCount: number;
+    bfoOptKeys: number;
+    nfoOptKeys: number;
+    nfoFutKeys: number;
+    mcxOptKeys: number;
+    mcxFutKeys: number;
+    lastError: string | null;
+  } {
+    return {
+      loaded: this.scripMasterLoadedAt > 0,
+      loadedIstDate: this.scripMasterLoadedIstDate,
+      bfoSensexCount: this.bfoSensexContracts.length,
+      bfoOptKeys: this.bfoOptionIndex.size,
+      nfoOptKeys: this.nfoOptionIndex.size,
+      nfoFutKeys: this.nfoFutureIndex.size,
+      mcxOptKeys: this.mcxOptionIndex.size,
+      mcxFutKeys: this.mcxFutureIndex.size,
+      lastError: this.scripMasterLastError,
+    };
+  }
+
+  /**
+   * Directly filters cached Angel One Scrip Master for BFO SENSEX OPTIDX contracts
+   * matching unexpired expiry (>= now), CE/PE option type, and strike nearest to targetStrike.
+   * Always returns the exact `symbol` and `token` from Angel One's record.
+   */
+  public findNearestBfoSensexOptionContract(
+    optType: 'CE' | 'PE',
+    targetStrike?: number | null
+  ): {
+    contract: ScripMasterOptionEntry | null;
+    totalMatching: number;
+    unexpiredMatching: number;
+  } {
+    const nowMs = Date.now();
+    const seen = new Set<string>();
+    const allMatching: ScripMasterOptionEntry[] = [];
+
+    const consider = (entry: ScripMasterOptionEntry) => {
+      if (!entry || seen.has(entry.token)) return;
+      if (entry.exch_seg !== 'BFO') return;
+      if (entry.instrumenttype !== 'OPTIDX') return;
+      const upperName = String(entry.name || '').toUpperCase().trim();
+      const upperSym = String(entry.symbol || '').toUpperCase().trim();
+      const isSensex = upperName === 'SENSEX' || (/^SENSEX\d/.test(upperSym) && !upperSym.startsWith('SENSEX50'));
+      if (!isSensex) return;
+      if (entry.optionType !== optType && !upperSym.endsWith(optType)) return;
+      seen.add(entry.token);
+      allMatching.push(entry);
+    };
+
+    for (const entry of this.bfoSensexContracts) consider(entry);
+    for (const bucket of this.bfoOptionIndex.values()) {
+      for (const entry of bucket) consider(entry);
+    }
+
+    const unexpired = allMatching.filter((e) => e.expiryMs >= nowMs);
+    if (unexpired.length === 0) {
+      return { contract: null, totalMatching: allMatching.length, unexpiredMatching: 0 };
+    }
+
+    unexpired.sort((a, b) => a.expiryMs - b.expiryMs);
+    // Prefer nearest expiry that still has > 10 minutes remaining
+    const preferredExpiryMs =
+      unexpired.find((e) => e.expiryMs - nowMs > 10 * 60 * 1000)?.expiryMs ?? unexpired[0].expiryMs;
+    const sameExpiry = unexpired.filter((e) => e.expiryMs === preferredExpiryMs);
+
+    if (targetStrike && Number.isFinite(targetStrike) && targetStrike > 0) {
+      sameExpiry.sort(
+        (a, b) => Math.abs(a.strike - targetStrike) - Math.abs(b.strike - targetStrike)
+      );
+    } else {
+      sameExpiry.sort((a, b) => a.strike - b.strike);
+    }
+
+    return {
+      contract: sameExpiry[0] || unexpired[0],
+      totalMatching: allMatching.length,
+      unexpiredMatching: unexpired.length,
+    };
   }
 
   /**
