@@ -3,8 +3,8 @@ import {
   placeInitialBrokerSlWithFailClosed,
   trailBrokerSlUpwardOnly,
 } from './brokerStopLossGuard';
-import { getAdminFirestore, APP_CONFIG_COLLECTION } from './firebaseAdminFirestore';
-import { getGlobalRiskProtectionConfig } from './globalRiskProtectionService';
+import { adminTradingStrategyStore } from './adminTradingStrategyStore';
+import { getIstClockParts } from './globalRiskProtectionService';
 
 export interface OhlcvCandle {
   timestamp: string;
@@ -45,43 +45,42 @@ interface TrackedWebhookAtrPosition {
   underlyingSymbol: string;
   quantity: number;
   lots: number;
+  lotSize: number;
   producttype: 'INTRADAY' | 'CARRYFORWARD';
   executionMode: 'BROKER_LIVE' | 'PAPER_TRADING';
   entryOrderId: string;
   slOrderId: string | null;
   entryPrice: number;
+  riskDistance: number;
   atr: number;
+  ema9: number | null;
   atrMultiplier: number;
   atrSource: 'ATR_14_5M' | 'FALLBACK_SL_PCT';
   initialSL: number;
   currentSL: number;
   highestLTP: number;
-  targetPrice: number;
+  breakevenApplied: boolean;
+  partialExitApplied: boolean;
+  partialExitOrderId: string | null;
   tickSize: number;
   lastModifyAtMs: number;
   registeredAtMs: number;
   ctx?: AngelBrokerSessionContext;
 }
 
-const ATR_CACHE_TTL_MS = 60_000;
+const INDICATOR_CACHE_TTL_MS = 60_000;
 const TSL_POLL_INTERVAL_MS = 15_000;
 const TSL_MODIFY_COOLDOWN_MS = 10_000;
 const MAX_POSITION_WATCH_AGE_MS = 24 * 60 * 60 * 1000;
-const ADMIN_SETTINGS_CACHE_TTL_MS = 60_000;
 
-const atrCache = new Map<
+const indicatorCache = new Map<
   string,
-  { atr: number; cachedAtMs: number }
+  { atr: number | null; ema9: number | null; cachedAtMs: number }
 >();
 const trackedWebhookPositions = new Map<string, TrackedWebhookAtrPosition>();
 
 let watcherTimer: ReturnType<typeof setInterval> | null = null;
 let watcherTickInFlight = false;
-let adminSlSettingsCache: {
-  cachedAtMs: number;
-  atrMultiplier: number;
-  defaultSlPct: number;
-} | null = null;
 
 export function roundToOptionTick(value: number, tick = 0.05): number {
   const safeTick = Number.isFinite(tick) && tick >= 0.01 ? tick : 0.05;
@@ -91,8 +90,6 @@ export function roundToOptionTick(value: number, tick = 0.05): number {
 
 /**
  * Computes Wilder's 14-period Average True Range (ATR(14)) from OHLCV candles.
- * Uses standard Wilder smoothing when >= 15 candles exist, or SMA of True Range
- * when 2..14 valid candles exist so freshly listed intraday contracts still work.
  */
 export function calculateAtr14(candles: OhlcvCandle[], period = 14): number | null {
   if (!Array.isArray(candles) || candles.length < 2) return null;
@@ -134,6 +131,24 @@ export function calculateAtr14(candles: OhlcvCandle[], period = 14): number | nu
   return Number.isFinite(atr) && atr > 0 ? Number(atr.toFixed(4)) : null;
 }
 
+/**
+ * Computes 9-period Exponential Moving Average (5m EMA 9) from OHLCV closes.
+ */
+export function calculateEma(candles: OhlcvCandle[], period = 9): number | null {
+  if (!Array.isArray(candles)) return null;
+  const closes = candles
+    .map((c) => Number(c.close))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  if (closes.length < period) return null;
+
+  const k = 2 / (period + 1);
+  let ema = closes.slice(0, period).reduce((sum, v) => sum + v, 0) / period;
+  for (let i = period; i < closes.length; i++) {
+    ema = closes[i] * k + ema * (1 - k);
+  }
+  return Number.isFinite(ema) && ema > 0 ? Number(ema.toFixed(4)) : null;
+}
+
 function formatIstAngelCandleDate(date: Date): string {
   const ist = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
   const yyyy = ist.getUTCFullYear();
@@ -144,87 +159,25 @@ function formatIstAngelCandleDate(date: Date): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
-async function resolveAtrSlSettings(
-  underlyingSymbol: string
-): Promise<{ atrMultiplier: number; defaultSlPct: number }> {
-  const globalRisk = getGlobalRiskProtectionConfig();
-  const baseMultiplier =
-    Number.isFinite(globalRisk.tslAtrMultiplier) && globalRisk.tslAtrMultiplier > 0
-      ? Number(globalRisk.tslAtrMultiplier)
-      : 1.5;
-
-  const nowMs = Date.now();
-  if (adminSlSettingsCache && nowMs - adminSlSettingsCache.cachedAtMs < ADMIN_SETTINGS_CACHE_TTL_MS) {
-    return {
-      atrMultiplier: adminSlSettingsCache.atrMultiplier,
-      defaultSlPct: adminSlSettingsCache.defaultSlPct,
-    };
-  }
-
-  let atrMultiplier = baseMultiplier;
-  let defaultSlPct = 15; // Safe ProfitBull long-option default SL %
-
-  try {
-    const db = getAdminFirestore();
-    if (db) {
-      const snap = await db.collection(APP_CONFIG_COLLECTION).doc('global_admin_settings').get();
-      if (snap.exists) {
-        const data = snap.data() as Record<string, any>;
-        const symKey = String(underlyingSymbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-        const customMult = Number(
-          data?.symbolAtrMultipliers?.[symKey] ??
-            data?.atrSlMultiplier ??
-            data?.atr_sl_multiplier ??
-            data?.tslAtrMultiplier
-        );
-        if (Number.isFinite(customMult) && customMult >= 0.5 && customMult <= 5) {
-          atrMultiplier = customMult;
-        }
-        const customSlPct = Number(
-          data?.symbolDefaultSlPct?.[symKey] ??
-            data?.defaultSlPct ??
-            data?.default_sl_pct ??
-            data?.stopLossPct ??
-            data?.stop_loss_pct
-        );
-        if (Number.isFinite(customSlPct) && customSlPct >= 1 && customSlPct <= 50) {
-          defaultSlPct = customSlPct;
-        }
-      }
-    }
-  } catch {
-    // Non-fatal: fall back cleanly to global risk config & 15% default
-  }
-
-  adminSlSettingsCache = {
-    cachedAtMs: nowMs,
-    atrMultiplier,
-    defaultSlPct,
-  };
-  return { atrMultiplier, defaultSlPct };
-}
-
 /**
- * Fetches 5-minute historical candles from Angel One SmartAPI for the executed contract
- * (cached for 60s per exchange/symboltoken to respect Angel One rate limits) and computes ATR(14).
+ * Fetches 5-minute candles once per minute (cached 60s) and computes both ATR(14) and EMA(9).
  */
-export async function fetchSymbolAtr14(
+export async function fetchSymbolAtrAndEma9(
   params: {
     exchange: 'NFO' | 'BFO' | 'MCX';
     symboltoken: string;
     tradingsymbol: string;
   },
   ctx?: AngelBrokerSessionContext
-): Promise<number | null> {
+): Promise<{ atr: number | null; ema9: number | null }> {
   const cacheKey = `${params.exchange}:${params.symboltoken}`;
   const nowMs = Date.now();
-  const cached = atrCache.get(cacheKey);
-  if (cached && nowMs - cached.cachedAtMs < ATR_CACHE_TTL_MS) {
-    return cached.atr;
+  const cached = indicatorCache.get(cacheKey);
+  if (cached && nowMs - cached.cachedAtMs < INDICATOR_CACHE_TTL_MS) {
+    return { atr: cached.atr, ema9: cached.ema9 };
   }
 
   try {
-    // Request last ~3 trading days of 5-minute candles so early morning sessions still have >= 15 bars
     const toDate = new Date(nowMs);
     const fromDate = new Date(nowMs - 4 * 24 * 60 * 60 * 1000);
     const candles = await angelBrokerService.fetchHistoricalCandles(
@@ -236,15 +189,28 @@ export async function fetchSymbolAtr14(
       ctx
     );
     const atr = calculateAtr14(candles, 14);
-    if (atr && atr > 0) {
-      atrCache.set(cacheKey, { atr, cachedAtMs: nowMs });
-      return atr;
+    const ema9 = calculateEma(candles, 9);
+    if ((atr && atr > 0) || (ema9 && ema9 > 0)) {
+      indicatorCache.set(cacheKey, { atr, ema9, cachedAtMs: nowMs });
+      return { atr, ema9 };
     }
   } catch {
-    // Handled cleanly by fallback SL %
+    // Non-fatal fallback
   }
 
-  return cached?.atr ?? null;
+  return { atr: cached?.atr ?? null, ema9: cached?.ema9 ?? null };
+}
+
+export async function fetchSymbolAtr14(
+  params: {
+    exchange: 'NFO' | 'BFO' | 'MCX';
+    symboltoken: string;
+    tradingsymbol: string;
+  },
+  ctx?: AngelBrokerSessionContext
+): Promise<number | null> {
+  const res = await fetchSymbolAtrAndEma9(params, ctx);
+  return res.atr;
 }
 
 function ensureWatcherLoopRunning(): void {
@@ -277,9 +243,12 @@ export function getWebhookAtrSlWatcherStatus(): {
     slOrderId: string | null;
     entryPrice: number;
     atr: number;
+    ema9: number | null;
     initialSL: number;
     currentSL: number;
     highestLTP: number;
+    breakevenApplied: boolean;
+    partialExitApplied: boolean;
     atrSource: string;
   }>;
 } {
@@ -293,25 +262,33 @@ export function getWebhookAtrSlWatcherStatus(): {
       slOrderId: p.slOrderId,
       entryPrice: p.entryPrice,
       atr: p.atr,
+      ema9: p.ema9,
       initialSL: p.initialSL,
       currentSL: p.currentSL,
       highestLTP: p.highestLTP,
+      breakevenApplied: p.breakevenApplied,
+      partialExitApplied: p.partialExitApplied,
       atrSource: p.atrSource,
     })),
   };
 }
 
 /**
- * Periodic rate-limited trailing stop-loss loop for active TradingView webhook positions.
- * - Updates highestLTP as option price moves in favour.
- * - Computes newTrailSL = roundToTick(highestLTP - atrMultiplier * ATR(14)).
- * - Strictly upward-only: only modifies broker SL when newTrailSL > currentSL.
+ * Periodic rate-limited trade management & trailing stop-loss loop driven directly
+ * by unified `admin_config/trading_strategy` (`global_strategy`):
+ * 1. Auto Breakeven at configured R:R (default 1:1 R:R).
+ * 2. Partial Profit Exit (default 50% qty at 1:2 R:R), letting runner trail uncapped.
+ * 3. Active upward-only Trailing SL using ATR(14) / 5m EMA 9.
+ * 4. Feeds stop-out outcomes to anti-whipsaw tracker.
  */
 async function tickWebhookAtrTsl(): Promise<void> {
   if (watcherTickInFlight || trackedWebhookPositions.size === 0) return;
   watcherTickInFlight = true;
   try {
     const nowMs = Date.now();
+    const globalCfg = adminTradingStrategyStore.getGlobalStrategy();
+    const istDateStr = getIstClockParts(new Date(nowMs)).dateStr;
+
     for (const [tradeId, pos] of Array.from(trackedWebhookPositions.entries())) {
       if (nowMs - pos.registeredAtMs > MAX_POSITION_WATCH_AGE_MS) {
         trackedWebhookPositions.delete(tradeId);
@@ -333,32 +310,111 @@ async function tickWebhookAtrTsl(): Promise<void> {
           pos.highestLTP = Number(liveLtp.toFixed(2));
         }
 
-        // Refresh 5m ATR(14) smoothly via 60s cache (falls back to entry ATR)
-        const latestAtr =
-          pos.atrSource === 'ATR_14_5M'
-            ? await fetchSymbolAtr14(
-                {
-                  exchange: pos.exchange,
-                  symboltoken: pos.symboltoken,
-                  tradingsymbol: pos.tradingsymbol,
-                },
-                pos.ctx
-              )
-            : null;
-        const activeAtr = latestAtr && latestAtr > 0 ? latestAtr : pos.atr;
-        if (latestAtr && latestAtr > 0) {
-          pos.atr = latestAtr;
-        }
+        // Refresh 5m ATR(14) & EMA(9) smoothly via 60s cache
+        const ind = await fetchSymbolAtrAndEma9(
+          {
+            exchange: pos.exchange,
+            symboltoken: pos.symboltoken,
+            tradingsymbol: pos.tradingsymbol,
+          },
+          pos.ctx
+        );
+        const activeAtr = ind.atr && ind.atr > 0 ? ind.atr : pos.atr;
+        if (ind.atr && ind.atr > 0) pos.atr = ind.atr;
+        if (ind.ema9 && ind.ema9 > 0) pos.ema9 = ind.ema9;
 
-        const rawTrailSL = pos.highestLTP - pos.atrMultiplier * activeAtr;
-        const newTrailSL = roundToOptionTick(rawTrailSL, pos.tickSize);
         const maxSafeTrigger = roundToOptionTick(liveLtp - pos.tickSize, pos.tickSize);
 
-        // Strictly upward-only (never lower SL) and never push trigger >= current LTP
-        if (newTrailSL <= pos.currentSL + 0.009) {
+        // 1. PARTIAL PROFIT EXIT (default: book 50% qty at 1:2 R:R; runner trails uncapped)
+        const partialTriggerPrice =
+          pos.entryPrice + pos.riskDistance * globalCfg.partialExitTriggerRr;
+        if (
+          globalCfg.partialExitEnabled &&
+          !pos.partialExitApplied &&
+          pos.lots >= 2 &&
+          liveLtp >= partialTriggerPrice
+        ) {
+          const exitLots = Math.max(
+            1,
+            Math.min(pos.lots - 1, Math.floor((pos.lots * globalCfg.partialExitPct) / 100))
+          );
+          const exitQty = Math.max(1, exitLots * pos.lotSize);
+          if (exitQty > 0 && exitQty < pos.quantity) {
+            const partialRes = await angelBrokerService.placeOrderLive(
+              {
+                symbol: pos.tradingsymbol,
+                symboltoken: pos.symboltoken,
+                side: 'SELL',
+                quantity: exitQty,
+                lots: exitLots,
+                exchange: pos.exchange,
+                variety: 'NORMAL',
+                producttype: pos.producttype,
+                duration: 'DAY',
+                ordertype: 'MARKET',
+                orderPurpose: 'TARGET_EXIT',
+              },
+              pos.ctx
+            );
+            if (partialRes.success && partialRes.orderId) {
+              pos.partialExitApplied = true;
+              pos.partialExitOrderId = partialRes.orderId;
+              pos.lots = Math.max(1, pos.lots - exitLots);
+              pos.quantity = Math.max(pos.lotSize, pos.quantity - exitQty);
+              adminTradingStrategyStore.recordTradeOutcome(istDateStr, 'WIN');
+              console.log(
+                `[WEBHOOK_PARTIAL_EXIT][BOOKED] symbol=${pos.tradingsymbol} exitLots=${exitLots} exitQty=${exitQty} runnerQty=${pos.quantity} ltp=${liveLtp.toFixed(2)} orderId=${partialRes.orderId} rr=1:${globalCfg.partialExitTriggerRr}`
+              );
+            }
+          }
+        }
+
+        // 2. COMPUTE UPWARD-ONLY CANDIDATE SL (Breakeven + ATR / 5m EMA 9)
+        let candidateSL = pos.currentSL;
+        let triggerTag = 'TSL';
+
+        // 2a. Auto Breakeven at configured R:R (default 1:1 R:R)
+        const beTriggerPrice = pos.entryPrice + pos.riskDistance * globalCfg.breakevenTriggerRr;
+        if (
+          globalCfg.autoBreakevenEnabled &&
+          !pos.breakevenApplied &&
+          pos.highestLTP >= beTriggerPrice
+        ) {
+          const beFloor = roundToOptionTick(pos.entryPrice + pos.tickSize, pos.tickSize);
+          if (beFloor > candidateSL && beFloor < maxSafeTrigger) {
+            candidateSL = beFloor;
+            triggerTag = `BREAKEVEN_1:${globalCfg.breakevenTriggerRr}`;
+          }
+        }
+
+        // 2b. Runner Trailing SL (ATR / 5m EMA 9 / ATR_OR_EMA9)
+        const atrTrail = roundToOptionTick(
+          pos.highestLTP - globalCfg.trailingAtrMultiplier * activeAtr,
+          pos.tickSize
+        );
+        const ema9Trail =
+          pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
+
+        let modeTrail = atrTrail;
+        if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
+          modeTrail = ema9Trail;
+        } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
+          modeTrail = Math.max(atrTrail, ema9Trail);
+        }
+
+        if (modeTrail > candidateSL) {
+          candidateSL = modeTrail;
+          triggerTag =
+            globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail && ema9Trail >= atrTrail
+              ? 'TSL_EMA9'
+              : `TSL_${globalCfg.trailingSlMode}`;
+        }
+
+        // Strictly upward-only and never push trigger >= current LTP
+        if (candidateSL <= pos.currentSL + 0.009) {
           continue;
         }
-        if (newTrailSL >= maxSafeTrigger) {
+        if (candidateSL >= maxSafeTrigger) {
           continue;
         }
         if (nowMs - pos.lastModifyAtMs < TSL_MODIFY_COOLDOWN_MS) {
@@ -385,25 +441,36 @@ async function tickWebhookAtrTsl(): Promise<void> {
             executionMode: pos.executionMode,
             existingOrderId: pos.slOrderId,
             currentActiveSL: oldSL,
-            newSL: newTrailSL,
-            targetPrice: pos.targetPrice,
+            newSL: candidateSL,
+            // Uncapped runner: intentionally no fixed upper target exit
+            targetPrice: 0,
             entryPrice: pos.entryPrice,
           },
           pos.ctx
         );
 
         if (trailRes.alreadyExecutedOnBroker) {
+          const outcome: 'WIN' | 'SL' | 'BREAKEVEN' =
+            pos.currentSL > pos.entryPrice + pos.tickSize * 2
+              ? 'WIN'
+              : pos.currentSL >= pos.entryPrice - pos.tickSize
+              ? 'BREAKEVEN'
+              : 'SL';
+          adminTradingStrategyStore.recordTradeOutcome(istDateStr, outcome);
           trackedWebhookPositions.delete(tradeId);
           continue;
         }
 
         if (trailRes.applied && trailRes.activeSL > oldSL + 0.009) {
           pos.currentSL = trailRes.activeSL;
+          if (pos.currentSL >= pos.entryPrice) {
+            pos.breakevenApplied = true;
+          }
           if (trailRes.slOrderId) {
             pos.slOrderId = trailRes.slOrderId;
           }
           console.log(
-            `[WEBHOOK_ATR_TSL][MOVED] symbol=${pos.tradingsymbol} orderId=${pos.slOrderId || pos.entryOrderId} oldSL=${oldSL.toFixed(2)} newSL=${pos.currentSL.toFixed(2)} highestLTP=${pos.highestLTP.toFixed(2)} atr=${pos.atr.toFixed(2)}`
+            `[WEBHOOK_ATR_TSL][MOVED] reason=${triggerTag} symbol=${pos.tradingsymbol} orderId=${pos.slOrderId || pos.entryOrderId} oldSL=${oldSL.toFixed(2)} newSL=${pos.currentSL.toFixed(2)} highestLTP=${pos.highestLTP.toFixed(2)} atr=${pos.atr.toFixed(2)} ema9=${pos.ema9 ? pos.ema9.toFixed(2) : 'N/A'}`
           );
         }
       } catch (err: any) {
@@ -412,7 +479,6 @@ async function tickWebhookAtrTsl(): Promise<void> {
         );
       }
 
-      // Brief pacing delay between open positions to avoid Angel One API bursts
       await new Promise((r) => setTimeout(r, 250));
     }
   } finally {
@@ -423,11 +489,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
 
 /**
  * Async post-entry registration for executed TradingView webhook BUY_CE / BUY_PE orders.
- * 1. Fetches actual executed fill avgPrice from Angel One order book (2 short retries, LTP fallback).
- * 2. Calculates ATR(14) on 5-minute Angel One historical candles (falls back to Admin default SL %).
- * 3. Computes initialSL = roundToTick(entryPrice - 1.5 * ATR) (configurable multiplier).
- * 4. Attaches fail-closed protective broker STOPLOSS_LIMIT order via placeInitialBrokerSlWithFailClosed.
- * 5. Registers the live position in the upward-only ATR trailing stop-loss watcher.
+ * Uses unified `admin_config/trading_strategy` (`global_strategy`) settings across all engines.
  */
 export async function attachWebhookAtrSlAndRegisterTsl(
   params: AttachWebhookAtrSlParams,
@@ -435,7 +497,6 @@ export async function attachWebhookAtrSlAndRegisterTsl(
 ): Promise<void> {
   const tickSize = params.tickSize && params.tickSize >= 0.01 ? params.tickSize : 0.05;
   try {
-    // 1. Fetch actual fill/average entry price (2 short retries if OMS pending; LTP fallback)
     const fillInfo = await angelBrokerService.getOrderFillAvgPriceWithRetry(
       params.entryOrderId,
       {
@@ -471,10 +532,15 @@ export async function attachWebhookAtrSlAndRegisterTsl(
 
     const filledQuantity =
       fillInfo.filledQuantity > 0 ? fillInfo.filledQuantity : Math.max(1, params.quantity);
+    const safeLots = Math.max(1, Math.floor(params.lots || 1));
+    const lotSize = Math.max(1, Math.round(filledQuantity / safeLots));
 
-    // 2. Calculate 5m ATR(14) or fall back cleanly to configured default SL % from Admin Settings
-    const { atrMultiplier, defaultSlPct } = await resolveAtrSlSettings(params.underlyingSymbol);
-    const liveAtr = await fetchSymbolAtr14(
+    // Unified global strategy parameters (initial SL ATR multiplier, trailing mode, etc.)
+    const globalCfg = adminTradingStrategyStore.getGlobalStrategy();
+    const atrMultiplier = globalCfg.initialSlAtrMultiplier || 1.5;
+    const defaultSlPct = 15;
+
+    const ind = await fetchSymbolAtrAndEma9(
       {
         exchange: params.exchange,
         symboltoken: params.symboltoken,
@@ -487,8 +553,8 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     let effectiveAtr: number;
     let initialSL: number;
 
-    if (liveAtr && liveAtr > 0) {
-      effectiveAtr = liveAtr;
+    if (ind.atr && ind.atr > 0) {
+      effectiveAtr = ind.atr;
       initialSL = roundToOptionTick(entryPrice - atrMultiplier * effectiveAtr, tickSize);
     } else {
       atrSource = 'FALLBACK_SL_PCT';
@@ -497,15 +563,13 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       initialSL = roundToOptionTick(entryPrice - fallbackDist, tickSize);
     }
 
-    // Clamp initialSL strictly below entryPrice and >= 1 tick
     if (initialSL >= entryPrice) {
       initialSL = roundToOptionTick(Math.max(tickSize, entryPrice - tickSize), tickSize);
     }
-    const targetPrice = roundToOptionTick(entryPrice + 2 * (entryPrice - initialSL), tickSize);
+    const riskDistance = Math.max(tickSize, Number((entryPrice - initialSL).toFixed(2)));
     const producttype: 'INTRADAY' | 'CARRYFORWARD' =
       params.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY';
 
-    // 3. Place fail-closed protective SL order using existing ProfitBull broker guard
     const slGuardRes = await placeInitialBrokerSlWithFailClosed(
       {
         tradeId: params.tradeId,
@@ -518,13 +582,14 @@ export async function attachWebhookAtrSlAndRegisterTsl(
         symboltoken: params.symboltoken,
         side: 'BUY',
         quantity: filledQuantity,
-        lots: params.lots,
+        lots: safeLots,
         producttype,
         executionMode: params.executionMode,
         entryOrderId: params.entryOrderId,
         entryPrice,
         initialStopLoss: initialSL,
-        targetPrice,
+        // Uncapped runner: no fixed upper target exit
+        targetPrice: 0,
         entryFillAlreadyVerified: fillInfo.status === 'COMPLETE',
       },
       ctx
@@ -544,10 +609,9 @@ export async function attachWebhookAtrSlAndRegisterTsl(
 
     const activeSL = slGuardRes.activeSL || initialSL;
     console.log(
-      `[WEBHOOK_ATR_SL][ATTACHED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} atr=${effectiveAtr.toFixed(2)} initialSL=${activeSL.toFixed(2)} orderId=${params.entryOrderId} slOrderId=${slGuardRes.slOrderId || 'LOCAL'} source=${atrSource} mult=${atrMultiplier} fillSource=${fillInfo.source}`
+      `[WEBHOOK_ATR_SL][ATTACHED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} atr=${effectiveAtr.toFixed(2)} ema9=${ind.ema9 ? ind.ema9.toFixed(2) : 'N/A'} initialSL=${activeSL.toFixed(2)} orderId=${params.entryOrderId} slOrderId=${slGuardRes.slOrderId || 'LOCAL'} source=${atrSource} mult=${atrMultiplier} tslMode=${globalCfg.trailingSlMode} partialExit=${globalCfg.partialExitEnabled ? `${globalCfg.partialExitPct}%@1:${globalCfg.partialExitTriggerRr}` : 'OFF'}`
     );
 
-    // 4. Register in ProfitBull's upward-only ATR trailing SL watcher
     trackedWebhookPositions.set(params.tradeId, {
       tradeId: params.tradeId,
       subscriberId: params.subscriberId,
@@ -558,19 +622,24 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       symboltoken: params.symboltoken,
       underlyingSymbol: params.underlyingSymbol,
       quantity: filledQuantity,
-      lots: params.lots,
+      lots: safeLots,
+      lotSize,
       producttype,
       executionMode: params.executionMode,
       entryOrderId: params.entryOrderId,
       slOrderId: slGuardRes.slOrderId,
       entryPrice,
+      riskDistance,
       atr: effectiveAtr,
+      ema9: ind.ema9,
       atrMultiplier,
       atrSource,
       initialSL: activeSL,
       currentSL: activeSL,
       highestLTP: entryPrice,
-      targetPrice,
+      breakevenApplied: false,
+      partialExitApplied: false,
+      partialExitOrderId: null,
       tickSize,
       lastModifyAtMs: Date.now(),
       registeredAtMs: Date.now(),

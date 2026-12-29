@@ -1273,6 +1273,7 @@ service cloud.firestore {
         'configKey',
         'admin_inputs',
         'auto_computed',
+        'global_strategy',
         'updated_by',
         'updated_by_uid',
         'created_at',
@@ -1284,10 +1285,90 @@ service cloud.firestore {
       return [
         'admin_inputs',
         'auto_computed',
+        'global_strategy',
         'updated_by',
         'updated_by_uid',
         'updated_at'
       ];
+    }
+
+    function isValidGlobalSymbolOverride(o) {
+      return o is map &&
+        o.keys().hasAll(['lotMultiplier', 'maxSlippagePct']) &&
+        o.keys().hasOnly(['lotMultiplier', 'maxSlippagePct']) &&
+        o.lotMultiplier is number && o.lotMultiplier >= 0.25 && o.lotMultiplier <= 10 &&
+        o.maxSlippagePct is number && o.maxSlippagePct >= 0.05 && o.maxSlippagePct <= 5.0;
+    }
+
+    function allowedGlobalStrategyKeys() {
+      return [
+        'applyToAllEngines',
+        'disableDailyTargetCap',
+        'enforceDailyLossLimit',
+        'dailyLossLimitMode',
+        'dailyLossLimitInr',
+        'dailyLossLimitPct',
+        'capitalInr',
+        'globalTrailingProfitLockEnabled',
+        'profitLockTriggerR',
+        'profitLockPct',
+        'estimatedChargesBufferPct',
+        'maxConsecutiveSls',
+        'reentryCooldownMinutes',
+        'lotSizingMode',
+        'baseLots',
+        'riskPctPerTrade',
+        'symbolOverrides',
+        'initialSlAtrMultiplier',
+        'autoBreakevenEnabled',
+        'breakevenTriggerRr',
+        'partialExitEnabled',
+        'partialExitPct',
+        'partialExitTriggerRr',
+        'trailingSlMode',
+        'trailingAtrMultiplier',
+        'hardSquareOffIndexIst',
+        'hardSquareOffMcxIst'
+      ];
+    }
+
+    function isValidGlobalStrategyConfig(g) {
+      return g is map &&
+        g.keys().hasAll(allowedGlobalStrategyKeys()) &&
+        g.keys().hasOnly(allowedGlobalStrategyKeys()) &&
+        g.applyToAllEngines is bool &&
+        g.disableDailyTargetCap is bool &&
+        g.enforceDailyLossLimit is bool &&
+        g.dailyLossLimitMode is string && (g.dailyLossLimitMode == 'INR' || g.dailyLossLimitMode == 'PCT') &&
+        g.dailyLossLimitInr is number && g.dailyLossLimitInr >= 100 && g.dailyLossLimitInr <= 10000000 &&
+        g.dailyLossLimitPct is number && g.dailyLossLimitPct >= 0.1 && g.dailyLossLimitPct <= 25 &&
+        g.capitalInr is number && g.capitalInr >= 10000 && g.capitalInr <= 100000000 &&
+        g.globalTrailingProfitLockEnabled is bool &&
+        g.profitLockTriggerR is number && g.profitLockTriggerR >= 0.5 && g.profitLockTriggerR <= 20 &&
+        g.profitLockPct is number && g.profitLockPct >= 10 && g.profitLockPct <= 95 &&
+        g.estimatedChargesBufferPct is number && g.estimatedChargesBufferPct >= 0 && g.estimatedChargesBufferPct <= 50 &&
+        g.maxConsecutiveSls is int && g.maxConsecutiveSls >= 1 && g.maxConsecutiveSls <= 10 &&
+        g.reentryCooldownMinutes is int && g.reentryCooldownMinutes >= 0 && g.reentryCooldownMinutes <= 240 &&
+        g.lotSizingMode is string && (g.lotSizingMode == 'FIXED_LOTS' || g.lotSizingMode == 'RISK_PCT') &&
+        g.baseLots is int && g.baseLots >= 1 && g.baseLots <= 100 &&
+        g.riskPctPerTrade is number && g.riskPctPerTrade >= 0.1 && g.riskPctPerTrade <= 10 &&
+        g.symbolOverrides is map &&
+        g.symbolOverrides.keys().hasAll(['NIFTY', 'BANKNIFTY', 'SENSEX', 'NATURALGAS1!']) &&
+        g.symbolOverrides.keys().hasOnly(['NIFTY', 'BANKNIFTY', 'SENSEX', 'NATURALGAS1!']) &&
+        isValidGlobalSymbolOverride(g.symbolOverrides.NIFTY) &&
+        isValidGlobalSymbolOverride(g.symbolOverrides.BANKNIFTY) &&
+        isValidGlobalSymbolOverride(g.symbolOverrides.SENSEX) &&
+        isValidGlobalSymbolOverride(g.symbolOverrides['NATURALGAS1!']) &&
+        g.initialSlAtrMultiplier is number && g.initialSlAtrMultiplier >= 0.5 && g.initialSlAtrMultiplier <= 5.0 &&
+        g.autoBreakevenEnabled is bool &&
+        g.breakevenTriggerRr is number && g.breakevenTriggerRr >= 0.3 && g.breakevenTriggerRr <= 5.0 &&
+        g.partialExitEnabled is bool &&
+        g.partialExitPct is number && g.partialExitPct >= 10 && g.partialExitPct <= 90 &&
+        g.partialExitTriggerRr is number && g.partialExitTriggerRr >= 0.5 && g.partialExitTriggerRr <= 10.0 &&
+        g.trailingSlMode is string && (g.trailingSlMode == 'ATR_OR_EMA9' || g.trailingSlMode == 'ATR' || g.trailingSlMode == 'EMA9') &&
+        g.trailingAtrMultiplier is number && g.trailingAtrMultiplier >= 0.5 && g.trailingAtrMultiplier <= 5.0 &&
+        isValidHhmm(g.hardSquareOffIndexIst) &&
+        isValidHhmm(g.hardSquareOffMcxIst);
     }
 
     function allowedAdminStrategyInputKeys() {
@@ -1366,11 +1447,12 @@ service cloud.firestore {
     }
 
     function isValidAdminTradingStrategy(data) {
-      return data.keys().hasAll(allowedAdminTradingStrategyKeys()) &&
+      return data.keys().hasAll(['configKey', 'admin_inputs', 'auto_computed', 'updated_by', 'updated_by_uid', 'created_at', 'updated_at']) &&
         data.keys().hasOnly(allowedAdminTradingStrategyKeys()) &&
         data.configKey is string && data.configKey == 'trading_strategy' && data.configKey.size() <= 64 &&
         isValidAdminStrategyInputs(data.admin_inputs) &&
         isValidAutoComputedStrategy(data.auto_computed) &&
+        (!('global_strategy' in data) || isValidGlobalStrategyConfig(data.global_strategy)) &&
         data.updated_by is string && data.updated_by.size() >= 1 && data.updated_by.size() <= 160 &&
         isValidId(data.updated_by_uid) && data.updated_by_uid == request.auth.uid &&
         data.created_at is timestamp &&

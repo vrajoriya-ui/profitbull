@@ -19,8 +19,13 @@ import {
   AdminStrategyInputs,
   AdminTradingStrategyDocument,
   computeAutoStrategyParameters,
+  DEFAULT_GLOBAL_STRATEGY_CONFIG,
+  GlobalStrategyConfig,
   sanitizeAdminStrategyInputs,
+  sanitizeGlobalStrategyConfig,
+  syncAdminInputsFromGlobalStrategy,
   validateAdminStrategyInputs,
+  validateGlobalStrategyConfig,
 } from '../types/adminTradingStrategy';
 
 export const ADMIN_STRATEGY_COLLECTION = 'admin_config';
@@ -49,7 +54,7 @@ function toIsoTimestamp(val: unknown): string | null {
 /**
  * Hydrates the centralized Admin Trading Strategy directly from Firestore
  * (`admin_config/trading_strategy`). Recomputes deterministic derived outputs
- * from persisted `admin_inputs` to guarantee zero drift.
+ * from persisted `admin_inputs` and sanitizes `global_strategy` to guarantee zero drift.
  */
 export async function fetchAdminTradingStrategyFromFirestore(): Promise<AdminTradingStrategyDocument | null> {
   await waitForFirebaseAuthReady(1500);
@@ -67,10 +72,22 @@ export async function fetchAdminTradingStrategyFromFirestore(): Promise<AdminTra
       (raw.admin_inputs as Partial<AdminStrategyInputs>) || null
     );
     const computed = computeAutoStrategyParameters(inputs);
+    const globalStrategy = sanitizeGlobalStrategyConfig(
+      raw.global_strategy
+        ? (raw.global_strategy as Partial<GlobalStrategyConfig>)
+        : {
+            ...DEFAULT_GLOBAL_STRATEGY_CONFIG,
+            disableDailyTargetCap: !inputs.pause_after_target,
+            enforceDailyLossLimit: inputs.pause_after_max_loss,
+            dailyLossLimitInr: computed.max_daily_loss,
+            estimatedChargesBufferPct: inputs.charges_buffer_pct,
+          }
+    );
     return {
       configKey: 'trading_strategy',
       admin_inputs: inputs,
       auto_computed: computed,
+      global_strategy: globalStrategy,
       updated_by: typeof raw.updated_by === 'string' ? raw.updated_by : 'Admin',
       updated_by_uid: typeof raw.updated_by_uid === 'string' ? raw.updated_by_uid : undefined,
       created_at: toIsoTimestamp(raw.created_at),
@@ -85,14 +102,29 @@ export async function fetchAdminTradingStrategyFromFirestore(): Promise<AdminTra
 }
 
 /**
- * Validates inputs strictly, recomputes all auto-computed parameters,
- * and persists both `admin_inputs` and `auto_computed` to `admin_config/trading_strategy`
- * with server-enforced `updated_at` timestamp.
+ * Validates inputs & unified global strategy strictly, recomputes auto-computed
+ * parameters, and persists `admin_inputs`, `auto_computed`, and `global_strategy`
+ * to `admin_config/trading_strategy` with server-enforced `updated_at` timestamp.
  */
 export async function saveAdminTradingStrategyToFirestore(
-  rawInputs: AdminStrategyInputs
+  rawInputs: AdminStrategyInputs,
+  rawGlobalStrategy?: GlobalStrategyConfig
 ): Promise<AdminTradingStrategyDocument> {
-  const validation = validateAdminStrategyInputs(rawInputs);
+  const sanitizedGlobal = sanitizeGlobalStrategyConfig(
+    rawGlobalStrategy || DEFAULT_GLOBAL_STRATEGY_CONFIG
+  );
+  const globalValidation = validateGlobalStrategyConfig(sanitizedGlobal);
+  if (!globalValidation.valid) {
+    const firstGlobalErr =
+      Object.values(globalValidation.errors)[0] || 'Invalid global strategy parameters.';
+    throw new Error(firstGlobalErr);
+  }
+
+  const syncedInputs = rawGlobalStrategy
+    ? syncAdminInputsFromGlobalStrategy(rawInputs, sanitizedGlobal)
+    : sanitizeAdminStrategyInputs(rawInputs);
+
+  const validation = validateAdminStrategyInputs(syncedInputs);
   if (!validation.valid) {
     const firstError = Object.values(validation.errors)[0] || 'Invalid strategy parameters.';
     throw new Error(firstError);
@@ -108,7 +140,7 @@ export async function saveAdminTradingStrategyToFirestore(
     );
   }
 
-  const sanitizedInputs = sanitizeAdminStrategyInputs(rawInputs);
+  const sanitizedInputs = sanitizeAdminStrategyInputs(syncedInputs);
   const autoComputed = computeAutoStrategyParameters(sanitizedInputs);
   const updatedBy = String(user.email || user.uid).slice(0, 160);
   const ref = doc(db, ADMIN_STRATEGY_COLLECTION, ADMIN_STRATEGY_DOC_ID);
@@ -123,13 +155,13 @@ export async function saveAdminTradingStrategyToFirestore(
   const mutablePayload = {
     admin_inputs: sanitizedInputs,
     auto_computed: autoComputed,
+    global_strategy: sanitizedGlobal,
     updated_by: updatedBy,
     updated_by_uid: user.uid,
     updated_at: serverTimestamp(),
   };
 
   try {
-    // Force-refresh Firebase ID token right before writing so email_verified & claims are current
     await firebaseAuth.currentUser?.getIdToken(true);
     if (existingSnap && existingSnap.exists()) {
       await updateDoc(ref, mutablePayload);
@@ -145,6 +177,7 @@ export async function saveAdminTradingStrategyToFirestore(
       configKey: 'trading_strategy',
       admin_inputs: sanitizedInputs,
       auto_computed: autoComputed,
+      global_strategy: sanitizedGlobal,
       updated_by: updatedBy,
       updated_by_uid: user.uid,
       created_at:

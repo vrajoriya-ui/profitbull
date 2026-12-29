@@ -11,17 +11,21 @@ import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
+  resolveEffectiveDailyLossLimitInr,
+  resolveSymbolEffectiveLotsAndSlippage,
+  sanitizeGlobalStrategyConfig,
+  type GlobalStrategyConfig,
+} from '../src/types/adminTradingStrategy';
+import {
   isTradingViewJayGaneshRuleEnabled,
   setTradingViewJayGaneshRuleEnabled,
 } from './strategyModuleGate';
 import { calculateATMStrike, getOptionLotSize } from '../src/utils/optionUtils';
 // PART A, PART B, PART C & PART D: Risk Protection, Auto-Pause, NFO Symbols & Anti-Loss Filters
 import {
-  checkDailyMaxLossKillSwitch,
-  checkOptionSlippageGuard,
   checkWebhookNoTradeZoneAndTrend,
   getEngineCooldownStatus,
-  isPostHardSquareOffBlockedIst,
+  getIstClockParts,
 } from './globalRiskProtectionService';
 import { isEnginePausedToPaper } from './enginePerformanceService';
 import { attachWebhookAtrSlAndRegisterTsl } from './webhookAtrSlWatcher';
@@ -151,15 +155,21 @@ export interface ParsedWebhookRequest {
 
 interface FreshWebhookGateState {
   source: 'firestore' | 'sqlite_fallback';
+  configAvailable: boolean;
+  configUnavailableReason: string | null;
   firestoreError: string | null;
   masterAutoTrading: boolean;
   globalTradingMode: 'LIVE' | 'PAPER';
   tradingViewRuleEnabled: boolean;
   lockedLots: number;
+  maxAllowedLotsCap: number;
   dailyMaxLossInr: number;
   dailyProfitTargetInr: number;
   pauseAfterTarget: boolean;
   pauseAfterMaxLoss: boolean;
+  disableDailyTargetCap: boolean;
+  enforceDailyLossLimit: boolean;
+  globalStrategy: GlobalStrategyConfig;
   maxOpenPositions: number;
   trailingSlEnabled: boolean;
   monotonicTslEnforced: boolean;
@@ -849,7 +859,6 @@ async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
   }
 
   const cfgSource = globalData || sqliteCfg || {};
-  const stratFallback = adminTradingStrategyStore.getStrategy();
 
   // Check Global_Trading_Mode in SQLite as authoritative execution safety mode fallback
   let sqliteMode: 'LIVE' | 'PAPER' = 'PAPER';
@@ -880,39 +889,72 @@ async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
   const tradingViewRuleEnabled =
     typeof tvItem === 'boolean' ? tvItem : isTradingViewJayGaneshRuleEnabled();
 
-  const rawCalcLots = Number(
-    strategyData?.auto_computed?.calculated_lots ?? stratFallback.auto_computed?.calculated_lots
+  const stratResult = await adminTradingStrategyStore.getConfigForWebhookExecution();
+  const stratDoc = stratResult.strategy;
+  const globalStrategy = sanitizeGlobalStrategyConfig(
+    strategyData?.global_strategy && typeof strategyData.global_strategy === 'object'
+      ? (strategyData.global_strategy as Partial<GlobalStrategyConfig>)
+      : stratResult.globalStrategy
   );
+  const configAvailable = Boolean(strategyData) || stratResult.ok;
+  const configUnavailableReason = configAvailable
+    ? null
+    : stratResult.error ||
+      'Unable to read admin_config/trading_strategy from Firestore and no cached config exists.';
+
+  const maxAllowedLotsCap = Math.max(
+    1,
+    Math.floor(
+      Number(
+        strategyData?.admin_inputs?.max_allowed_lots ??
+          stratDoc.admin_inputs?.max_allowed_lots ??
+          10
+      )
+    )
+  );
+
+  const rawCalcLots =
+    globalStrategy.applyToAllEngines && globalStrategy.lotSizingMode === 'FIXED_LOTS'
+      ? Number(globalStrategy.baseLots)
+      : Number(
+          strategyData?.auto_computed?.calculated_lots ??
+            stratDoc.auto_computed?.calculated_lots ??
+            globalStrategy.baseLots
+        );
   const lockedLots =
     Number.isFinite(rawCalcLots) && rawCalcLots >= 1 ? Math.floor(rawCalcLots) : 1;
 
-  const rawMaxLoss = Number(
-    cfgSource.daily_max_loss_inr ??
-      strategyData?.auto_computed?.max_daily_loss ??
-      stratFallback.auto_computed?.max_daily_loss ??
-      1500
-  );
-  const dailyMaxLossInr = Number.isFinite(rawMaxLoss) && rawMaxLoss > 0 ? rawMaxLoss : 1500;
+  const dailyMaxLossInr = globalStrategy.applyToAllEngines
+    ? resolveEffectiveDailyLossLimitInr(globalStrategy)
+    : (() => {
+        const rawMaxLoss = Number(
+          cfgSource.daily_max_loss_inr ??
+            strategyData?.auto_computed?.max_daily_loss ??
+            stratDoc.auto_computed?.max_daily_loss ??
+            1500
+        );
+        return Number.isFinite(rawMaxLoss) && rawMaxLoss > 0 ? rawMaxLoss : 1500;
+      })();
 
   const rawProfitTarget = Number(
     cfgSource.daily_profit_target_inr ??
       strategyData?.admin_inputs?.daily_profit_target ??
-      stratFallback.admin_inputs?.daily_profit_target ??
+      stratDoc.admin_inputs?.daily_profit_target ??
       2000
   );
   const dailyProfitTargetInr =
     Number.isFinite(rawProfitTarget) && rawProfitTarget > 0 ? rawProfitTarget : 2000;
 
-  const pauseAfterTarget = Boolean(
-    strategyData?.admin_inputs?.pause_after_target ??
-      stratFallback.admin_inputs?.pause_after_target ??
-      true
-  );
-  const pauseAfterMaxLoss = Boolean(
-    strategyData?.admin_inputs?.pause_after_max_loss ??
-      stratFallback.admin_inputs?.pause_after_max_loss ??
-      true
-  );
+  const disableDailyTargetCap = Boolean(globalStrategy.disableDailyTargetCap);
+  const enforceDailyLossLimit = Boolean(globalStrategy.enforceDailyLossLimit);
+  const pauseAfterTarget = disableDailyTargetCap
+    ? false
+    : Boolean(
+        strategyData?.admin_inputs?.pause_after_target ??
+          stratDoc.admin_inputs?.pause_after_target ??
+          false
+      );
+  const pauseAfterMaxLoss = enforceDailyLossLimit;
 
   const rawMaxOpen = Number(
     cfgSource.max_open_positions ?? cfgSource.max_concurrent_trades ?? 2
@@ -923,7 +965,7 @@ async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
   const trailingSlEnabled = Boolean(cfgSource.trailing_sl_enabled ?? true);
   const monotonicTslEnforced = Boolean(
     strategyData?.admin_inputs?.monotonic_tsl_enforced ??
-      stratFallback.admin_inputs?.monotonic_tsl_enforced ??
+      stratDoc.admin_inputs?.monotonic_tsl_enforced ??
       true
   );
 
@@ -934,16 +976,22 @@ async function fetchFreshWebhookGateState(): Promise<FreshWebhookGateState> {
   const limitBufferPct = Math.min(0.01, Math.max(0.005, normalizedBuffer));
 
   return {
-    source: usedFirestore ? 'firestore' : 'sqlite_fallback',
+    source: usedFirestore || Boolean(strategyData) ? 'firestore' : 'sqlite_fallback',
+    configAvailable,
+    configUnavailableReason,
     firestoreError: fsErrors.length > 0 ? fsErrors.join(' | ') : null,
     masterAutoTrading,
     globalTradingMode,
     tradingViewRuleEnabled,
     lockedLots,
+    maxAllowedLotsCap,
     dailyMaxLossInr,
     dailyProfitTargetInr,
     pauseAfterTarget,
     pauseAfterMaxLoss,
+    disableDailyTargetCap,
+    enforceDailyLossLimit,
+    globalStrategy,
     maxOpenPositions,
     trailingSlEnabled,
     monotonicTslEnforced,
@@ -1046,12 +1094,21 @@ async function acquireWebhookIdempotencyLock(params: {
   return { acquired: true, lockKey };
 }
 
-function getTodayAdminRiskMetrics(dateStr: string): {
+function getTodayAdminRiskMetrics(
+  dateStr: string,
+  chargesBufferPct = 0
+): {
   realizedDailyPnl: number;
+  openMtmPnl: number;
+  estimatedChargesInr: number;
+  netDayMtmInr: number;
   openPositionsCount: number;
+  totalTradesCount: number;
 } {
   let realizedDailyPnl = 0;
+  let openMtmPnl = 0;
   let openPositionsCount = 0;
+  let totalTradesCount = 0;
 
   try {
     const db = getDb();
@@ -1060,15 +1117,21 @@ function getTodayAdminRiskMetrics(dateStr: string): {
         .prepare(
           `SELECT
              COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN net_pnl ELSE 0 END), 0) AS closed_pnl,
-             COALESCE(SUM(CASE WHEN status IN ('OPEN', 'PENDING', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt
+             COALESCE(SUM(CASE WHEN status IN ('OPEN', 'PENDING', 'PENDING_BROKER') THEN COALESCE(unrealized_pnl, 0) ELSE 0 END), 0) AS open_pnl,
+             COALESCE(SUM(CASE WHEN status IN ('OPEN', 'PENDING', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt,
+             COUNT(*) AS total_cnt
            FROM Sensex_Options_Trades
            WHERE subscriber_id = 'admin' AND trade_date = ?`
         )
-        .get(dateStr) as { closed_pnl?: number; open_cnt?: number } | undefined;
+        .get(dateStr) as
+        | { closed_pnl?: number; open_pnl?: number; open_cnt?: number; total_cnt?: number }
+        | undefined;
       realizedDailyPnl += Number(sensexRow?.closed_pnl || 0);
+      openMtmPnl += Number(sensexRow?.open_pnl || 0);
       openPositionsCount += Number(sensexRow?.open_cnt || 0);
+      totalTradesCount += Number(sensexRow?.total_cnt || 0);
     } catch {
-      // Table may not exist yet
+      // Table may not exist yet or column missing on older DB
     }
 
     try {
@@ -1076,15 +1139,21 @@ function getTodayAdminRiskMetrics(dateStr: string): {
         .prepare(
           `SELECT
              COALESCE(SUM(CASE WHEN trade_status = 'CLOSED' THEN pnl ELSE 0 END), 0) AS closed_pnl,
-             COALESCE(SUM(CASE WHEN trade_status IN ('OPEN', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt
+             COALESCE(SUM(CASE WHEN trade_status IN ('OPEN', 'PENDING_BROKER') THEN COALESCE(pnl, 0) ELSE 0 END), 0) AS open_pnl,
+             COALESCE(SUM(CASE WHEN trade_status IN ('OPEN', 'PENDING_BROKER') THEN 1 ELSE 0 END), 0) AS open_cnt,
+             COUNT(*) AS total_cnt
            FROM Subscriber_Trade_History
            WHERE (subscriber_id = 'admin' OR LOWER(subscriber_id) IN (SELECT LOWER(id) FROM Admin_Users WHERE is_active = 1))
              AND trade_date = ?
              AND is_archived_pre_reset = 0`
         )
-        .get(dateStr) as { closed_pnl?: number; open_cnt?: number } | undefined;
+        .get(dateStr) as
+        | { closed_pnl?: number; open_pnl?: number; open_cnt?: number; total_cnt?: number }
+        | undefined;
       realizedDailyPnl += Number(foRow?.closed_pnl || 0);
+      openMtmPnl += Number(foRow?.open_pnl || 0);
       openPositionsCount += Number(foRow?.open_cnt || 0);
+      totalTradesCount += Number(foRow?.total_cnt || 0);
     } catch {
       // Table may not exist yet
     }
@@ -1092,9 +1161,20 @@ function getTodayAdminRiskMetrics(dateStr: string): {
     // Fail-safe defaults
   }
 
+  const grossDayMtm = realizedDailyPnl + openMtmPnl;
+  // Estimate brokerage + statutory charges buffer per trade (~₹65 flat baseline scaled by buffer %)
+  const flatPerTradeCharges = totalTradesCount * 65;
+  const pctBuffer = grossDayMtm > 0 ? (grossDayMtm * Math.max(0, chargesBufferPct)) / 100 : 0;
+  const estimatedChargesInr = Number(Math.max(flatPerTradeCharges, pctBuffer).toFixed(2));
+  const netDayMtmInr = Number((grossDayMtm - estimatedChargesInr).toFixed(2));
+
   return {
     realizedDailyPnl: Number(realizedDailyPnl.toFixed(2)),
+    openMtmPnl: Number(openMtmPnl.toFixed(2)),
+    estimatedChargesInr,
+    netDayMtmInr,
     openPositionsCount,
+    totalTradesCount,
   };
 }
 
@@ -2196,12 +2276,33 @@ export async function handleIncomingTradingViewWebhook(params: {
   const incomingVwap = toOptNum(payload?.vwap);
   const incomingTrend = sanitizeText(payload?.trend, 24) || null;
 
+  // Fail-closed if Firestore config cannot be read AND no last known valid config exists
+  if (!gateState.configAvailable) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_CONFIG_UNAVAILABLE',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      errorReason:
+        gateState.configUnavailableReason ||
+        'Unified strategy configuration (admin_config/trading_strategy) is unavailable. Execution halted fail-closed.',
+    });
+  }
+
+  // Per-symbol override resolution (lot multiplier & max allowed slippage %)
+  const symbolOverride = resolveSymbolEffectiveLotsAndSlippage(
+    gateState.globalStrategy,
+    normalizedTarget.symbol,
+    gateState.maxAllowedLotsCap
+  );
+  const effectiveSignalLots = gateState.globalStrategy.applyToAllEngines
+    ? symbolOverride.effectiveLots
+    : gateState.lockedLots;
+
   // STEP 3 — GATE 1: Master Switch (`masterAutoTrading === true`)
   if (!gateState.masterAutoTrading) {
     return finalize(200, false, {
       status: 'BLOCKED_ADMIN_OFF',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         'Master Auto-Trading switch is OFF in Admin Settings (`masterAutoTrading !== true`). Order aborted fail-closed.',
     });
@@ -2213,22 +2314,26 @@ export async function handleIncomingTradingViewWebhook(params: {
     return finalize(200, false, {
       status: 'BLOCKED_MARKET_CLOSED',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason: marketStatus.reason,
     });
   }
 
-  // PART A.3: Block new NSE/NFO/BFO entries strictly at/after Daily Hard Square-Off (15:15 IST)
-  if (normalizedTarget.exchange === 'NFO' || normalizedTarget.exchange === 'BFO') {
-    const hardSqCheck = isPostHardSquareOffBlockedIst(now);
-    if (hardSqCheck.blocked) {
-      return finalize(200, false, {
-        status: 'BLOCKED_AFTER_HARD_SQUAREOFF',
-        liveExecutionEnabled: gateState.tradingViewRuleEnabled,
-        lots: gateState.lockedLots,
-        errorReason: `New ${normalizedTarget.exchange} entry blocked after mandatory ${hardSqCheck.cutoffTimeIst} IST daily hard square-off (now ${hardSqCheck.currentTimeIst} IST).`,
-      });
-    }
+  // Mandatory Hard Square-Off Cutoff (15:15 IST NSE/BSE index options, 23:15 IST MCX Natural Gas)
+  const clockIst = getIstClockParts(now);
+  const cutoffHhmm =
+    normalizedTarget.exchange === 'MCX'
+      ? gateState.globalStrategy.hardSquareOffMcxIst || '23:15'
+      : gateState.globalStrategy.hardSquareOffIndexIst || '15:15';
+  const [cutH, cutM] = cutoffHhmm.split(':').map((v) => Number(v));
+  const cutoffMin = (Number.isFinite(cutH) ? cutH : 15) * 60 + (Number.isFinite(cutM) ? cutM : 15);
+  if (clockIst.minutesOfDay >= cutoffMin) {
+    return finalize(200, false, {
+      status: 'BLOCKED_AFTER_HARD_SQUAREOFF',
+      liveExecutionEnabled: gateState.tradingViewRuleEnabled,
+      lots: effectiveSignalLots,
+      errorReason: `New ${normalizedTarget.exchange} entry blocked after mandatory ${cutoffHhmm} IST daily hard square-off (now ${clockIst.hhmm} IST).`,
+    });
   }
 
   // PART D.9: No-Trade Zones (09:15–09:25 IST, optional 12:00–13:15 IST) & Trend Confirmation (ADX > 20 / VWAP)
@@ -2245,7 +2350,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     return finalize(200, false, {
       status: zoneAndTrend.status || 'BLOCKED_NO_TRADE_ZONE',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason: zoneAndTrend.reason || 'Blocked by time-of-day / sideways market filter.',
     });
   }
@@ -2262,19 +2367,19 @@ export async function handleIncomingTradingViewWebhook(params: {
     return finalize(200, false, {
       status: 'BLOCKED_DUPLICATE',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         lockCheck.duplicateReason ||
         `Duplicate signal ignored within 1-minute window (${lockCheck.lockKey}).`,
     });
   }
 
-  // STEP 6 — GATE 4: Independent Active Rules & Risk Limits (from fresh Firestore state)
+  // STEP 6 — GATE 4: Independent Active Rules & Risk Limits (from unified admin_config/trading_strategy)
   if (!gateState.tradingViewRuleEnabled) {
     return finalize(200, false, {
       status: 'BLOCKED_RULE_TRADINGVIEW_OFF',
       liveExecutionEnabled: false,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         'TradingView Webhook rule (`tradingview_jay_ganesh_v3`) is OFF (Log-Only Mode). Enable it in Settings Console to place live orders.',
     });
@@ -2285,34 +2390,57 @@ export async function handleIncomingTradingViewWebhook(params: {
       status: 'BLOCKED_RULE_PAPER_MODE',
       executionMode: 'PAPER',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         'Master Trading Mode is set to PAPER. Real Angel One SmartAPI orders are strictly blocked until switched to LIVE.',
     });
   }
 
-  const riskMetrics = getTodayAdminRiskMetrics(istParts.dateStr);
+  const riskMetrics = getTodayAdminRiskMetrics(
+    istParts.dateStr,
+    gateState.globalStrategy.estimatedChargesBufferPct
+  );
+
+  // Daily Loss Limit check: skipped ONLY when enforceDailyLossLimit === false.
+  // Counts realized + open MTM P&L minus estimated brokerage/charges buffer.
   if (
-    gateState.pauseAfterMaxLoss &&
-    riskMetrics.realizedDailyPnl <= -Math.abs(gateState.dailyMaxLossInr)
+    gateState.enforceDailyLossLimit &&
+    riskMetrics.netDayMtmInr <= -Math.abs(gateState.dailyMaxLossInr)
   ) {
     return finalize(200, false, {
       status: 'BLOCKED_RULE_DAILY_LOSS_LIMIT',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
-      errorReason: `Daily loss circuit breaker reached (₹${riskMetrics.realizedDailyPnl} <= -₹${gateState.dailyMaxLossInr}).`,
+      lots: effectiveSignalLots,
+      errorReason: `Daily loss limit breached (net MTM ₹${riskMetrics.netDayMtmInr} [realized ₹${riskMetrics.realizedDailyPnl} + open ₹${riskMetrics.openMtmPnl} - charges ₹${riskMetrics.estimatedChargesInr}] <= -₹${gateState.dailyMaxLossInr}).`,
     });
   }
 
+  // Profit-target check: skipped whenever disableDailyTargetCap === true (Uncapped Upside)
   if (
+    !gateState.disableDailyTargetCap &&
     gateState.pauseAfterTarget &&
-    riskMetrics.realizedDailyPnl >= gateState.dailyProfitTargetInr
+    riskMetrics.netDayMtmInr >= gateState.dailyProfitTargetInr
   ) {
     return finalize(200, false, {
       status: 'BLOCKED_RULE_PROFIT_TARGET_LOCKED',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
-      errorReason: `Daily profit target achieved (₹${riskMetrics.realizedDailyPnl} >= ₹${gateState.dailyProfitTargetInr}). New entries locked.`,
+      lots: effectiveSignalLots,
+      errorReason: `Daily profit target achieved (net MTM ₹${riskMetrics.netDayMtmInr} >= ₹${gateState.dailyProfitTargetInr}). New entries locked.`,
+    });
+  }
+
+  // Global Trailing Profit-Lock: once net day MTM exceeds +2R (configurable), trail & lock 50% of peak intraday profit
+  const profitLockCheck = adminTradingStrategyStore.evaluateGlobalProfitLock(
+    istParts.dateStr,
+    riskMetrics.netDayMtmInr,
+    gateState.globalStrategy
+  );
+  if (profitLockCheck.breached) {
+    return finalize(200, false, {
+      status: 'BLOCKED_RULE_TRAILING_PROFIT_LOCK',
+      liveExecutionEnabled: true,
+      lots: effectiveSignalLots,
+      errorReason: `Global Trailing Profit-Lock triggered (net MTM ₹${riskMetrics.netDayMtmInr} <= locked floor ₹${profitLockCheck.lockedFloorInr}, ${gateState.globalStrategy.profitLockPct}% of peak ₹${profitLockCheck.peakNetMtmInr}).`,
     });
   }
 
@@ -2320,7 +2448,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     return finalize(200, false, {
       status: 'BLOCKED_RULE_MAX_OPEN_POSITIONS',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason: `Max open positions limit reached (${riskMetrics.openPositionsCount}/${gateState.maxOpenPositions}).`,
     });
   }
@@ -2329,7 +2457,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     return finalize(200, false, {
       status: 'BLOCKED_RULE_TSL_CONFIG',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         'Monotonic Trailing Stop-Loss is required by strategy rules, but Trailing SL is disabled in Global Settings.',
     });
@@ -2341,32 +2469,28 @@ export async function handleIncomingTradingViewWebhook(params: {
       status: 'BLOCKED_RULE_PAPER_MODE',
       executionMode: 'PAPER',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason:
         'TradingView Jay-Ganesh V3 engine is currently in PAPER mode (auto-paused or manually paused in Engine Performance panel).',
     });
   }
 
-  // PART D.10: Daily Max Loss Kill Switch (default 2% of configured capital)
-  const killSwitch = checkDailyMaxLossKillSwitch({
-    realizedDailyPnl: riskMetrics.realizedDailyPnl,
-  });
-  if (killSwitch.breached) {
+  // Anti-whipsaw protection from unified Global Strategy & Risk Console (plus legacy cooldown check)
+  const globalAntiWhipsaw = adminTradingStrategyStore.getAntiWhipsawStatus(istParts.dateStr);
+  if (globalAntiWhipsaw.isCoolingDown) {
     return finalize(200, false, {
-      status: 'BLOCKED_DAILY_KILL_SWITCH',
+      status: 'BLOCKED_ENGINE_COOLDOWN',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
-      errorReason: `Daily Max Loss Kill Switch triggered (${killSwitch.pct}% of ₹${killSwitch.capitalInr.toLocaleString('en-IN')} = -₹${killSwitch.maxLossInr}; realized today: ₹${riskMetrics.realizedDailyPnl}). All new entries halted for the day.`,
+      lots: effectiveSignalLots,
+      errorReason: `Anti-whipsaw cooldown active (${globalAntiWhipsaw.remainingMinutes} min remaining after ${globalAntiWhipsaw.consecutiveSls}/${globalAntiWhipsaw.maxConsecutiveSls} consecutive SLs).`,
     });
   }
-
-  // PART D.10: 2 Consecutive Stop-Losses -> 20-minute Engine Cooldown
   const engineCooldown = getEngineCooldownStatus('tradingview_jay_ganesh_v3');
   if (engineCooldown.isCoolingDown) {
     return finalize(200, false, {
       status: 'BLOCKED_ENGINE_COOLDOWN',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason: `TradingView engine is in ${engineCooldown.remainingMinutes}-min cooldown after ${engineCooldown.consecutiveLosses} consecutive stop-losses.`,
     });
   }
@@ -2377,7 +2501,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     const resolution = await resolveWebhookSmartApiContract({
       target: normalizedTarget,
       mappedAction,
-      lockedLots: gateState.lockedLots,
+      lockedLots: effectiveSignalLots,
       limitBufferPct: gateState.limitBufferPct,
     });
     if (!resolution.ok) {
@@ -2385,7 +2509,7 @@ export async function handleIncomingTradingViewWebhook(params: {
         status: 'ORDER_FAILED',
         executionMode: 'LIVE',
         liveExecutionEnabled: true,
-        lots: gateState.lockedLots,
+        lots: effectiveSignalLots,
         errorReason: resolution.error,
       });
     }
@@ -2395,7 +2519,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       status: 'ORDER_FAILED',
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       errorReason: sanitizeText(
         err?.message || 'Failed to resolve Angel One SmartAPI contract token.',
         320
@@ -2403,24 +2527,18 @@ export async function handleIncomingTradingViewWebhook(params: {
     });
   }
 
-  // PART D.11: Options Slippage & Spread Guard for NFO/BFO contracts
-  if (
-    (resolvedContract.exchange === 'NFO' || resolvedContract.exchange === 'BFO') &&
-    incomingSignalPrice !== null &&
-    resolvedContract.ltp !== null
-  ) {
-    const slippageCheck = checkOptionSlippageGuard({
-      signalPrice: incomingSignalPrice,
-      liveLtp: resolvedContract.ltp,
-    });
-    if (!slippageCheck.ok) {
+  // Per-symbol max allowed slippage guard (NIFTY, BANKNIFTY, SENSEX, NATURALGAS1!)
+  if (incomingSignalPrice !== null && resolvedContract.ltp !== null && resolvedContract.ltp > 0) {
+    const slippagePct =
+      Math.abs(resolvedContract.ltp - incomingSignalPrice) / incomingSignalPrice * 100;
+    if (slippagePct > symbolOverride.maxSlippagePct) {
       return finalize(200, false, {
         status: 'SKIPPED_HIGH_SLIPPAGE',
         executionMode: 'LIVE',
         liveExecutionEnabled: true,
-        lots: gateState.lockedLots,
+        lots: effectiveSignalLots,
         tradingsymbol: resolvedContract.tradingsymbol,
-        errorReason: slippageCheck.reason || `SKIPPED_HIGH_SLIPPAGE (signal ₹${incomingSignalPrice}, live ₹${resolvedContract.ltp})`,
+        errorReason: `SKIPPED_HIGH_SLIPPAGE (${slippagePct.toFixed(2)}% > max ${symbolOverride.maxSlippagePct}% for ${symbolOverride.managedSymbol}; signal ₹${incomingSignalPrice}, live ₹${resolvedContract.ltp})`,
       });
     }
   }
@@ -2461,7 +2579,7 @@ export async function handleIncomingTradingViewWebhook(params: {
           symboltoken: resolvedContract.symboltoken,
           side: 'BUY',
           quantity: resolvedContract.orderQuantityForApi,
-          lots: gateState.lockedLots,
+          lots: effectiveSignalLots,
           exchange: resolvedContract.exchange,
           variety: 'NORMAL',
           producttype: 'INTRADAY',
@@ -2499,7 +2617,7 @@ export async function handleIncomingTradingViewWebhook(params: {
           underlyingSymbol: normalizedTarget.symbol,
           mappedAction,
           quantity: orderRes.quantity || resolvedContract.orderQuantityForApi,
-          lots: gateState.lockedLots,
+          lots: effectiveSignalLots,
           producttype: 'INTRADAY' as const,
           executionMode: 'BROKER_LIVE' as const,
           entryOrderId: orderRes.orderId,
@@ -2610,7 +2728,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       status: 'ORDER_PLACED',
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
-      lots: gateState.lockedLots,
+      lots: effectiveSignalLots,
       quantity: resolvedContract.quantityLabel,
       tradingsymbol: resolvedContract.tradingsymbol,
       orderId: combinedOrderId,
@@ -2628,7 +2746,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     status: 'ORDER_FAILED',
     executionMode: 'LIVE',
     liveExecutionEnabled: true,
-    lots: gateState.lockedLots,
+    lots: effectiveSignalLots,
     quantity: resolvedContract.quantityLabel,
     tradingsymbol: resolvedContract.tradingsymbol,
     orderId: null,

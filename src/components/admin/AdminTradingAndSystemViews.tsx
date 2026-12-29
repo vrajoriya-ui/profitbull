@@ -1136,7 +1136,7 @@ export const AdminTradingAndSystemViews: React.FC<AdminTradingAndSystemViewsProp
       { id: 'strategies', label: 'Strategy Modules', icon: Target },
       { id: 'api-status', label: 'API Connection Status', icon: Network },
       { id: 'static-ip', label: 'Static Outbound IP', icon: Globe },
-      { id: 'daily-target', label: 'Daily Target Calculator', icon: SlidersHorizontal },
+      { id: 'daily-target', label: 'Global Strategy & Risk Console', icon: SlidersHorizontal },
     ];
     return (
       <div className="bg-[#131A26] border border-[#1E293B] rounded-xl p-2 flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="Settings Sections">

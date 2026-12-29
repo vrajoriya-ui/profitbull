@@ -2270,7 +2270,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           <span className="text-slate-400">Initial SL (xATR)</span>
                           <input
                             type="number"
-                            step="0.1"
+                            step="any"
                             min={0.5}
                             max={4}
                             value={draft.initial_sl_atr_multiplier}
@@ -2294,7 +2294,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           <span className="text-slate-400">Trigger R:R Ratio</span>
                           <input
                             type="number"
-                            step="0.1"
+                            step="any"
                             min={0.5}
                             max={3}
                             value={draft.breakeven_trigger_rr}
@@ -2354,7 +2354,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           <span className="text-red-300 font-medium">Max Loss (₹)</span>
                           <input
                             type="number"
-                            step="100"
+                            step="any"
                             min={300}
                             max={500000}
                             value={draft.daily_max_loss_inr}
@@ -2378,7 +2378,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                           <span className="text-[#10B981] font-medium">Target Floor (₹)</span>
                           <input
                             type="number"
-                            step="100"
+                            step="any"
                             min={100}
                             max={1000000}
                             value={draft.daily_profit_target_inr ?? 2000}
@@ -2772,7 +2772,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={10}
                             max={40}
-                            step={0.5}
+                            step="any"
                             value={draft.sensex_scalping?.fixed_sl_points ?? 20}
                             onChange={(e) =>
                               updateSensexScalping('fixed_sl_points', Number(e.target.value))
@@ -2787,7 +2787,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={0.05}
                             max={10}
-                            step={0.05}
+                            step="any"
                             value={draft.sensex_scalping?.limit_buffer_points ?? 1.5}
                             onChange={(e) =>
                               updateSensexScalping('limit_buffer_points', Number(e.target.value))
@@ -2802,7 +2802,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={0.5}
                             max={10}
-                            step={0.25}
+                            step="any"
                             value={draft.sensex_scalping?.max_spread_points ?? 2.5}
                             onChange={(e) =>
                               updateSensexScalping('max_spread_points', Number(e.target.value))
@@ -2817,7 +2817,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={5}
                             max={15}
-                            step={1}
+                            step="any"
                             value={draft.sensex_scalping?.post_sl_cooldown_min ?? 7}
                             onChange={(e) =>
                               updateSensexScalping('post_sl_cooldown_min', Number(e.target.value))
@@ -2849,7 +2849,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={10}
                             max={35}
-                            step={1}
+                            step="any"
                             value={draft.sensex_scalping?.adx_min_threshold ?? 18}
                             onChange={(e) =>
                               updateSensexScalping('adx_min_threshold', Number(e.target.value))
@@ -2864,7 +2864,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                             type="number"
                             min={1}
                             max={3}
-                            step={0.1}
+                            step="any"
                             value={draft.sensex_scalping?.volume_multiplier_min ?? 1.2}
                             onChange={(e) =>
                               updateSensexScalping('volume_multiplier_min', Number(e.target.value))
@@ -2935,7 +2935,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Breakout Body Min (×ATR14)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.5}
                           max={3.0}
                           value={draft.fo_entry_confluence?.breakout_body_atr_min ?? 1.3}
@@ -2952,7 +2952,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Pullback Wick Rejection Min (%)</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={20}
                           max={70}
                           value={draft.fo_entry_confluence?.wick_rejection_min_pct ?? 40}
@@ -2969,7 +2969,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Max Extension vs VWAP/EMA (×ATR)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.5}
                           max={5.0}
                           value={draft.fo_entry_confluence?.max_extension_atr ?? 2.0}
@@ -2986,7 +2986,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">5m Swing Lookback (Candles)</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={3}
                           max={20}
                           value={draft.fo_entry_confluence?.swing_lookback_candles ?? 8}
@@ -3012,7 +3012,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Volume Surge Multiplier (× Avg)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={1.0}
                           max={5.0}
                           value={draft.fo_entry_confluence?.volume_surge_multiplier ?? 1.8}
@@ -3029,7 +3029,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Average Volume Lookback (Bars)</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={5}
                           max={50}
                           value={draft.fo_entry_confluence?.volume_lookback_candles ?? 20}
@@ -3046,7 +3046,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Pullback Contraction Max (× Avg)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.4}
                           max={1.5}
                           value={draft.fo_entry_confluence?.pullback_contraction_max_ratio ?? 1.0}
@@ -3094,7 +3094,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">ADX(14) Min</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={10}
                           max={45}
                           value={draft.fo_entry_confluence?.adx_min_threshold ?? 20}
@@ -3111,7 +3111,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-emerald-400">CE RSI Min</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={45}
                           max={68}
                           value={draft.fo_entry_confluence?.rsi_ce_min ?? 58}
@@ -3125,7 +3125,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-emerald-400">CE RSI Max (OB Cap)</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={62}
                           max={85}
                           value={draft.fo_entry_confluence?.rsi_ce_max ?? 72}
@@ -3139,7 +3139,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-rose-400">PE RSI Min (OS Floor)</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={15}
                           max={40}
                           value={draft.fo_entry_confluence?.rsi_pe_min ?? 28}
@@ -3153,7 +3153,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-rose-400">PE RSI Max</span>
                         <input
                           type="number"
-                          step="1"
+                          step="any"
                           min={32}
                           max={55}
                           value={draft.fo_entry_confluence?.rsi_pe_max ?? 42}
@@ -3262,7 +3262,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.1"
+                        step="any"
                         min={1}
                         max={6}
                         value={draft.min_risk_reward_ratio ?? 2}
@@ -3293,7 +3293,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.5"
+                        step="any"
                         min={10}
                         max={50}
                         value={draft.adx_min_threshold}
@@ -3308,7 +3308,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.05"
+                        step="any"
                         min={0.5}
                         max={3}
                         value={draft.breakout_body_atr_multiplier}
@@ -3339,7 +3339,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="100"
+                        step="any"
                         min={200}
                         max={500000}
                         value={draft.daily_max_loss_inr}
@@ -3377,7 +3377,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       <span className="text-[11px] font-medium text-slate-400">Vol Surge (x)</span>
                       <input
                         type="number"
-                        step="0.1"
+                        step="any"
                         min={1}
                         max={5}
                         value={draft.volume_surge_multiplier}
@@ -3459,7 +3459,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Delta Min</span>
                         <input
                           type="number"
-                          step="0.02"
+                          step="any"
                           min={0.3}
                           max={0.75}
                           value={draft.target_delta_min}
@@ -3471,7 +3471,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Delta Max</span>
                         <input
                           type="number"
-                          step="0.02"
+                          step="any"
                           min={0.35}
                           max={0.85}
                           value={draft.target_delta_max}
@@ -3483,7 +3483,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Max Spread (%)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.2}
                           max={5}
                           value={draft.max_bid_ask_spread_pct}
@@ -3497,7 +3497,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Initial SL (xATR)</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.5}
                           max={4}
                           value={draft.initial_sl_atr_multiplier}
@@ -3511,7 +3511,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Breakeven R:R</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.5}
                           max={3}
                           value={draft.breakeven_trigger_rr}
@@ -3525,7 +3525,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Partial Book R:R</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={1}
                           max={4}
                           value={draft.partial_book_rr}
@@ -3604,7 +3604,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         </span>
                         <input
                           type="number"
-                          step="100"
+                          step="any"
                           min={100}
                           max={1000000}
                           value={draft.daily_profit_target_inr ?? 2000}
@@ -3620,7 +3620,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         </span>
                         <input
                           type="number"
-                          step="100"
+                          step="any"
                           min={300}
                           max={500000}
                           value={draft.daily_max_loss_inr}
@@ -3634,7 +3634,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Capital (₹)</span>
                         <input
                           type="number"
-                          step="5000"
+                          step="any"
                           min={10000}
                           max={50000000}
                           value={draft.account_capital_inr}
@@ -3648,7 +3648,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Risk / Trade (%)</span>
                         <input
                           type="number"
-                          step="0.25"
+                          step="any"
                           min={0.25}
                           max={5}
                           value={draft.risk_per_trade_pct}
@@ -3662,7 +3662,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                         <span className="text-[11px] text-slate-400">Max Risk Cap (₹)</span>
                         <input
                           type="number"
-                          step="100"
+                          step="any"
                           min={200}
                           max={100000}
                           value={draft.max_risk_per_trade_inr}
@@ -3985,7 +3985,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.05"
+                        step="any"
                         min={1}
                         placeholder="Live LTP"
                         value={manualEntryPrice}
@@ -4000,7 +4000,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.05"
+                        step="any"
                         min={1}
                         placeholder="Auto 1:2 R:R"
                         value={manualTargetPrice}
@@ -4015,7 +4015,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       </span>
                       <input
                         type="number"
-                        step="0.05"
+                        step="any"
                         min={1}
                         placeholder="Auto 1.5x ATR"
                         value={manualStopLossPrice}
@@ -4138,7 +4138,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                                 <td className="py-2.5 px-3">
                                   <input
                                     type="number"
-                                    step="0.05"
+                                    step="any"
                                     min={1}
                                     value={row.targetPrice}
                                     onChange={(e) =>
@@ -4153,7 +4153,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                                 <td className="py-2.5 px-3">
                                   <input
                                     type="number"
-                                    step="0.05"
+                                    step="any"
                                     min={0.5}
                                     value={row.stopLossPrice}
                                     onChange={(e) =>

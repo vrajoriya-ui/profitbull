@@ -5705,13 +5705,18 @@ async function startServer() {
       const body = req.body || {};
       const rawInputs =
         body.admin_inputs && typeof body.admin_inputs === 'object' ? body.admin_inputs : body;
+      const rawGlobalStrategy =
+        body.global_strategy && typeof body.global_strategy === 'object'
+          ? body.global_strategy
+          : null;
       const applied = adminTradingStrategyStore.applyStrategy(
         rawInputs,
         admin.email || 'Admin',
-        typeof body.updated_at === 'string' ? body.updated_at : null
+        typeof body.updated_at === 'string' ? body.updated_at : null,
+        rawGlobalStrategy
       );
 
-      // Propagate Target & Respective Lots Calculation immediately to all engines & active daily sessions
+      // Propagate Target & Respective Lots Calculation + unified risk config to all engines
       const calculatedLots = applied.auto_computed.calculated_lots;
       try {
         systemTradingConfigService.syncAllEngines(
@@ -5735,6 +5740,7 @@ async function startServer() {
         details: {
           admin_inputs: applied.admin_inputs,
           auto_computed: applied.auto_computed,
+          global_strategy: applied.global_strategy,
         },
         ipAddress: req.ip,
       });
@@ -8938,6 +8944,7 @@ async function startServer() {
     });
     startPersistentSessionWatchdog(persistentSessionHooks);
     void warmTradingViewSecretCache();
+    adminTradingStrategyStore.startFirestoreLiveSync();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;
