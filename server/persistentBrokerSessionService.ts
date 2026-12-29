@@ -55,9 +55,230 @@ export interface DecryptedPersistentBrokerSession {
 
 const WATCHDOG_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const TOKEN_STALE_AGE_MS = 18 * 60 * 60 * 1000; // 18 hours (Angel One JWTs expire daily early morning)
+const FIRESTORE_PERMISSION_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes backoff on PERMISSION_DENIED
 
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 let watchdogInFlight = false;
+let sqliteTableReady = false;
+let firestorePermissionBackoffUntilMs = 0;
+let firestorePermissionLoggedOnce = false;
+
+function isPermissionDeniedError(err: any): boolean {
+  const code = err?.code;
+  const msg = String(err?.message || '');
+  return (
+    code === 7 ||
+    code === 'permission-denied' ||
+    code === 'PERMISSION_DENIED' ||
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg)
+  );
+}
+
+function shouldAttemptFirestore(): boolean {
+  return Date.now() >= firestorePermissionBackoffUntilMs;
+}
+
+function handleFirestoreAccessError(context: string, err: any): void {
+  if (isPermissionDeniedError(err)) {
+    firestorePermissionBackoffUntilMs = Date.now() + FIRESTORE_PERMISSION_BACKOFF_MS;
+    if (!firestorePermissionLoggedOnce) {
+      firestorePermissionLoggedOnce = true;
+      console.log(
+        `[SESSION_PERSIST][FALLBACK] Firestore Admin SDK returned PERMISSION_DENIED during ${context}; using encrypted local SQLite store for this runtime.`
+      );
+    }
+    return;
+  }
+  console.warn(
+    `[SESSION_PERSIST][FAILED] context=${context} reason=${err?.message || String(err)}`
+  );
+}
+
+function ensurePersistentSessionsTable(): void {
+  if (sqliteTableReady) return;
+  try {
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS Persistent_Broker_Sessions (
+        account_key TEXT PRIMARY KEY,
+        role TEXT NOT NULL DEFAULT 'SUBSCRIBER',
+        email TEXT NOT NULL DEFAULT '',
+        client_code TEXT NOT NULL,
+        broker_name TEXT NOT NULL DEFAULT 'Angel One SmartAPI',
+        api_key_enc TEXT,
+        mpin_enc TEXT,
+        totp_secret_enc TEXT,
+        jwt_token_enc TEXT,
+        refresh_token_enc TEXT,
+        feed_token_enc TEXT,
+        keep_alive_on_logout INTEGER NOT NULL DEFAULT 1,
+        auto_trade_enabled INTEGER NOT NULL DEFAULT 0,
+        is_connected INTEGER NOT NULL DEFAULT 0,
+        account_name TEXT,
+        last_login_at TEXT,
+        last_refresh_at TEXT,
+        last_verified_at TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    sqliteTableReady = true;
+  } catch {
+    // Non-fatal during early boot
+  }
+}
+
+function savePatchToSqlite(patch: Record<string, any>): void {
+  try {
+    ensurePersistentSessionsTable();
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT * FROM Persistent_Broker_Sessions WHERE account_key = ? LIMIT 1`)
+      .get(patch.accountKey) as Record<string, any> | undefined;
+
+    const merged = {
+      account_key: patch.accountKey,
+      role: patch.role ?? existing?.role ?? 'SUBSCRIBER',
+      email: patch.email ?? existing?.email ?? '',
+      client_code: patch.clientCode ?? existing?.client_code ?? '',
+      broker_name: patch.brokerName ?? existing?.broker_name ?? 'Angel One SmartAPI',
+      api_key_enc: 'apiKeyEnc' in patch ? patch.apiKeyEnc : existing?.api_key_enc ?? null,
+      mpin_enc: 'mpinEnc' in patch ? patch.mpinEnc : existing?.mpin_enc ?? null,
+      totp_secret_enc:
+        'totpSecretEnc' in patch ? patch.totpSecretEnc : existing?.totp_secret_enc ?? null,
+      jwt_token_enc: 'jwtTokenEnc' in patch ? patch.jwtTokenEnc : existing?.jwt_token_enc ?? null,
+      refresh_token_enc:
+        'refreshTokenEnc' in patch ? patch.refreshTokenEnc : existing?.refresh_token_enc ?? null,
+      feed_token_enc:
+        'feedTokenEnc' in patch ? patch.feedTokenEnc : existing?.feed_token_enc ?? null,
+      keep_alive_on_logout:
+        'keepAliveOnLogout' in patch
+          ? patch.keepAliveOnLogout
+            ? 1
+            : 0
+          : existing?.keep_alive_on_logout ?? 1,
+      auto_trade_enabled:
+        'autoTradeEnabled' in patch
+          ? patch.autoTradeEnabled
+            ? 1
+            : 0
+          : existing?.auto_trade_enabled ?? 0,
+      is_connected:
+        'isConnected' in patch ? (patch.isConnected ? 1 : 0) : existing?.is_connected ?? 0,
+      account_name: 'accountName' in patch ? patch.accountName : existing?.account_name ?? null,
+      last_login_at: 'lastLoginAt' in patch ? patch.lastLoginAt : existing?.last_login_at ?? null,
+      last_refresh_at:
+        'lastRefreshAt' in patch ? patch.lastRefreshAt : existing?.last_refresh_at ?? null,
+      last_verified_at:
+        'lastVerifiedAt' in patch ? patch.lastVerifiedAt : existing?.last_verified_at ?? null,
+      last_error: 'lastError' in patch ? patch.lastError : existing?.last_error ?? null,
+      updated_at: patch.updatedAt || new Date().toISOString(),
+    };
+
+    if (!merged.client_code) return;
+
+    db.prepare(
+      `INSERT INTO Persistent_Broker_Sessions (
+         account_key, role, email, client_code, broker_name,
+         api_key_enc, mpin_enc, totp_secret_enc,
+         jwt_token_enc, refresh_token_enc, feed_token_enc,
+         keep_alive_on_logout, auto_trade_enabled, is_connected,
+         account_name, last_login_at, last_refresh_at, last_verified_at, last_error, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_key) DO UPDATE SET
+         role = excluded.role,
+         email = excluded.email,
+         client_code = excluded.client_code,
+         broker_name = excluded.broker_name,
+         api_key_enc = excluded.api_key_enc,
+         mpin_enc = excluded.mpin_enc,
+         totp_secret_enc = excluded.totp_secret_enc,
+         jwt_token_enc = excluded.jwt_token_enc,
+         refresh_token_enc = excluded.refresh_token_enc,
+         feed_token_enc = excluded.feed_token_enc,
+         keep_alive_on_logout = excluded.keep_alive_on_logout,
+         auto_trade_enabled = excluded.auto_trade_enabled,
+         is_connected = excluded.is_connected,
+         account_name = excluded.account_name,
+         last_login_at = excluded.last_login_at,
+         last_refresh_at = excluded.last_refresh_at,
+         last_verified_at = excluded.last_verified_at,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`
+    ).run(
+      merged.account_key,
+      merged.role,
+      merged.email,
+      merged.client_code,
+      merged.broker_name,
+      merged.api_key_enc,
+      merged.mpin_enc,
+      merged.totp_secret_enc,
+      merged.jwt_token_enc,
+      merged.refresh_token_enc,
+      merged.feed_token_enc,
+      merged.keep_alive_on_logout,
+      merged.auto_trade_enabled,
+      merged.is_connected,
+      merged.account_name,
+      merged.last_login_at,
+      merged.last_refresh_at,
+      merged.last_verified_at,
+      merged.last_error,
+      merged.updated_at
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+function rowToDocShape(row: Record<string, any>): Record<string, any> {
+  return {
+    accountKey: row.account_key,
+    role: row.role,
+    email: row.email,
+    clientCode: row.client_code,
+    brokerName: row.broker_name,
+    apiKeyEnc: row.api_key_enc,
+    mpinEnc: row.mpin_enc,
+    totpSecretEnc: row.totp_secret_enc,
+    jwtTokenEnc: row.jwt_token_enc,
+    refreshTokenEnc: row.refresh_token_enc,
+    feedTokenEnc: row.feed_token_enc,
+    keepAliveOnLogout: Boolean(row.keep_alive_on_logout),
+    autoTradeEnabled: Boolean(row.auto_trade_enabled),
+    isConnected: Boolean(row.is_connected),
+    accountName: row.account_name,
+    lastLoginAt: row.last_login_at,
+    lastRefreshAt: row.last_refresh_at,
+    lastVerifiedAt: row.last_verified_at,
+    lastError: row.last_error,
+    updatedAt: row.updated_at,
+  };
+}
+
+function listActivePersistentSessionsFromSqlite(): DecryptedPersistentBrokerSession[] {
+  try {
+    ensurePersistentSessionsTable();
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT * FROM Persistent_Broker_Sessions
+          WHERE keep_alive_on_logout = 1
+            AND (is_connected = 1 OR auto_trade_enabled = 1)
+          LIMIT 100`
+      )
+      .all() as Array<Record<string, any>>;
+    const results: DecryptedPersistentBrokerSession[] = [];
+    for (const row of rows) {
+      const decoded = decodeDoc(rowToDocShape(row));
+      if (decoded) results.push(decoded);
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
 
 export function buildSubscriberSessionAccountKey(emailRaw: string): string {
   const cleanEmail = String(emailRaw || '').trim().toLowerCase();
@@ -153,72 +374,80 @@ export async function savePersistentBrokerSession(params: {
   lastVerifiedAt?: string | null;
   lastError?: string | null;
 }): Promise<boolean> {
-  const db = safeGetDb();
-  if (!db) return false;
   const nowIso = new Date().toISOString();
-  const docRef = db.collection(BROKER_PERSISTENT_SESSIONS_COLLECTION).doc(params.accountKey);
+  const patch: Record<string, any> = {
+    accountKey: params.accountKey,
+    role: params.role,
+    email: String(params.email || '').trim().toLowerCase(),
+    clientCode: String(params.clientCode || '').trim().toUpperCase(),
+    brokerName: String(params.brokerName || 'Angel One SmartAPI'),
+    keepAliveOnLogout: params.keepAliveOnLogout !== false,
+    updatedAt: nowIso,
+  };
+
+  if (params.apiKey !== undefined && String(params.apiKey || '').trim()) {
+    patch.apiKeyEnc = safeEncrypt(params.apiKey);
+  }
+  if (params.mpin !== undefined && String(params.mpin || '').trim()) {
+    patch.mpinEnc = safeEncrypt(params.mpin);
+  }
+  if (params.totpSecret !== undefined && String(params.totpSecret || '').trim()) {
+    patch.totpSecretEnc = safeEncrypt(
+      String(params.totpSecret).trim().toUpperCase().replace(/[\s-]/g, '')
+    );
+  }
+  if (params.jwtToken !== undefined) {
+    patch.jwtTokenEnc = params.jwtToken ? safeEncrypt(params.jwtToken) : null;
+  }
+  if (params.refreshToken !== undefined) {
+    patch.refreshTokenEnc = params.refreshToken ? safeEncrypt(params.refreshToken) : null;
+  }
+  if (params.feedToken !== undefined) {
+    patch.feedTokenEnc = params.feedToken ? safeEncrypt(params.feedToken) : null;
+  }
+  if (typeof params.autoTradeEnabled === 'boolean') {
+    patch.autoTradeEnabled = params.autoTradeEnabled;
+  }
+  if (typeof params.isConnected === 'boolean') {
+    patch.isConnected = params.isConnected;
+  }
+  if (params.accountName !== undefined) {
+    patch.accountName = params.accountName;
+  }
+  if (params.lastLoginAt !== undefined) {
+    patch.lastLoginAt = params.lastLoginAt;
+  }
+  if (params.lastRefreshAt !== undefined) {
+    patch.lastRefreshAt = params.lastRefreshAt;
+  }
+  if (params.lastVerifiedAt !== undefined) {
+    patch.lastVerifiedAt = params.lastVerifiedAt;
+  }
+  if (params.lastError !== undefined) {
+    patch.lastError = params.lastError;
+  }
+
+  // Always mirror encrypted session locally to SQLite first
+  savePatchToSqlite(patch);
+
+  const db = safeGetDb();
+  if (!db || !shouldAttemptFirestore()) return true;
 
   try {
-    const patch: Record<string, any> = {
-      accountKey: params.accountKey,
-      role: params.role,
-      email: String(params.email || '').trim().toLowerCase(),
-      clientCode: String(params.clientCode || '').trim().toUpperCase(),
-      brokerName: String(params.brokerName || 'Angel One SmartAPI'),
-      keepAliveOnLogout: params.keepAliveOnLogout !== false,
-      updatedAt: nowIso,
-      firestoreUpdatedAt: FieldValue.serverTimestamp(),
-    };
-
-    if (params.apiKey !== undefined && String(params.apiKey || '').trim()) {
-      patch.apiKeyEnc = safeEncrypt(params.apiKey);
-    }
-    if (params.mpin !== undefined && String(params.mpin || '').trim()) {
-      patch.mpinEnc = safeEncrypt(params.mpin);
-    }
-    if (params.totpSecret !== undefined && String(params.totpSecret || '').trim()) {
-      patch.totpSecretEnc = safeEncrypt(
-        String(params.totpSecret).trim().toUpperCase().replace(/[\s-]/g, '')
+    await db
+      .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
+      .doc(params.accountKey)
+      .set(
+        {
+          ...patch,
+          firestoreUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
       );
-    }
-    if (params.jwtToken !== undefined) {
-      patch.jwtTokenEnc = params.jwtToken ? safeEncrypt(params.jwtToken) : null;
-    }
-    if (params.refreshToken !== undefined) {
-      patch.refreshTokenEnc = params.refreshToken ? safeEncrypt(params.refreshToken) : null;
-    }
-    if (params.feedToken !== undefined) {
-      patch.feedTokenEnc = params.feedToken ? safeEncrypt(params.feedToken) : null;
-    }
-    if (typeof params.autoTradeEnabled === 'boolean') {
-      patch.autoTradeEnabled = params.autoTradeEnabled;
-    }
-    if (typeof params.isConnected === 'boolean') {
-      patch.isConnected = params.isConnected;
-    }
-    if (params.accountName !== undefined) {
-      patch.accountName = params.accountName;
-    }
-    if (params.lastLoginAt !== undefined) {
-      patch.lastLoginAt = params.lastLoginAt;
-    }
-    if (params.lastRefreshAt !== undefined) {
-      patch.lastRefreshAt = params.lastRefreshAt;
-    }
-    if (params.lastVerifiedAt !== undefined) {
-      patch.lastVerifiedAt = params.lastVerifiedAt;
-    }
-    if (params.lastError !== undefined) {
-      patch.lastError = params.lastError;
-    }
-
-    await docRef.set(patch, { merge: true });
     return true;
   } catch (err: any) {
-    console.warn(
-      `[SESSION_PERSIST][FAILED] accountKey=${params.accountKey} clientCode=${params.clientCode} reason=Firestore save error: ${err?.message || String(err)}`
-    );
-    return false;
+    handleFirestoreAccessError(`save:${params.accountKey}`, err);
+    return true;
   }
 }
 
@@ -229,8 +458,15 @@ export async function setPersistentAutoTradeEnabled(
   accountKey: string,
   enabled: boolean
 ): Promise<void> {
+  const nowIso = new Date().toISOString();
+  savePatchToSqlite({
+    accountKey,
+    autoTradeEnabled: Boolean(enabled),
+    updatedAt: nowIso,
+  });
+
   const db = safeGetDb();
-  if (!db) return;
+  if (!db || !shouldAttemptFirestore()) return;
   try {
     await db
       .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
@@ -239,13 +475,13 @@ export async function setPersistentAutoTradeEnabled(
         {
           accountKey,
           autoTradeEnabled: Boolean(enabled),
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
           firestoreUpdatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
-  } catch {
-    // Non-fatal
+  } catch (err: any) {
+    handleFirestoreAccessError(`setAutoTrade:${accountKey}`, err);
   }
 }
 
@@ -257,53 +493,72 @@ export async function disablePersistentBrokerSession(
   accountKey: string,
   reason = 'MANUAL_DISCONNECT'
 ): Promise<void> {
-  const db = safeGetDb();
-  if (!db) return;
   const nowIso = new Date().toISOString();
-  try {
-    await db
-      .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
-      .doc(accountKey)
-      .set(
-        {
-          accountKey,
-          apiKeyEnc: null,
-          mpinEnc: null,
-          totpSecretEnc: null,
-          jwtTokenEnc: null,
-          refreshTokenEnc: null,
-          feedTokenEnc: null,
-          keepAliveOnLogout: false,
-          autoTradeEnabled: false,
-          isConnected: false,
-          lastError: `Disconnected (${reason})`,
-          updatedAt: nowIso,
-          firestoreUpdatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    console.log(
-      `[SESSION_PERSIST][DISCONNECTED] accountKey=${accountKey} reason=${reason}`
-    );
-  } catch (err: any) {
-    console.warn(
-      `[SESSION_PERSIST][FAILED] accountKey=${accountKey} reason=Disconnect persist error: ${err?.message || String(err)}`
-    );
+  const clearPatch: Record<string, any> = {
+    accountKey,
+    apiKeyEnc: null,
+    mpinEnc: null,
+    totpSecretEnc: null,
+    jwtTokenEnc: null,
+    refreshTokenEnc: null,
+    feedTokenEnc: null,
+    keepAliveOnLogout: false,
+    autoTradeEnabled: false,
+    isConnected: false,
+    lastError: `Disconnected (${reason})`,
+    updatedAt: nowIso,
+  };
+  savePatchToSqlite(clearPatch);
+
+  const db = safeGetDb();
+  if (db && shouldAttemptFirestore()) {
+    try {
+      await db
+        .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
+        .doc(accountKey)
+        .set(
+          {
+            ...clearPatch,
+            firestoreUpdatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+    } catch (err: any) {
+      handleFirestoreAccessError(`disable:${accountKey}`, err);
+    }
   }
+  console.log(
+    `[SESSION_PERSIST][DISCONNECTED] accountKey=${accountKey} reason=${reason}`
+  );
 }
 
 export async function getDecryptedPersistentSession(
   accountKey: string
 ): Promise<DecryptedPersistentBrokerSession | null> {
   const db = safeGetDb();
-  if (!db) return null;
+  if (db && shouldAttemptFirestore()) {
+    try {
+      const snap = await db
+        .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
+        .doc(accountKey)
+        .get();
+      if (snap.exists) {
+        const raw = snap.data() as Record<string, any>;
+        savePatchToSqlite(raw);
+        return decodeDoc(raw);
+      }
+      return null;
+    } catch (err: any) {
+      handleFirestoreAccessError(`get:${accountKey}`, err);
+    }
+  }
+
   try {
-    const snap = await db
-      .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
-      .doc(accountKey)
-      .get();
-    if (!snap.exists) return null;
-    return decodeDoc(snap.data() as Record<string, any>);
+    ensurePersistentSessionsTable();
+    const row = getDb()
+      .prepare(`SELECT * FROM Persistent_Broker_Sessions WHERE account_key = ? LIMIT 1`)
+      .get(accountKey) as Record<string, any> | undefined;
+    return row ? decodeDoc(rowToDocShape(row)) : null;
   } catch {
     return null;
   }
@@ -311,27 +566,28 @@ export async function getDecryptedPersistentSession(
 
 export async function listActivePersistentSessions(): Promise<DecryptedPersistentBrokerSession[]> {
   const db = safeGetDb();
-  if (!db) return [];
-  try {
-    const snap = await db
-      .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
-      .limit(100)
-      .get();
-    const results: DecryptedPersistentBrokerSession[] = [];
-    for (const doc of snap.docs) {
-      const decoded = decodeDoc(doc.data() as Record<string, any>);
-      if (!decoded) continue;
-      if (decoded.keepAliveOnLogout && (decoded.isConnected || decoded.autoTradeEnabled)) {
-        results.push(decoded);
+  if (db && shouldAttemptFirestore()) {
+    try {
+      const snap = await db
+        .collection(BROKER_PERSISTENT_SESSIONS_COLLECTION)
+        .limit(100)
+        .get();
+      const results: DecryptedPersistentBrokerSession[] = [];
+      for (const doc of snap.docs) {
+        const raw = doc.data() as Record<string, any>;
+        savePatchToSqlite(raw);
+        const decoded = decodeDoc(raw);
+        if (!decoded) continue;
+        if (decoded.keepAliveOnLogout && (decoded.isConnected || decoded.autoTradeEnabled)) {
+          results.push(decoded);
+        }
       }
+      return results;
+    } catch (err: any) {
+      handleFirestoreAccessError('list:ALL', err);
     }
-    return results;
-  } catch (err: any) {
-    console.warn(
-      `[SESSION_PERSIST][FAILED] accountKey=ALL reason=Firestore list error: ${err?.message || String(err)}`
-    );
-    return [];
   }
+  return listActivePersistentSessionsFromSqlite();
 }
 
 function isTokenStale(isoTimestamp: string | null): boolean {

@@ -492,22 +492,39 @@ async function startServer() {
               console.log(
                 `[WEBHOOK_BG][DONE] symbol=${ackSymbol} action=${ackAction} httpStatus=${bgRes.httpStatus} status=${bgRes.response.status} elapsedMs=${Date.now() - bgStartedAt}`
               );
-            } catch (bgErr: any) {
-              console.error(
-                `[WEBHOOK_BG][ERROR] symbol=${ackSymbol} action=${ackAction} elapsedMs=${Date.now() - bgStartedAt} reason=${bgErr?.message || String(bgErr)}`
-              );
+            } catch (bgErr) {
+              const errorMessage =
+                bgErr instanceof Error
+                  ? bgErr.message
+                  : typeof bgErr === 'object' && bgErr !== null && 'code' in bgErr
+                    ? String((bgErr as any).code)
+                    : String(bgErr);
+              console.error('[Webhook Firestore Write Error]', {
+                context: 'WEBHOOK_BG',
+                symbol: ackSymbol,
+                action: ackAction,
+                elapsedMs: Date.now() - bgStartedAt,
+                errorMessage,
+                rawError: bgErr,
+              });
             }
           })();
         });
-      } catch (err: any) {
+      } catch (err) {
         const ackMs = Date.now() - ackStartedAt;
+        const errorMessage =
+          err instanceof Error
+            ? err.message
+            : typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as any).code)
+              : String(err);
         console.error(
-          `[WEBHOOK_ACK][FAST] status=500 elapsedMs=${ackMs} reason=${err?.message || String(err)}`
+          `[WEBHOOK_ACK][FAST] status=500 elapsedMs=${ackMs} reason=${errorMessage}`
         );
         if (!res.headersSent) {
           return res.status(500).json({
             success: false,
-            error: err?.message || 'TradingView webhook processing error.',
+            error: errorMessage || 'TradingView webhook processing error.',
           });
         }
       }
@@ -6964,24 +6981,36 @@ async function startServer() {
         dryRun: true,
       });
 
-      const localResp = await fetch(`http://127.0.0.1:${PORT}/api/webhooks/tradingview`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/plain; charset=utf-8',
-        },
-        body: testPayload,
+      // Execute the dry-run pipeline directly so the Admin UI receives the actual
+      // awaited `firestoreWritten`, `firestoreError`, and `log` fields (while keeping
+      // POST /api/webhooks/tradingview strictly <100ms fast-ACK for TradingView).
+      const result = await handleIncomingTradingViewWebhook({
+        rawInput: testPayload,
+        contentType: 'text/plain; charset=utf-8',
       });
-      const localJson = (await localResp.json().catch(() => ({}))) as Record<string, any>;
       res.setHeader('Cache-Control', 'no-store');
-      return res.status(localResp.status).json({
-        ...localJson,
+      return res.status(result.httpStatus).json({
+        ...result.response,
         secretConfigured: Boolean(configuredSecret),
-        roundTripHttpStatus: localResp.status,
+        roundTripHttpStatus: result.httpStatus,
       });
-    } catch (err: any) {
+    } catch (err) {
+      const errorMessage =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as any).code)
+            : String(err);
+      console.error('[Webhook Firestore Write Error]', {
+        context: 'ADMIN_SEND_TEST',
+        errorMessage,
+        rawError: err,
+      });
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to send test webhook.',
+        firestoreWritten: false,
+        firestoreError: errorMessage || 'Failed to send test webhook.',
+        error: errorMessage || 'Failed to send test webhook.',
       });
     }
   });

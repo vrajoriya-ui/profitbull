@@ -198,6 +198,9 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfigShape {
   return cachedAppletConfig;
 }
 
+export const NAMED_FIRESTORE_DATABASE_ID =
+  'ai-studio-profitbull-159a3a41-f553-4b3a-bcb5-5cabebffbe0c';
+
 let cachedAdminApp: App | null = null;
 let cachedAdminDb: Firestore | null = null;
 
@@ -212,21 +215,21 @@ function resolveFirestoreIdentifiers(): { projectId: string; databaseId: string 
       process.env.VITE_FIREBASE_PROJECT_ID ||
       ''
   ).trim();
-  const databaseId = String(
+  const rawDatabaseId = String(
     fileCfg?.firestoreDatabaseId ||
       process.env.FIRESTORE_DATABASE_ID ||
       process.env.FIREBASE_DATABASE_ID ||
       process.env.VITE_FIREBASE_DATABASE_ID ||
-      ''
+      NAMED_FIRESTORE_DATABASE_ID
   ).trim();
+  const databaseId =
+    !rawDatabaseId ||
+    rawDatabaseId === 'remixed-firestore-database-id' ||
+    rawDatabaseId === '(default)'
+      ? NAMED_FIRESTORE_DATABASE_ID
+      : rawDatabaseId;
 
-  if (
-    !projectId ||
-    projectId === 'remixed-project-id' ||
-    !databaseId ||
-    databaseId === 'remixed-firestore-database-id' ||
-    databaseId === '(default)'
-  ) {
+  if (!projectId || projectId === 'remixed-project-id' || !databaseId || databaseId === '(default)') {
     throw new FirestorePersistenceError(
       'Firestore is not configured with a valid projectId and dedicated databaseId.',
       {
@@ -257,8 +260,11 @@ export function getAdminFirestore(): Firestore {
   cachedAdminDb = getFirestore(cachedAdminApp, databaseId);
   try {
     cachedAdminDb.settings({ ignoreUndefinedProperties: true });
-  } catch {
-    // Ignore if settings were already initialized in this process
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.toLowerCase().includes('already been initialized')) {
+      console.warn('[Firestore Config] Could not apply ignoreUndefinedProperties:', msg);
+    }
   }
 
   return cachedAdminDb;

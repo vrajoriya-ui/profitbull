@@ -403,9 +403,14 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
       }
 
       if (res.ok && json?.success) {
+        const fallbackFsErr =
+          json.status === 'ACCEPTED'
+            ? 'Async background write queued (no Firestore status returned)'
+            : 'Unknown Firestore write error';
+        const fsErrText = json.firestoreError || fallbackFsErr;
         const fsNote = json.firestoreWritten
           ? 'Firestore webhook_logs write confirmed.'
-          : `Logged on server, but Firestore write reported: ${json.firestoreError || 'permission denied'}.`;
+          : `Logged on server, but Firestore write reported: ${fsErrText}.`;
         setTestBanner({
           type: json.firestoreWritten ? 'success' : 'warning',
           text: `Test webhook (${json.status || 'TEST_OK'}) completed (HTTP ${res.status}). ${fsNote}`,
@@ -414,7 +419,7 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
           json.firestoreWritten ? 'success' : 'error',
           json.firestoreWritten
             ? 'Test webhook round-trip succeeded and logged to Firestore webhook_logs.'
-            : `Test webhook reached server, but Firestore write failed: ${json.firestoreError}`
+            : `Test webhook reached server, but Firestore write failed: ${fsErrText}`
         );
       } else {
         const reason =

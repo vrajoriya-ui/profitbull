@@ -1706,10 +1706,14 @@ export async function setTradingViewLiveExecution(
         { merge: true }
       );
     firestoreSynced = true;
-  } catch (err: any) {
-    console.error(
-      `[TV_WEBHOOK][CONFIG_WRITE_ERROR] Failed to persist toggle to Firestore: ${err?.message || err}`
-    );
+  } catch (err) {
+    const { errorMessage, errorCode } = extractFirestoreErrorDetails(err);
+    console.error('[Webhook Firestore Write Error]', {
+      path: `${APP_CONFIG_COLLECTION}/${TRADINGVIEW_CONFIG_DOC_ID}`,
+      errorCode,
+      errorMessage,
+      rawError: err,
+    });
   }
 
   setTradingViewJayGaneshRuleEnabled(cleanEnabled);
@@ -1800,6 +1804,49 @@ function updateInMemoryLog(record: TradingViewWebhookLogRecord): void {
   }
 }
 
+function extractFirestoreErrorDetails(err: unknown): {
+  errorMessage: string;
+  errorCode: string | null;
+} {
+  const errorMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as any).code)
+        : String(err);
+  const errorCode =
+    typeof err === 'object' && err !== null && 'code' in err && (err as any).code != null
+      ? String((err as any).code)
+      : null;
+  const normalizedMessage =
+    errorMessage && errorMessage.trim() && errorMessage !== 'undefined'
+      ? errorMessage.trim()
+      : errorCode || 'Unknown Firestore error';
+  return { errorMessage: normalizedMessage, errorCode };
+}
+
+function sanitizeForFirestore<T>(value: T): T {
+  if (value === undefined) return null as unknown as T;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeForFirestore(item)) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    // Preserve Firestore sentinels (FieldValue.serverTimestamp(), Timestamp, Date, etc.)
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) {
+      out[k] = sanitizeForFirestore(v);
+    }
+  }
+  return out as T;
+}
+
 /**
  * Writes/updates a `webhook_logs` document in Firestore AND durable SQLite mirror.
  * Never silently hides Firestore errors: surfaces exact error text via `firestoreError`.
@@ -1814,51 +1861,60 @@ async function upsertWebhookLog(
   try {
     const db = getAdminFirestore();
     const docRef = db.collection(WEBHOOK_LOGS_COLLECTION).doc(record.id);
-    const payloadToStore: Record<string, unknown> = {
-      id: record.id,
-      timestamp: record.timestamp,
-      timestampIso: record.timestampIso,
-      createdAtMs: record.createdAtMs,
-      rawBody: record.rawBody,
-      signal: record.signal,
-      message: record.message,
-      rawMessage: record.rawMessage,
-      action: record.action,
-      mappedAction: record.mappedAction,
-      symbol: record.symbol,
-      exchange: record.exchange,
-      strategy: record.strategy,
-      status: record.status,
-      executionStatus: record.executionStatus,
-      errorReason: record.errorReason,
-      rejectionReason: record.rejectionReason,
-      tradingsymbol: record.tradingsymbol,
-      orderId: record.orderId,
-      lots: record.lots,
-      quantity: record.quantity,
-      executionMode: record.executionMode,
-      isTest: record.isTest,
-      dryRun: record.dryRun,
-      contentType: record.contentType,
-      liveExecutionEnabled: record.liveExecutionEnabled,
-      candleBucket: record.candleBucket,
-      ...(record.accountResults && record.accountResults.length > 0
+    const rawPayloadToStore: Record<string, unknown> = {
+      id: record.id ?? '',
+      timestamp: record.timestamp ?? '',
+      timestampIso: record.timestampIso ?? new Date().toISOString(),
+      createdAtMs: Number.isFinite(record.createdAtMs) ? record.createdAtMs : Date.now(),
+      rawBody: record.rawBody ?? '',
+      signal: record.signal ?? '',
+      message: record.message ?? '',
+      rawMessage: record.rawMessage ?? '',
+      action: record.action ?? 'UNKNOWN',
+      mappedAction: record.mappedAction ?? null,
+      symbol: record.symbol ?? 'SENSEX',
+      exchange: record.exchange ?? 'BFO',
+      strategy: record.strategy ?? 'Jay-Ganesh V3',
+      status: record.status ?? 'RECEIVED',
+      executionStatus: record.executionStatus ?? record.status ?? 'RECEIVED',
+      errorReason: record.errorReason ?? null,
+      rejectionReason: record.rejectionReason ?? null,
+      tradingsymbol: record.tradingsymbol ?? null,
+      orderId: record.orderId ?? null,
+      lots: typeof record.lots === 'number' && Number.isFinite(record.lots) ? record.lots : null,
+      quantity: record.quantity ?? null,
+      executionMode: record.executionMode ?? null,
+      isTest: Boolean(record.isTest),
+      dryRun: Boolean(record.dryRun),
+      contentType: record.contentType ?? 'unknown',
+      liveExecutionEnabled: Boolean(record.liveExecutionEnabled),
+      candleBucket: record.candleBucket ?? '',
+      ...(Array.isArray(record.accountResults) && record.accountResults.length > 0
         ? { accountResults: record.accountResults.slice(0, 25) }
         : {}),
       updatedAt: FieldValue.serverTimestamp(),
     };
     if (isInitialWrite) {
-      payloadToStore.createdAt = FieldValue.serverTimestamp();
+      rawPayloadToStore.createdAt = FieldValue.serverTimestamp();
     }
+    const payloadToStore = sanitizeForFirestore(rawPayloadToStore);
     await docRef.set(payloadToStore, { merge: true });
     firestoreWritten = true;
     lastFirestoreWriteError = null;
-  } catch (err: any) {
-    firestoreError = sanitizeText(err?.message || String(err), 320);
+  } catch (err) {
+    const { errorMessage, errorCode } = extractFirestoreErrorDetails(err);
+    console.error('[Webhook Firestore Write Error]', {
+      path: `${WEBHOOK_LOGS_COLLECTION}/${record.id}`,
+      errorCode,
+      errorMessage,
+      rawError: err,
+    });
+    const formatted =
+      errorCode && !errorMessage.includes(errorCode)
+        ? `${errorCode}: ${errorMessage}`
+        : errorMessage;
+    firestoreError = sanitizeText(formatted, 320) || 'Unknown Firestore write error';
     lastFirestoreWriteError = firestoreError;
-    console.error(
-      `[TV_WEBHOOK][LOG_WRITE_ERROR] Failed to write webhook_logs/${record.id} to Firestore: ${firestoreError}`
-    );
   }
 
   const finalRecord: TradingViewWebhookLogRecord = {
@@ -2020,10 +2076,14 @@ export async function getRecentWebhookLogs(
     for (const docSnap of snap.docs) {
       byId.set(docSnap.id, mapDocToWebhookLog(docSnap.id, docSnap.data() || {}));
     }
-  } catch (err: any) {
-    console.error(
-      `[TV_WEBHOOK][LOG_READ_ERROR] Unable to fetch webhook_logs from Firestore: ${err?.message || err}`
-    );
+  } catch (err) {
+    const { errorMessage, errorCode } = extractFirestoreErrorDetails(err);
+    console.error('[Webhook Firestore Read Error]', {
+      path: WEBHOOK_LOGS_COLLECTION,
+      errorCode,
+      errorMessage,
+      rawError: err,
+    });
   }
 
   for (const row of readRecentSqliteLogs(safeLimit)) {
