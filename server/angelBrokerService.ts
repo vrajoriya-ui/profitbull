@@ -3947,6 +3947,7 @@ export class AngelBrokerService {
     json: any;
     rawText: string;
     unregisteredIp: string | null;
+    errorCode?: string | null;
     formattedError: string | null;
     proxyIpUsed: string | null;
   }> {
@@ -4047,6 +4048,7 @@ export class AngelBrokerService {
     }
 
     const rawMsg = String(json?.message || res.rawText || '');
+    const brokerErrorCode = String(json?.errorcode || '').trim().toUpperCase() || null;
     const unregisteredIp = this.extractUnregisteredIp(rawMsg);
     let formattedError: string | null = null;
     if (json?.status === true && typeof json?.data?.jwtToken === 'string' && json.data.jwtToken.length > 20) {
@@ -4055,10 +4057,16 @@ export class AngelBrokerService {
       }
     } else {
       console.error(
-        `[ANGEL_SMARTAPI][LOGIN_HTTP_REJECT] client=${cleanClientCode} stage=HTTP route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} status=${res.status} errorCode=${json?.errorcode || 'NONE'} detail=${maskSecretsInText(rawMsg.slice(0, 220), [cleanApiKey, cleanMpin, cleanTotp])}`
+        `[ANGEL_SMARTAPI][LOGIN_HTTP_REJECT] client=${cleanClientCode} stage=HTTP route=${routeLabel} egressIp=${liveEgressIp || this.lastIpifyEgressIp || 'UNKNOWN'} status=${res.status} errorCode=${brokerErrorCode || 'NONE'} detail=${maskSecretsInText(rawMsg.slice(0, 220), [cleanApiKey, cleanMpin, cleanTotp])}`
       );
       if (isAdminLogin && (unregisteredIp || this.isUnregisteredIpError(rawMsg))) {
         formattedError = this.formatUnregisteredIpMessage(rawMsg, unregisteredIp);
+      } else if (
+        brokerErrorCode === 'AB1007' &&
+        /invalid client|invalid mpin|invalid pin|invalid password|wrong pin|wrong mpin/i.test(rawMsg)
+      ) {
+        formattedError =
+          'Invalid client ID or MPIN (AB1007). Update your Angel One Client ID / MPIN in Admin Broker Vault and reconnect; background auto-relogin is paused until credentials are updated.';
       }
     }
 
@@ -4068,6 +4076,7 @@ export class AngelBrokerService {
       json,
       rawText: res.rawText,
       unregisteredIp,
+      errorCode: brokerErrorCode,
       formattedError,
       proxyIpUsed: res.outboundIpUsed ?? (params.subscriberEmail ? null : this.detectedPublicIp),
     };

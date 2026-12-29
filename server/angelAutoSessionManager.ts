@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import speakeasy from 'speakeasy';
 import { systemConfigVaultService } from './systemConfigVaultService';
 import { angelBrokerService } from './angelBrokerService';
@@ -17,9 +18,52 @@ export interface AutoLoginExecutionResult {
   vault: BrokerStaticIpVaultPublic;
 }
 
+function fingerprintCredentials(
+  clientId: string,
+  apiKey: string,
+  mpin: string,
+  totpSecret: string
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${clientId}|${apiKey}|${mpin}|${totpSecret}`)
+    .digest('hex');
+}
+
+function isPermanentCredentialRejection(errorCode: string | null | undefined, message: string): boolean {
+  const code = String(errorCode || '').trim().toUpperCase();
+  const msg = String(message || '');
+  if (
+    code === 'AB1007' &&
+    /invalid client|invalid mpin|invalid pin|invalid password|wrong pin|wrong mpin|invalid totp|invalid api/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  if (
+    code === 'AB1004' ||
+    code === 'AB1006' ||
+    code === 'AB1010' ||
+    code === 'AB1050'
+  ) {
+    return true;
+  }
+  return /invalid client id or mpin|invalid mpin|invalid totp|invalid api key|client.*blocked|account.*locked|account.*suspended/i.test(
+    msg
+  );
+}
+
 class AngelAutoSessionManager {
   private inFlightLogin: Promise<AutoLoginExecutionResult> | null = null;
   private initialized = false;
+  private blockedCredentialFingerprint: string | null = null;
+  private blockedCredentialReason: string | null = null;
+
+  public clearCredentialBlock(): void {
+    this.blockedCredentialFingerprint = null;
+    this.blockedCredentialReason = null;
+  }
 
   /**
    * Generate a fresh RFC 6238 6-digit TOTP using speakeasy from the Base32 secret stored in system_config.
@@ -104,6 +148,32 @@ class AngelAutoSessionManager {
         };
       }
 
+      const currentFingerprint = fingerprintCredentials(clientId, apiKey, mpin, totpSecret);
+      const isManualTrigger = reason === 'MANUAL_TRIGGER' || reason === 'ADMIN_CONNECT';
+      if (isManualTrigger) {
+        this.clearCredentialBlock();
+      } else if (
+        this.blockedCredentialFingerprint &&
+        this.blockedCredentialFingerprint === currentFingerprint
+      ) {
+        return {
+          success: false,
+          reason,
+          message:
+            this.blockedCredentialReason ||
+            'Background auto-relogin paused after credential rejection. Update MPIN/Client ID in Admin Broker Vault or trigger manual reconnect.',
+          clientId,
+          sessionUpdatedAt: systemConfigVaultService.getPublicVault().sessionUpdatedAt,
+          vault: systemConfigVaultService.getPublicVault(),
+        };
+      } else if (
+        this.blockedCredentialFingerprint &&
+        this.blockedCredentialFingerprint !== currentFingerprint
+      ) {
+        // Credentials were updated; lift previous block automatically
+        this.clearCredentialBlock();
+      }
+
       // Ensure AngelBrokerService has the persisted API key & static IP headers loaded before login
       angelBrokerService.hydrateFromVault(vaultCreds);
 
@@ -148,6 +218,7 @@ class AngelAutoSessionManager {
             : '';
 
         if (loginRes.json?.status === true && jwtToken.length > 20) {
+          this.clearCredentialBlock();
           const updatedVault = systemConfigVaultService.saveSessionTokens({
             jwtToken,
             refreshToken: refreshToken || null,
@@ -212,9 +283,10 @@ class AngelAutoSessionManager {
           };
         }
 
+        const rawBrokerMsg = String(loginRes.json?.message || '').trim();
         const errMsg =
           loginRes.formattedError ||
-          String(loginRes.json?.message || '').trim() ||
+          rawBrokerMsg ||
           `SmartAPI loginByPassword failed (HTTP ${loginRes.status}).`;
         const updatedVault = systemConfigVaultService.saveSessionTokens({
           status: 'FAILED',
@@ -222,9 +294,30 @@ class AngelAutoSessionManager {
           actor: `auto-session:${reason}`,
         });
 
-        console.warn(
-          `[SESSION_PERSIST][FAILED] role=ADMIN clientCode=${clientId} reason=${errMsg} (${reason})`
+        const isPermanentReject = isPermanentCredentialRejection(
+          loginRes.errorCode,
+          rawBrokerMsg || errMsg
         );
+        if (isPermanentReject) {
+          this.blockedCredentialFingerprint = currentFingerprint;
+          this.blockedCredentialReason = errMsg;
+          await savePersistentBrokerSession({
+            accountKey: ADMIN_PERSISTENT_SESSION_ID,
+            role: 'ADMIN',
+            email: process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com',
+            clientCode: clientId,
+            keepAliveOnLogout: true,
+            isConnected: false,
+            lastError: errMsg,
+          }).catch(() => {});
+          console.warn(
+            `[SESSION_PERSIST][PAUSED] role=ADMIN clientCode=${clientId} errorCode=${loginRes.errorCode || 'NONE'} reason=Background auto-relogin paused until credentials are updated or manual login succeeds (${reason})`
+          );
+        } else {
+          console.warn(
+            `[SESSION_PERSIST][FAILED] role=ADMIN clientCode=${clientId} reason=${errMsg} (${reason})`
+          );
+        }
         return {
           success: false,
           reason,
