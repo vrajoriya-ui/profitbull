@@ -9,6 +9,7 @@ import {
 import { getPinnedProxyExpectedIp } from './subscriberProxyService';
 import { sensexOptionsEngine } from './sensexOptionsEngine';
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
+import { angelAutoSessionManager } from './angelAutoSessionManager';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import {
   resolveEffectiveDailyLossLimitInr,
@@ -42,6 +43,11 @@ export const WEBHOOK_LOCKS_COLLECTION = 'webhook_locks';
 export type MappedWebhookDirection = 'CE' | 'PE';
 export type WebhookExecutionStatus =
   | 'RECEIVED'
+  | 'PROCESSING'
+  | 'ENTRY_PLACED'
+  | 'SL_PLACED'
+  | 'TSL_ACTIVE'
+  | 'FAILED'
   | 'REJECTED_AUTH'
   | 'TEST_OK'
   | 'ORDER_PLACED'
@@ -2424,6 +2430,16 @@ export async function handleIncomingTradingViewWebhook(params: {
     );
   }
 
+  // Transition durable status: RECEIVED -> PROCESSING
+  currentLog = await upsertWebhookLog(
+    {
+      ...currentLog,
+      status: 'PROCESSING',
+      executionStatus: 'PROCESSING',
+    },
+    false
+  );
+
   // STEP 2: Dry-Run Separation (`dryRun: true`, `test: true`, or `action: "TEST"`)
   const gateState = await fetchFreshWebhookGateState();
   if (isDryRun) {
@@ -2709,8 +2725,11 @@ export async function handleIncomingTradingViewWebhook(params: {
       console.log(
         `[TV_WEBHOOK][STEP=SCRIP_RESOLVED] logId=${logId} ok=false symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${resolution.error}`
       );
+      console.error(
+        `[TV_WEBHOOK][ERROR] logId=${logId} stage=SCRIP_RESOLVE symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${resolution.error}`
+      );
       return await finalize(200, false, {
-        status: 'ORDER_FAILED',
+        status: 'FAILED',
         executionMode: 'LIVE',
         liveExecutionEnabled: true,
         lots: effectiveSignalLots,
@@ -2732,8 +2751,11 @@ export async function handleIncomingTradingViewWebhook(params: {
     console.log(
       `[TV_WEBHOOK][STEP=SCRIP_RESOLVED] logId=${logId} ok=false symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${errReason}`
     );
+    console.error(
+      `[TV_WEBHOOK][ERROR] logId=${logId} stage=SCRIP_RESOLVE symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${errReason}`
+    );
     return await finalize(200, false, {
-      status: 'ORDER_FAILED',
+      status: 'FAILED',
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2765,12 +2787,43 @@ export async function handleIncomingTradingViewWebhook(params: {
   const accountResults: WebhookAccountExecutionResult[] = [];
   const placedOrderIds: string[] = [];
 
+  const isTransientEntryError = (errCode?: string | null, msg?: string | null): boolean => {
+    const combined = `${String(errCode || '')} ${String(msg || '')}`;
+    return /ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|timeout|SMARTAPI_NETWORK_ERROR|\b429\b|\b50[0234]\b|rate.?limit/i.test(
+      combined
+    );
+  };
+
+  let adminAutoHealAttempted = false;
+  let anySlProtected = false;
+  let anyTslActive = false;
+
   for (const acct of eligibleAccounts) {
     const pinnedIp =
       acct.role === 'SUBSCRIBER'
         ? getPinnedProxyExpectedIp(acct.clientCode, acct.subscriberEmail)
         : null;
     try {
+      // Auto-heal expired/missing ADMIN SmartAPI session once via Vault (preserves syncVerifiedAdminSession)
+      if (acct.role === 'ADMIN' && !angelBrokerService.hasVerifiedLiveSession()) {
+        if (!adminAutoHealAttempted) {
+          adminAutoHealAttempted = true;
+          console.log(
+            `[TV_WEBHOOK][SESSION_AUTO_HEAL] clientCode=${acct.clientCode || 'ADMIN'} reason=Admin SmartAPI session missing/expired`
+          );
+          await angelAutoSessionManager
+            .autoLoginFromVault('WEBHOOK_AUTO_HEAL')
+            .catch((healErr) => {
+              console.error(
+                `[TV_WEBHOOK][ERROR] stage=SESSION_AUTO_HEAL symbol=${resolvedContract.tradingsymbol} reason=${
+                  healErr?.message || String(healErr)
+                }`
+              );
+              return null;
+            });
+        }
+      }
+
       // Ensure subscriber SmartAPI JWT session is live before ordering (strict proxy / static IP enforced)
       if (
         acct.role === 'SUBSCRIBER' &&
@@ -2787,23 +2840,58 @@ export async function handleIncomingTradingViewWebhook(params: {
         });
       }
 
-      const orderRes = await angelBrokerService.placeOrderLive(
-        {
-          symbol: resolvedContract.tradingsymbol,
-          symboltoken: resolvedContract.symboltoken,
-          side: 'BUY',
-          quantity: resolvedContract.orderQuantityForApi,
-          lots: effectiveSignalLots,
-          exchange: resolvedContract.exchange,
-          variety: 'NORMAL',
-          producttype: 'INTRADAY',
-          duration: 'DAY',
-          ordertype: resolvedContract.limitPrice > 0 ? 'LIMIT' : 'MARKET',
-          price: resolvedContract.limitPrice > 0 ? resolvedContract.limitPrice : undefined,
-          orderPurpose: 'ENTRY',
-        },
-        acct.ctx
-      );
+      const ENTRY_MAX_RETRIES = 2;
+      let orderRes: Awaited<ReturnType<typeof angelBrokerService.placeOrderLive>> | null = null;
+      for (let attempt = 0; attempt <= ENTRY_MAX_RETRIES; attempt++) {
+        try {
+          orderRes = await angelBrokerService.placeOrderLive(
+            {
+              symbol: resolvedContract.tradingsymbol,
+              symboltoken: resolvedContract.symboltoken,
+              side: 'BUY',
+              quantity: resolvedContract.orderQuantityForApi,
+              lots: effectiveSignalLots,
+              exchange: resolvedContract.exchange,
+              variety: 'NORMAL',
+              producttype: 'INTRADAY',
+              duration: 'DAY',
+              ordertype: resolvedContract.limitPrice > 0 ? 'LIMIT' : 'MARKET',
+              price: resolvedContract.limitPrice > 0 ? resolvedContract.limitPrice : undefined,
+              orderPurpose: 'ENTRY',
+            },
+            acct.ctx
+          );
+          if (orderRes.success && orderRes.orderId) {
+            break;
+          }
+          if (
+            attempt < ENTRY_MAX_RETRIES &&
+            isTransientEntryError(orderRes.errorCode, orderRes.message)
+          ) {
+            console.warn(
+              `[TV_WEBHOOK][ENTRY_RETRY] symbol=${resolvedContract.tradingsymbol} attempt=${attempt + 1}/${ENTRY_MAX_RETRIES} errorCode=${orderRes.errorCode || 'TRANSIENT'} reason=${orderRes.message || 'transient error'}`
+            );
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          break;
+        } catch (attemptErr: any) {
+          const errMsg = attemptErr?.message || String(attemptErr);
+          const errCode = attemptErr?.code || attemptErr?.errorCode || 'EXECUTION_EXCEPTION';
+          if (attempt < ENTRY_MAX_RETRIES && isTransientEntryError(errCode, errMsg)) {
+            console.warn(
+              `[TV_WEBHOOK][ENTRY_RETRY] symbol=${resolvedContract.tradingsymbol} attempt=${attempt + 1}/${ENTRY_MAX_RETRIES} errorCode=${errCode} reason=${errMsg}`
+            );
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          throw attemptErr;
+        }
+      }
+
+      if (!orderRes) {
+        throw new Error('Entry order placement returned empty result after retries.');
+      }
 
       const resolvedClientId =
         orderRes.clientCode || acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null);
@@ -2841,14 +2929,47 @@ export async function handleIncomingTradingViewWebhook(params: {
           tickSize: resolvedContract.tickSize,
         };
 
-        // Await initial SL placement & SQLite TSL registration immediately so Cloud Run cannot
-        // throttle CPU before the protective SL order is placed and persisted.
+        console.log(
+          `[TV_WEBHOOK][ENTRY_OK] logId=${logId} symbol=${slParams.tradingsymbol} orderId=${orderRes.orderId} clientId=${resolvedClientId || 'N/A'} qty=${slParams.quantity}`
+        );
+
+        // Transition durable status: PROCESSING -> ENTRY_PLACED
+        currentLog = await upsertWebhookLog(
+          {
+            ...currentLog,
+            status: 'ENTRY_PLACED',
+            executionStatus: 'ENTRY_PLACED',
+            executionMode: 'LIVE',
+            liveExecutionEnabled: true,
+            lots: effectiveSignalLots,
+            quantity: resolvedContract.quantityLabel,
+            tradingsymbol: slParams.tradingsymbol,
+            orderId: placedOrderIds.slice(0, 3).join(', '),
+          },
+          false
+        );
+
+        // Await initial SL placement (with 3x 1s retry) & SQLite TSL registration immediately
         let slOutcomeMsg = 'SL registration pending';
         try {
           const slAttachRes = await attachWebhookAtrSlAndRegisterTsl(slParams, slCtx);
           if (slAttachRes.protected && slAttachRes.initialSl !== null) {
+            anySlProtected = true;
+            anyTslActive = true;
             slOutcomeMsg = `SL ₹${slAttachRes.initialSl.toFixed(2)} placed (${slAttachRes.source || 'atr'}, orderId=${slAttachRes.slOrderId || 'LOCAL'})`;
+            // Transition durable status: ENTRY_PLACED -> SL_PLACED
+            currentLog = await upsertWebhookLog(
+              {
+                ...currentLog,
+                status: 'SL_PLACED',
+                executionStatus: 'SL_PLACED',
+                errorReason: sanitizeText(slOutcomeMsg, 10000),
+                rejectionReason: sanitizeText(slOutcomeMsg, 10000),
+              },
+              false
+            );
           } else if (slAttachRes.attached && slAttachRes.initialSl !== null) {
+            anyTslActive = true;
             slOutcomeMsg = `Local TSL ₹${slAttachRes.initialSl.toFixed(2)} active (broker SL failed: ${slAttachRes.reason || 'unknown'})`;
           } else {
             slOutcomeMsg = `SL failed: ${slAttachRes.reason || 'unknown'}`;
@@ -2856,6 +2977,9 @@ export async function handleIncomingTradingViewWebhook(params: {
         } catch (slErr: any) {
           const errMsg = slErr?.message || String(slErr);
           slOutcomeMsg = `SL failed: ${errMsg}`;
+          console.error(
+            `[TV_WEBHOOK][SL_FAIL] symbol=${slParams.tradingsymbol} reason=${errMsg}`
+          );
           console.error(
             `[TV_WEBHOOK][SL_FAILED] symbol=${slParams.tradingsymbol} reason=${errMsg} brokerResponse=${JSON.stringify({ orderId: slParams.entryOrderId, error: errMsg })}`
           );
@@ -2899,6 +3023,9 @@ export async function handleIncomingTradingViewWebhook(params: {
           message: errMsg,
         });
         console.error(
+          `[TV_WEBHOOK][ERROR] logId=${logId} stage=ENTRY_ORDER clientId=${resolvedClientId || 'N/A'} errorCode=${errCode} reason=${errMsg}`
+        );
+        console.error(
           `[TV_WEBHOOK][ORDER_FAILED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
             resolvedProxyIpUsed || 'BLOCKED'
           } orderStatus=ORDER_FAILED errorCode=${errCode} msg=${errMsg}`
@@ -2920,6 +3047,9 @@ export async function handleIncomingTradingViewWebhook(params: {
         errorCode: errCode,
         message: errMsg,
       });
+      console.error(
+        `[TV_WEBHOOK][ERROR] logId=${logId} stage=ORDER_EXCEPTION clientId=${acct.clientCode || acct.account} errorCode=${errCode} reason=${errMsg}`
+      );
       console.error(
         `[TV_WEBHOOK][ORDER_EXCEPTION] clientId=${acct.clientCode || acct.account} proxyIpUsed=BLOCKED errorCode=${errCode} msg=${errMsg}`
       );
@@ -2949,9 +3079,14 @@ export async function handleIncomingTradingViewWebhook(params: {
       failedResults.length > 0
         ? `Partial: ${successCount}/${accountResults.length} placed (${limitNote}) · ${dispatchSummary}`
         : `${successCount}/${accountResults.length} placed · ${limitNote} · ${resolvedContract.quantityLabel} · ${dispatchSummary}`;
+    const finalStatus: WebhookExecutionStatus = anyTslActive
+      ? 'TSL_ACTIVE'
+      : anySlProtected
+      ? 'SL_PLACED'
+      : 'ENTRY_PLACED';
 
     return await finalize(200, true, {
-      status: 'ORDER_PLACED',
+      status: finalStatus,
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2968,8 +3103,12 @@ export async function handleIncomingTradingViewWebhook(params: {
       ? failedResults.map(formatAccountTag).join(' | ')
       : 'No eligible Angel One SmartAPI accounts available for live execution.';
 
+  console.error(
+    `[TV_WEBHOOK][ERROR] logId=${logId} stage=FINALIZE symbol=${resolvedContract.tradingsymbol} reason=${sanitizeText(combinedErr, 400)}`
+  );
+
   return await finalize(200, false, {
-    status: 'ORDER_FAILED',
+    status: 'FAILED',
     executionMode: 'LIVE',
     liveExecutionEnabled: true,
     lots: effectiveSignalLots,
@@ -2990,12 +3129,12 @@ export async function handleIncomingTradingViewWebhook(params: {
       `Unhandled webhook processing error: ${errorMessage}`,
       10000
     );
-    console.error(`[TV_WEBHOOK][UNHANDLED_ERROR] logId=${logId} reason=${fullReason}`, unexpectedErr);
+    console.error(`[TV_WEBHOOK][ERROR] logId=${logId} stage=UNHANDLED reason=${fullReason}`, unexpectedErr);
     return await finalize(
       200,
       false,
       {
-        status: 'ORDER_FAILED',
+        status: 'FAILED',
         executionMode: isDryRun ? 'DRY_RUN' : 'LIVE',
         errorReason: fullReason,
       },
@@ -3004,20 +3143,20 @@ export async function handleIncomingTradingViewWebhook(params: {
   } finally {
     if (!hasFinalized) {
       const fallbackReason =
-        'Webhook execution exited before final status write; marked ORDER_FAILED fail-safe.';
+        'Webhook execution exited before final status write; marked FAILED fail-safe.';
       try {
         currentLog = await upsertWebhookLog(
           {
             ...currentLog,
-            status: 'ORDER_FAILED',
-            executionStatus: 'ORDER_FAILED',
+            status: 'FAILED',
+            executionStatus: 'FAILED',
             errorReason: fallbackReason,
             rejectionReason: fallbackReason,
           },
           false
         );
         console.log(
-          `[TV_WEBHOOK][STEP=ORDER_RESULT] logId=${logId} status=ORDER_FAILED symbol=${currentLog.symbol} exchange=${currentLog.exchange} firestoreWritten=${Boolean(currentLog.firestoreWritten)} reason=${fallbackReason}`
+          `[TV_WEBHOOK][STEP=ORDER_RESULT] logId=${logId} status=FAILED symbol=${currentLog.symbol} exchange=${currentLog.exchange} firestoreWritten=${Boolean(currentLog.firestoreWritten)} reason=${fallbackReason}`
         );
       } catch (finallyErr) {
         console.error(`[TV_WEBHOOK][FINALLY_WRITE_ERROR] logId=${logId}`, finallyErr);
@@ -3037,10 +3176,142 @@ export async function processTradingViewWebhookAlert(payload: TradingViewWebhook
   });
 }
 
+const QUEUE_DEDUP_BUCKET_MS = 10_000;
+const QUEUE_DEDUP_RETENTION_MS = 5 * 60_000;
+const recentQueueDedupKeys = new Map<string, number>();
+let queueDedupTableReady = false;
+let webhookQueueChain: Promise<void> = Promise.resolve();
+let webhookQueueDepth = 0;
+
+function ensureWebhookQueueDedupTable(): void {
+  if (queueDedupTableReady) return;
+  try {
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_queue_dedup (
+        dedup_key TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhook_queue_dedup_created ON webhook_queue_dedup(created_at_ms);
+    `);
+    queueDedupTableReady = true;
+  } catch (err: any) {
+    console.warn(`[TV_WEBHOOK][DEDUP_SCHEMA_WARN] reason=${err?.message || String(err)}`);
+  }
+}
+
+export function buildWebhookQueueDedupKey(symbol: string, side: string, nowMs = Date.now()): {
+  dedupKey: string;
+  bucket: number;
+} {
+  const cleanSymbol = String(symbol || 'UNKNOWN').trim().toUpperCase().slice(0, 48) || 'UNKNOWN';
+  const cleanSide = String(side || 'UNKNOWN').trim().toUpperCase().slice(0, 24) || 'UNKNOWN';
+  const bucket = Math.floor(nowMs / QUEUE_DEDUP_BUCKET_MS);
+  return { dedupKey: `${cleanSymbol}:${cleanSide}:${bucket}`, bucket };
+}
+
+function claimWebhookQueueDedupKey(symbol: string, side: string, nowMs = Date.now()): {
+  claimed: boolean;
+  dedupKey: string;
+} {
+  const { dedupKey, bucket } = buildWebhookQueueDedupKey(symbol, side, nowMs);
+
+  // Prune stale in-memory keys periodically
+  const cutoffMs = nowMs - QUEUE_DEDUP_RETENTION_MS;
+  for (const [k, ts] of recentQueueDedupKeys.entries()) {
+    if (ts < cutoffMs) recentQueueDedupKeys.delete(k);
+  }
+
+  if (recentQueueDedupKeys.has(dedupKey)) {
+    return { claimed: false, dedupKey };
+  }
+
+  try {
+    ensureWebhookQueueDedupTable();
+    const db = getDb();
+    db.prepare(`DELETE FROM webhook_queue_dedup WHERE created_at_ms < ?`).run(cutoffMs);
+    const info = db
+      .prepare(
+        `INSERT OR IGNORE INTO webhook_queue_dedup (dedup_key, symbol, side, bucket, created_at_ms) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(dedupKey, String(symbol || 'UNKNOWN').toUpperCase(), String(side || 'UNKNOWN').toUpperCase(), bucket, nowMs);
+    if (Number(info.changes || 0) === 0) {
+      recentQueueDedupKeys.set(dedupKey, nowMs);
+      return { claimed: false, dedupKey };
+    }
+  } catch (err: any) {
+    console.warn(`[TV_WEBHOOK][DEDUP_DB_WARN] dedupKey=${dedupKey} reason=${err?.message || String(err)}`);
+  }
+
+  recentQueueDedupKeys.set(dedupKey, nowMs);
+  return { claimed: true, dedupKey };
+}
+
 /**
- * Background async webhook execution pipeline invoked immediately after HTTP 200 ACK
- * so TradingView never hits its 3-second timeout. Preserves all logging, Scrip Master lookup,
- * proxy-first SmartAPI routing, SQLite persistence, and automatic SL/TSL placement.
+ * Durable background execution queue with 10-second deduplication (`symbol + side + alert_time_bucket`).
+ * Executes queued TradingView alerts sequentially so concurrent bursts never collide on SmartAPI rate limits.
+ */
+export async function enqueueWebhookTrade(params: {
+  rawInput: unknown;
+  headerSecret?: unknown;
+  querySecret?: unknown;
+  contentType?: string;
+}): Promise<{ queued: boolean; duplicate: boolean; dedupKey: string }> {
+  const parsed = parseTradingViewWebhookRawBody(params.rawInput);
+  const payload = parsed.payload || {};
+  const symbol = String(payload.symbol || 'UNKNOWN').trim().toUpperCase().slice(0, 48) || 'UNKNOWN';
+  const side =
+    String((payload as any).side || payload.action || 'UNKNOWN').trim().toUpperCase().slice(0, 24) ||
+    'UNKNOWN';
+  const exchange = String(payload.exchange || 'AUTO').trim().toUpperCase().slice(0, 24) || 'AUTO';
+
+  const claim = claimWebhookQueueDedupKey(symbol, side);
+  if (!claim.claimed) {
+    console.log(
+      `[TV_WEBHOOK][QUEUE_SKIP_DUP] dedupKey=${claim.dedupKey} symbol=${symbol} side=${side} exchange=${exchange}`
+    );
+    return { queued: false, duplicate: true, dedupKey: claim.dedupKey };
+  }
+
+  webhookQueueDepth += 1;
+  const scheduledDepth = webhookQueueDepth;
+  console.log(
+    `[TV_WEBHOOK][QUEUE_START] dedupKey=${claim.dedupKey} symbol=${symbol} side=${side} exchange=${exchange} queueDepth=${scheduledDepth}`
+  );
+
+  const runTask = async () => {
+    const bgStartedAt = Date.now();
+    try {
+      const result = await handleIncomingTradingViewWebhook(params);
+      console.log(
+        `[TV_WEBHOOK][BG_OK] logId=${result.response.log.id} dedupKey=${claim.dedupKey} symbol=${result.response.log.symbol} exchange=${result.response.log.exchange} side=${side} httpStatus=${result.httpStatus} status=${result.response.status} orderId=${result.response.orderId || 'NONE'} firestoreWritten=${result.response.firestoreWritten} elapsedMs=${Date.now() - bgStartedAt}`
+      );
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as any).code)
+            : String(err);
+      console.error(
+        `[TV_WEBHOOK][ERROR] dedupKey=${claim.dedupKey} symbol=${symbol} side=${side} exchange=${exchange} elapsedMs=${Date.now() - bgStartedAt} reason=${errMsg}`,
+        err
+      );
+    } finally {
+      webhookQueueDepth = Math.max(0, webhookQueueDepth - 1);
+    }
+  };
+
+  webhookQueueChain = webhookQueueChain.then(runTask, runTask);
+  await webhookQueueChain;
+  return { queued: true, duplicate: false, dedupKey: claim.dedupKey };
+}
+
+/**
+ * Backward-compatible alias that delegates to the durable deduplicated background queue.
  */
 export async function processWebhookTradeAsync(params: {
   rawInput: unknown;
@@ -3048,32 +3319,5 @@ export async function processWebhookTradeAsync(params: {
   querySecret?: unknown;
   contentType?: string;
 }): Promise<void> {
-  const bgStartedAt = Date.now();
-  const parsed = parseTradingViewWebhookRawBody(params.rawInput);
-  const payload = parsed.payload || {};
-  const symbol = String(payload.symbol || 'UNKNOWN').trim().slice(0, 48) || 'UNKNOWN';
-  const action = String(payload.action || 'UNKNOWN').trim().slice(0, 32) || 'UNKNOWN';
-  const exchange = String(payload.exchange || 'AUTO').trim().slice(0, 24) || 'AUTO';
-
-  console.log(
-    `[TV_WEBHOOK][BG_START] symbol=${symbol} action=${action} exchange=${exchange} parseMode=${parsed.parseMode}`
-  );
-
-  try {
-    const result = await handleIncomingTradingViewWebhook(params);
-    console.log(
-      `[TV_WEBHOOK][BG_OK] logId=${result.response.log.id} symbol=${result.response.log.symbol} exchange=${result.response.log.exchange} action=${action} httpStatus=${result.httpStatus} status=${result.response.status} orderId=${result.response.orderId || 'NONE'} firestoreWritten=${result.response.firestoreWritten} elapsedMs=${Date.now() - bgStartedAt}`
-    );
-  } catch (err: unknown) {
-    const errMsg =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as any).code)
-          : String(err);
-    console.error(
-      `[TV_WEBHOOK][BG_ERROR] symbol=${symbol} action=${action} exchange=${exchange} elapsedMs=${Date.now() - bgStartedAt} reason=${errMsg}`,
-      err
-    );
-  }
+  await enqueueWebhookTrade(params);
 }

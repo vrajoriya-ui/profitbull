@@ -90,11 +90,11 @@ import {
 } from './server/subscriberProxyService.ts';
 import {
   TRADINGVIEW_CHART_URL,
+  enqueueWebhookTrade,
   getRecentWebhookLogs,
   getTradingViewWebhookConfig,
   handleIncomingTradingViewWebhook,
   parseTradingViewWebhookRawBody,
-  processWebhookTradeAsync,
   resolveConfiguredTradingViewSecret,
   setTradingViewLiveExecution,
   verifyTradingViewSecretSync,
@@ -435,13 +435,15 @@ async function startServer() {
         const parsed = parseTradingViewWebhookRawBody(rawInput);
         const payload = parsed.payload || {};
         const ackSymbol = String(payload.symbol || 'UNKNOWN').trim().slice(0, 48) || 'UNKNOWN';
-        const ackAction = String(payload.action || 'UNKNOWN').trim().slice(0, 32) || 'UNKNOWN';
+        const ackSide =
+          String((payload as any).side || payload.action || 'UNKNOWN').trim().toUpperCase().slice(0, 24) ||
+          'UNKNOWN';
         const ackExchange = String(payload.exchange || 'AUTO').trim().slice(0, 24) || 'AUTO';
 
         if (parsed.parseMode === 'empty') {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[TV_WEBHOOK][ACK_REJECT] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
+            `[TV_WEBHOOK][ACK_REJECT] status=400 symbol=${ackSymbol} side=${ackSide} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
           );
           return res.status(400).json({
             success: false,
@@ -462,7 +464,7 @@ async function startServer() {
         if (!secretCheck.ok) {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[TV_WEBHOOK][ACK_REJECT] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
+            `[TV_WEBHOOK][ACK_REJECT] status=${secretCheck.statusCode} symbol=${ackSymbol} side=${ackSide} reason=AUTH_REJECTED elapsedMs=${ackMs}`
           );
           return res.status(secretCheck.statusCode).json({
             success: false,
@@ -472,18 +474,19 @@ async function startServer() {
         }
 
         // Send HTTP 200 OK IMMEDIATELY (<200ms) BEFORE Scrip Master, SmartAPI, DB, or SL/TSL calls
-        const timestamp = new Date().toISOString();
+        const ackTimestamp = Date.now();
         res.status(200).json({
           status: 'received',
           symbol: ackSymbol,
-          timestamp,
+          side: ackSide,
+          timestamp: ackTimestamp,
         });
         console.log(
-          `[TV_WEBHOOK][ACK_200] symbol=${ackSymbol} action=${ackAction} exchange=${ackExchange} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${Date.now() - ackStartedAt} timestamp=${timestamp}`
+          `[TV_WEBHOOK][ACK_200] symbol=${ackSymbol} side=${ackSide} exchange=${ackExchange} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${Date.now() - ackStartedAt} timestamp=${ackTimestamp}`
         );
 
-        // Execute full trade pipeline asynchronously in the background
-        void processWebhookTradeAsync({
+        // Enqueue full trade pipeline into durable deduplicated background worker
+        void enqueueWebhookTrade({
           rawInput,
           headerSecret,
           querySecret,
@@ -491,7 +494,7 @@ async function startServer() {
         }).catch((bgErr: unknown) => {
           const errMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
           console.error(
-            `[TV_WEBHOOK][BG_ERROR] symbol=${ackSymbol} action=${ackAction} exchange=${ackExchange} reason=${errMsg}`,
+            `[TV_WEBHOOK][ERROR] symbol=${ackSymbol} side=${ackSide} exchange=${ackExchange} stage=QUEUE_ENQUEUE reason=${errMsg}`,
             bgErr
           );
         });
@@ -504,7 +507,7 @@ async function startServer() {
               ? String((err as any).code)
               : String(err);
         console.error(
-          `[TV_WEBHOOK][BG_ERROR] status=500 elapsedMs=${ackMs} reason=${errorMessage}`,
+          `[TV_WEBHOOK][ERROR] status=500 elapsedMs=${ackMs} stage=ACK_HANDLER reason=${errorMessage}`,
           err
         );
         if (!res.headersSent) {

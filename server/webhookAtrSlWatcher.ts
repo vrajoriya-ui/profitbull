@@ -82,6 +82,7 @@ interface TrackedWebhookAtrPosition {
   breakevenApplied: boolean;
   partialExitApplied: boolean;
   partialExitOrderId: string | null;
+  tslStep: number;
   tickSize: number;
   lastModifyAtMs: number;
   registeredAtMs: number;
@@ -139,6 +140,7 @@ function ensureTslTableSchema(): void {
         breakeven_applied INTEGER NOT NULL DEFAULT 0,
         partial_exit_applied INTEGER NOT NULL DEFAULT 0,
         partial_exit_order_id TEXT,
+        tsl_step INTEGER NOT NULL DEFAULT 0,
         tick_size REAL NOT NULL DEFAULT 0.05,
         last_modify_at_ms INTEGER NOT NULL,
         registered_at_ms INTEGER NOT NULL,
@@ -149,6 +151,11 @@ function ensureTslTableSchema(): void {
       );
       CREATE INDEX IF NOT EXISTS idx_webhook_tsl_status ON webhook_tsl_positions(status);
     `);
+    try {
+      db.exec(`ALTER TABLE webhook_tsl_positions ADD COLUMN tsl_step INTEGER NOT NULL DEFAULT 0;`);
+    } catch {
+      // Column already exists on migrated DB
+    }
     schemaReady = true;
   } catch (err: any) {
     console.error(`[TSL_MONITOR][DB_SCHEMA_ERROR] reason=${err?.message || String(err)}`);
@@ -171,7 +178,7 @@ function persistPositionToSqlite(
         producttype, execution_mode, entry_order_id, sl_order_id,
         entry_price, initial_sl, sl_price, trailing_sl, highest_price, lowest_price,
         risk_distance, atr, ema9, atr_multiplier, sl_source,
-        breakeven_applied, partial_exit_applied, partial_exit_order_id,
+        breakeven_applied, partial_exit_applied, partial_exit_order_id, tsl_step,
         tick_size, last_modify_at_ms, registered_at_ms,
         status, exit_order_id, closed_reason, updated_at
       ) VALUES (
@@ -180,7 +187,7 @@ function persistPositionToSqlite(
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?
       )
@@ -197,6 +204,7 @@ function persistPositionToSqlite(
         breakeven_applied = excluded.breakeven_applied,
         partial_exit_applied = excluded.partial_exit_applied,
         partial_exit_order_id = excluded.partial_exit_order_id,
+        tsl_step = excluded.tsl_step,
         last_modify_at_ms = excluded.last_modify_at_ms,
         status = excluded.status,
         exit_order_id = COALESCE(excluded.exit_order_id, webhook_tsl_positions.exit_order_id),
@@ -233,6 +241,7 @@ function persistPositionToSqlite(
       pos.breakevenApplied ? 1 : 0,
       pos.partialExitApplied ? 1 : 0,
       pos.partialExitOrderId,
+      Math.max(0, Math.floor(pos.tslStep || 0)),
       pos.tickSize,
       pos.lastModifyAtMs,
       pos.registeredAtMs,
@@ -328,6 +337,7 @@ export function hydrateWebhookAtrTslWatcherOnBoot(): number {
         breakevenApplied: Number(row.breakeven_applied || 0) === 1,
         partialExitApplied: Number(row.partial_exit_applied || 0) === 1,
         partialExitOrderId: row.partial_exit_order_id ? String(row.partial_exit_order_id) : null,
+        tslStep: Math.max(0, Math.floor(Number(row.tsl_step || 0))),
         tickSize: Math.max(0.01, Number(row.tick_size || 0.05)),
         lastModifyAtMs: Number(row.last_modify_at_ms || 0),
         registeredAtMs,
@@ -521,6 +531,7 @@ export function getWebhookAtrSlWatcherStatus(): {
     lowestLTP: number;
     breakevenApplied: boolean;
     partialExitApplied: boolean;
+    tslStep: number;
     atrSource: string;
   }>;
 } {
@@ -542,6 +553,7 @@ export function getWebhookAtrSlWatcherStatus(): {
       lowestLTP: p.lowestLTP,
       breakevenApplied: p.breakevenApplied,
       partialExitApplied: p.partialExitApplied,
+      tslStep: p.tslStep,
       atrSource: p.slSource,
     })),
   };
@@ -927,7 +939,11 @@ async function tickWebhookAtrTsl(): Promise<void> {
           pos.breakevenApplied = true;
         }
 
+        pos.tslStep = Math.max(0, Math.floor(pos.tslStep || 0)) + 1;
         persistPositionToSqlite(pos, 'OPEN');
+        console.log(
+          `[TV_WEBHOOK][TSL_UPDATE] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)} tslStep=${pos.tslStep} slOrderId=${pos.slOrderId || 'LOCAL'}`
+        );
         console.log(
           `[TSL_MONITOR][RATCHET] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)}`
         );
@@ -1084,31 +1100,72 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     const producttype: 'INTRADAY' | 'CARRYFORWARD' =
       params.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY';
 
-    const slGuardRes = await placeInitialBrokerSlWithFailClosed(
-      {
-        tradeId: params.tradeId,
-        engine: 'TRADINGVIEW_WEBHOOK',
-        subscriberId: params.subscriberId,
-        subscriberEmail: params.subscriberEmail,
-        clientCode: params.clientCode,
-        exchange: params.exchange === 'NSE' ? 'NFO' : params.exchange,
-        tradingsymbol: params.tradingsymbol,
-        symboltoken: params.symboltoken,
-        side,
-        quantity: filledQuantity,
-        lots: safeLots,
-        producttype,
-        executionMode: params.executionMode,
-        entryOrderId: params.entryOrderId,
-        entryPrice,
-        initialStopLoss: initialSL,
-        targetPrice: 0,
-        entryFillAlreadyVerified: fillInfo.status === 'COMPLETE',
-      },
-      ctx
-    );
+    const SL_MAX_ATTEMPTS = 3;
+    let slGuardRes: Awaited<ReturnType<typeof placeInitialBrokerSlWithFailClosed>> | null = null;
+    let lastSlThrowReason: string | null = null;
 
-    const activeSL = slGuardRes.activeSL || initialSL;
+    for (let attempt = 1; attempt <= SL_MAX_ATTEMPTS; attempt++) {
+      try {
+        slGuardRes = await placeInitialBrokerSlWithFailClosed(
+          {
+            tradeId: params.tradeId,
+            engine: 'TRADINGVIEW_WEBHOOK',
+            subscriberId: params.subscriberId,
+            subscriberEmail: params.subscriberEmail,
+            clientCode: params.clientCode,
+            exchange: params.exchange === 'NSE' ? 'NFO' : params.exchange,
+            tradingsymbol: params.tradingsymbol,
+            symboltoken: params.symboltoken,
+            side,
+            quantity: filledQuantity,
+            lots: safeLots,
+            producttype,
+            executionMode: params.executionMode,
+            entryOrderId: params.entryOrderId,
+            entryPrice,
+            initialStopLoss: initialSL,
+            targetPrice: 0,
+            entryFillAlreadyVerified: fillInfo.status === 'COMPLETE',
+          },
+          ctx
+        );
+        lastSlThrowReason = null;
+        if (slGuardRes.protected || slGuardRes.emergencyExitTriggered) {
+          break;
+        }
+        const retryReason = slGuardRes.errorMessage || `status=${slGuardRes.brokerSLStatus}`;
+        if (attempt < SL_MAX_ATTEMPTS) {
+          console.warn(
+            `[TV_WEBHOOK][SL_RETRY] symbol=${params.tradingsymbol} attempt=${attempt}/${SL_MAX_ATTEMPTS} reason=${retryReason}`
+          );
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      } catch (slAttemptErr: any) {
+        lastSlThrowReason = slAttemptErr?.message || String(slAttemptErr);
+        if (attempt < SL_MAX_ATTEMPTS) {
+          console.warn(
+            `[TV_WEBHOOK][SL_RETRY] symbol=${params.tradingsymbol} attempt=${attempt}/${SL_MAX_ATTEMPTS} reason=${lastSlThrowReason}`
+          );
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    }
+
+    const finalSlGuardRes: Awaited<ReturnType<typeof placeInitialBrokerSlWithFailClosed>> =
+      slGuardRes ?? {
+        protected: false,
+        isBrokerOrder: false,
+        slOrderId: null,
+        activeSL: initialSL,
+        brokerSLStatus: 'MISSING_ALERT',
+        retryCount: SL_MAX_ATTEMPTS,
+        emergencyExitTriggered: false,
+        emergencyExitOrderId: null,
+        emergencyExitSucceeded: false,
+        errorMessage: lastSlThrowReason || 'SL placement failed after 3 attempts',
+      };
+
+    const activeSL = finalSlGuardRes.activeSL || initialSL;
     const basePos: TrackedWebhookAtrPosition = {
       tradeId: params.tradeId,
       subscriberId: params.subscriberId,
@@ -1125,7 +1182,7 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       producttype,
       executionMode: params.executionMode,
       entryOrderId: params.entryOrderId,
-      slOrderId: slGuardRes.slOrderId || null,
+      slOrderId: finalSlGuardRes.slOrderId || null,
       entryPrice,
       riskDistance,
       atr: effectiveAtr,
@@ -1139,34 +1196,39 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       breakevenApplied: false,
       partialExitApplied: false,
       partialExitOrderId: null,
+      tslStep: 0,
       tickSize,
       lastModifyAtMs: Date.now(),
       registeredAtMs: Date.now(),
       ctx,
     };
 
-    if (!slGuardRes.protected || slGuardRes.emergencyExitTriggered) {
+    if (!finalSlGuardRes.protected || finalSlGuardRes.emergencyExitTriggered) {
       const reason =
-        slGuardRes.errorMessage ||
-        (slGuardRes.emergencyExitTriggered
-          ? `Fail-closed emergency exit triggered (${slGuardRes.emergencyExitOrderId || 'FAILED'})`
-          : `Broker SL status ${slGuardRes.brokerSLStatus}`);
+        finalSlGuardRes.errorMessage ||
+        lastSlThrowReason ||
+        (finalSlGuardRes.emergencyExitTriggered
+          ? `Fail-closed emergency exit triggered (${finalSlGuardRes.emergencyExitOrderId || 'FAILED'})`
+          : `Broker SL status ${finalSlGuardRes.brokerSLStatus}`);
+      console.error(
+        `[TV_WEBHOOK][SL_FAIL] symbol=${params.tradingsymbol} reason=${reason}`
+      );
       console.error(
         `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify({
-          protected: slGuardRes.protected,
-          brokerSLStatus: slGuardRes.brokerSLStatus,
-          retryCount: slGuardRes.retryCount,
-          emergencyExitTriggered: slGuardRes.emergencyExitTriggered,
-          emergencyExitOrderId: slGuardRes.emergencyExitOrderId,
-          errorMessage: slGuardRes.errorMessage,
+          protected: finalSlGuardRes.protected,
+          brokerSLStatus: finalSlGuardRes.brokerSLStatus,
+          retryCount: finalSlGuardRes.retryCount,
+          emergencyExitTriggered: finalSlGuardRes.emergencyExitTriggered,
+          emergencyExitOrderId: finalSlGuardRes.emergencyExitOrderId,
+          errorMessage: finalSlGuardRes.errorMessage,
         })}`
       );
 
-      if (slGuardRes.emergencyExitTriggered && slGuardRes.emergencyExitSucceeded) {
+      if (finalSlGuardRes.emergencyExitTriggered && finalSlGuardRes.emergencyExitSucceeded) {
         persistPositionToSqlite(
           basePos,
           'CLOSED',
-          slGuardRes.emergencyExitOrderId || null,
+          finalSlGuardRes.emergencyExitOrderId || null,
           'FAIL_CLOSED_EMERGENCY_EXIT'
         );
         return {
@@ -1198,7 +1260,10 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     }
 
     console.log(
-      `[TV_WEBHOOK][SL_PLACED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} slPrice=${activeSL.toFixed(2)} slOrderId=${slGuardRes.slOrderId || 'LOCAL'} source=${slSource}`
+      `[TV_WEBHOOK][SL_OK] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} slPrice=${activeSL.toFixed(2)} slOrderId=${finalSlGuardRes.slOrderId || 'LOCAL'} source=${slSource}`
+    );
+    console.log(
+      `[TV_WEBHOOK][SL_PLACED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} slPrice=${activeSL.toFixed(2)} slOrderId=${finalSlGuardRes.slOrderId || 'LOCAL'} source=${slSource}`
     );
 
     trackedWebhookPositions.set(params.tradeId, basePos);
@@ -1208,13 +1273,16 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     return {
       attached: true,
       protected: true,
-      slOrderId: slGuardRes.slOrderId || null,
+      slOrderId: finalSlGuardRes.slOrderId || null,
       entryPrice,
       initialSl: activeSL,
       source: slSource,
     };
   } catch (err: any) {
     const reason = err?.message || String(err);
+    console.error(
+      `[TV_WEBHOOK][SL_FAIL] symbol=${params.tradingsymbol} reason=${reason}`
+    );
     console.error(
       `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify({
         error: reason,
