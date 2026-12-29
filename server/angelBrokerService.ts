@@ -32,12 +32,14 @@ const ipv4DnsLookup: typeof dns.lookup = ((
   return dns.lookup(hostname, opts, cb);
 }) as typeof dns.lookup;
 
-const IPV4_HTTPS_AGENT = new https.Agent({
-  keepAlive: false,
-  maxSockets: 10,
-  lookup: ipv4DnsLookup,
-  family: 4,
-} as https.AgentOptions);
+function createFreshAngelHttpsAgent(): https.Agent {
+  return new https.Agent({
+    keepAlive: false,
+    maxSockets: 1,
+    lookup: ipv4DnsLookup,
+    family: 4,
+  } as https.AgentOptions);
+}
 
 const RETIRED_EAST1_STATIC_IP = '35.221.206.159';
 const MUMBAI_CLOUD_NAT_STATIC_IP = '34.93.207.42';
@@ -1157,12 +1159,29 @@ export class AngelBrokerService {
   }
 
   private getValidatedProxyUrl(): URL | null {
-    // ANGEL_PROXY_* env vars and Firestore proxy docs are intentionally NOT used for admin routing.
+    // ANGEL_PROXY_* env vars and Firestore proxy docs are intentionally NOT used as primary admin route.
     const envStaticProxy = this.parseAndValidateProxyUrl(process.env.STATIC_IP_PROXY_URL || '');
     if (envStaticProxy) return envStaticProxy;
     if (this.persistedProxyUrl) {
       const parsedDb = this.parseAndValidateProxyUrl(this.persistedProxyUrl);
       if (parsedDb) return parsedDb;
+    }
+    return null;
+  }
+
+  /**
+   * Optional fallback proxy URL used strictly when DIRECT_NAT exhausts socket retries
+   * (ECONNRESET / ETIMEDOUT) and a static proxy is configured via env or persisted vault.
+   */
+  private getFallbackProxyUrl(): URL | null {
+    const candidates = [
+      process.env.ANGEL_PROXY_URL || '',
+      process.env.STATIC_IP_PROXY_URL || '',
+      this.persistedProxyUrl || '',
+    ];
+    for (const raw of candidates) {
+      const parsed = this.parseAndValidateProxyUrl(raw);
+      if (parsed) return parsed;
     }
     return null;
   }
@@ -2559,7 +2578,7 @@ export class AngelBrokerService {
         {
           method: 'GET',
           headers: { Accept: 'application/json, text/html' },
-          timeoutMs: 30000,
+          timeoutMs: 8000,
           clientCode: this.clientCode || 'AACN805612',
           noFetchFallback: true,
         },
@@ -3495,13 +3514,12 @@ export class AngelBrokerService {
     const isAngelHost = targetUrl.hostname.toLowerCase() === 'apiconnect.angelone.in';
     const isAdminDirectSmartApiCall =
       isAngelHost && this.isAdminDirectClient(options.clientCode, options.subscriberEmail);
-    const baseTimeoutMs = options.timeoutMs || 30000;
-    const timeoutMs =
-      isAngelHost && isAdminDirectSmartApiCall
-        ? Math.max(30000, baseTimeoutMs)
-        : isAngelHost
-        ? Math.max(12000, baseTimeoutMs)
-        : baseTimeoutMs;
+    const baseTimeoutMs = options.timeoutMs || 8000;
+    // Keep per-attempt timeouts short (5-8s) for apiconnect.angelone.in so webhooks & LTP fetches fail fast
+    const timeoutMs = isAngelHost
+      ? Math.min(8000, Math.max(5000, baseTimeoutMs))
+      : baseTimeoutMs;
+    const reqStartedAt = Date.now();
 
     // Minimal per-subscriber dedicated static IP proxy hook (strictly isolated to subscriber sessions
     // and pinned clients like Lavi AABP960143 -> 82.38.233.67). Admin AACN805612 NEVER enters this path.
@@ -3529,9 +3547,10 @@ export class AngelBrokerService {
       }
     }
 
-    // Strict separation: Admin SmartAPI requests (AACN805612) ALWAYS go directly over Cloud NAT
-    // (34.93.207.42 in asia-south1 Mumbai) with NO proxy agent attached, even if proxy env vars exist.
-    const proxyUrl = isAdminDirectSmartApiCall
+    // Primary route: Admin SmartAPI requests (AACN805612) always attempt DIRECT_NAT first
+    // (fresh keepAlive=false socket, no stale Cloud NAT pooling). If DIRECT_NAT exhausts socket
+    // retries with ECONNRESET/ETIMEDOUT and a proxy URL is configured, we fall back for that request.
+    const primaryProxyUrl = isAdminDirectSmartApiCall
       ? null
       : overrideProxyUrl !== undefined
       ? overrideProxyUrl
@@ -3541,9 +3560,108 @@ export class AngelBrokerService {
       this.lastRoute = 'DIRECT_NAT';
     }
 
-    // Direct IPv4 HTTPS request with keepAlive disabled (Connection: close), explicit IPv4 resolution (family: 4),
-    // TLS SNI servername, and automatic retry (up to 2 retries, 500ms/1500ms backoff on ECONNRESET/EPIPE/ETIMEDOUT).
-    if (!proxyUrl) {
+    const executeViaProxy = async (
+      proxyTargetUrl: URL,
+      isFallbackRoute: boolean
+    ): Promise<{ ok: boolean; status: number; rawText: string; outboundIpUsed?: string | null }> => {
+      const proxySecrets = [
+        proxyTargetUrl.password ? decodeURIComponent(proxyTargetUrl.password) : '',
+        proxyTargetUrl.username ? decodeURIComponent(proxyTargetUrl.username) : '',
+      ];
+      const maskedProxyLabel = `${proxyTargetUrl.protocol}//${proxyTargetUrl.hostname}:${
+        proxyTargetUrl.port || (proxyTargetUrl.protocol === 'https:' ? 443 : 80)
+      }`;
+      const proxyStartedAt = Date.now();
+      const httpsAgent = new HttpsProxyAgent(proxyTargetUrl.toString(), {
+        keepAlive: false,
+      });
+      try {
+        const requestHeaders: Record<string, string> = {
+          'User-Agent': 'Profitbull-Backend/1.0',
+          Connection: 'close',
+        };
+        const proxyHostIsIpv4 = net.isIP(proxyTargetUrl.hostname) === 4;
+        for (const [k, v] of Object.entries(options.headers || {})) {
+          // Align X-ClientPublicIP with the static proxy IPv4 literal so Angel One never sees Cloud NAT IP
+          if (isAngelHost && proxyHostIsIpv4 && k.toLowerCase() === 'x-clientpublicip') {
+            continue;
+          }
+          if (k.toLowerCase() === 'connection') {
+            continue;
+          }
+          requestHeaders[k] = v;
+        }
+        if (isAngelHost && proxyHostIsIpv4) {
+          requestHeaders['X-ClientPublicIP'] = proxyTargetUrl.hostname;
+        }
+
+        const response = await axios.request<string>({
+          url: targetUrlStr,
+          method: options.method || 'GET',
+          headers: requestHeaders,
+          data: options.body,
+          httpsAgent,
+          proxy: false,
+          maxRedirects: 0,
+          timeout: timeoutMs,
+          responseType: 'text',
+          transformResponse: [
+            (data) => (typeof data === 'string' ? data : data == null ? '' : String(data)),
+          ],
+          validateStatus: () => true,
+        });
+
+        const status = response.status || 0;
+        const rawText = typeof response.data === 'string' ? response.data : String(response.data ?? '');
+        if (status === 407) {
+          console.error(
+            `[ANGEL_SMARTAPI][PROXY_FAIL] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=PROXY status=407 elapsedMs=${Date.now() - proxyStartedAt} detail=Proxy authentication failed (HTTP 407)`
+          );
+        } else if (isAngelHost && status >= 400) {
+          console.error(
+            `[ANGEL_SMARTAPI][PROXY_HTTP_STATUS] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=HTTP status=${status} elapsedMs=${Date.now() - proxyStartedAt}`
+          );
+        } else if (isAngelHost) {
+          if (isAdminDirectSmartApiCall) {
+            this.lastRoute = 'PROXY';
+          }
+          console.log(
+            `[ANGEL_SMARTAPI][ROUTE_OK] host=${targetUrl.hostname} route=PROXY fallback=${isFallbackRoute} status=${status} elapsedMs=${Date.now() - reqStartedAt}`
+          );
+        }
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          rawText,
+          outboundIpUsed: proxyHostIsIpv4 ? proxyTargetUrl.hostname : this.detectedPublicIp,
+        };
+      } catch (proxyErr: any) {
+        const stage = classifySmartApiNetworkStage(proxyErr, true);
+        const rawReason = describeOutboundNetworkError(proxyErr, timeoutMs);
+        const cleanReason = maskSecretsInText(rawReason, proxySecrets);
+        const errCode = proxyErr?.cause?.code || proxyErr?.code || 'NONE';
+        const elapsedMs = Date.now() - proxyStartedAt;
+        console.error(
+          `[ANGEL_SMARTAPI][PROXY_FAIL] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=${stage} code=${errCode} elapsedMs=${elapsedMs} detail=${cleanReason}`
+        );
+        const wrapped = new Error(`Static proxy request failed [${stage}]: ${cleanReason}`);
+        (wrapped as any).stage = stage;
+        (wrapped as any).code = errCode;
+        (wrapped as any).viaProxy = true;
+        throw wrapped;
+      } finally {
+        try {
+          httpsAgent.destroy();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+
+    // Direct IPv4 HTTPS request with a fresh keepAlive=false agent per attempt (Connection: close),
+    // destroyed on settle so Cloud NAT never reuses a dropped TCP socket (ECONNRESET),
+    // plus up to 2 retries with 300ms backoff on ECONNRESET/ETIMEDOUT/socket errors.
+    if (!primaryProxyUrl) {
       const directIpv4Https = (): Promise<{ ok: boolean; status: number; rawText: string }> =>
         new Promise((resolve, reject) => {
           const bodyBuf =
@@ -3558,6 +3676,7 @@ export class AngelBrokerService {
             reqHeaders['Content-Length'] = String(bodyBuf.length);
           }
 
+          const activeAgent = createFreshAngelHttpsAgent();
           let settled = false;
           const finish = (
             err?: Error,
@@ -3566,11 +3685,14 @@ export class AngelBrokerService {
             if (settled) return;
             settled = true;
             clearTimeout(hardTimer);
+            try {
+              activeAgent.destroy();
+            } catch {
+              // Ignore agent cleanup errors
+            }
             if (err) reject(err);
             else resolve(result!);
           };
-
-          const activeAgent = IPV4_HTTPS_AGENT;
 
           const req = https.request(
             {
@@ -3660,19 +3782,25 @@ export class AngelBrokerService {
       let lastIpv4Err: any = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          return await directIpv4Https();
+          const directRes = await directIpv4Https();
+          if (isAngelHost) {
+            if (isAdminDirectSmartApiCall) {
+              this.lastRoute = 'DIRECT_NAT';
+            }
+            console.log(
+              `[ANGEL_SMARTAPI][ROUTE_OK] host=${targetUrl.hostname} route=DIRECT_NAT attempt=${attempt}/${maxAttempts} status=${directRes.status} elapsedMs=${Date.now() - reqStartedAt}`
+            );
+          }
+          return directRes;
         } catch (err: any) {
           lastIpv4Err = err;
+          const errCode = String(err?.cause?.code || err?.code || 'NONE').toUpperCase();
+          const errStage = classifySmartApiNetworkStage(err, false);
           if (attempt < maxAttempts && isTransientSocketErr(err)) {
-            const errCode = String(err?.cause?.code || err?.code || '').toUpperCase();
-            const isResetPipeOrTimeout =
-              isTimeoutRetryErr(err) || errCode === 'ECONNRESET' || errCode === 'EPIPE';
-            const backoffMs = isResetPipeOrTimeout
-              ? attempt === 1
-                ? 500
-                : 1500
-              : 500 * attempt;
-            await new Promise((r) => setTimeout(r, backoffMs));
+            console.warn(
+              `[ANGEL_SMARTAPI][DIRECT_RETRY] host=${targetUrl.hostname} stage=${errStage} route=DIRECT_NAT code=${errCode} attempt=${attempt}/${maxAttempts} backoffMs=300`
+            );
+            await new Promise((r) => setTimeout(r, 300));
             continue;
           }
           break;
@@ -3681,29 +3809,55 @@ export class AngelBrokerService {
 
       const ipv4Reason = describeOutboundNetworkError(lastIpv4Err, timeoutMs);
       const ipv4Stage = classifySmartApiNetworkStage(lastIpv4Err, false);
+      const directErrCode = String(
+        lastIpv4Err?.cause?.code || lastIpv4Err?.code || 'NONE'
+      ).toUpperCase();
+
+      // Automatic fallback to configured static proxy (ANGEL_PROXY_URL / STATIC_IP_PROXY_URL / vault)
+      // when DIRECT_NAT exhausts retries with ECONNRESET / ETIMEDOUT / socket error.
+      const fallbackProxyUrl =
+        isAngelHost && isTransientSocketErr(lastIpv4Err)
+          ? overrideProxyUrl || this.getFallbackProxyUrl()
+          : null;
+      if (fallbackProxyUrl) {
+        console.warn(
+          `[ANGEL_SMARTAPI][PROXY_FALLBACK] host=${targetUrl.hostname} from=DIRECT_NAT to=PROXY stage=${ipv4Stage} code=${directErrCode} attempts=${maxAttempts} detail=${ipv4Reason}`
+        );
+        try {
+          return await executeViaProxy(fallbackProxyUrl, true);
+        } catch (proxyFallbackErr: any) {
+          const proxyErrCode = String(
+            proxyFallbackErr?.cause?.code || proxyFallbackErr?.code || 'NONE'
+          ).toUpperCase();
+          console.error(
+            `[ANGEL_SMARTAPI][ALL_ROUTES_FAILED] host=${targetUrl.hostname} routes=DIRECT_NAT->PROXY directCode=${directErrCode} proxyCode=${proxyErrCode} stage=${proxyFallbackErr?.stage || ipv4Stage} detail=${proxyFallbackErr?.message || ipv4Reason}`
+          );
+          throw proxyFallbackErr;
+        }
+      }
+
       if (options.noFetchFallback || isAdminDirectSmartApiCall) {
         const directErr = new Error(
           `SmartAPI request to ${targetUrl.hostname} failed [${ipv4Stage}]: ${ipv4Reason}`
         );
         (directErr as any).stage = ipv4Stage;
         (directErr as any).code = lastIpv4Err?.cause?.code || lastIpv4Err?.code;
-        const errCode = String((directErr as any).code || 'NONE').toUpperCase();
         const isSandboxProxyTunnel =
           isPreviewSandboxProxyActive() &&
-          (errCode === 'ERR_PROXY_TUNNEL' || ipv4Stage === 'PROXY');
+          (directErrCode === 'ERR_PROXY_TUNNEL' || ipv4Stage === 'PROXY');
         if (isSandboxProxyTunnel) {
           console.log(
-            `[ANGEL_SMARTAPI][PREVIEW_SANDBOX_NOTE] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} (outbound blocked by preview sandbox proxy)`
+            `[ANGEL_SMARTAPI][PREVIEW_SANDBOX_NOTE] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${directErrCode} (outbound blocked by preview sandbox proxy)`
           );
         } else {
           console.error(
-            `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${errCode} detail=${ipv4Reason}`
+            `[ANGEL_SMARTAPI][DIRECT_FAIL] host=${targetUrl.hostname} stage=${ipv4Stage} route=DIRECT_NAT code=${directErrCode} attempts=${maxAttempts} detail=${ipv4Reason}`
           );
         }
         throw directErr;
       }
-      // Secondary fallback to standard fetch in case environment proxies outbound HTTPS at runtime level
-      const fetchTimeoutMs = Math.max(timeoutMs, 12000);
+      // Secondary fallback to standard fetch (keep Connection: close to prevent reused stale sockets)
+      const fetchTimeoutMs = isAngelHost ? Math.min(timeoutMs, 8000) : Math.max(timeoutMs, 12000);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
       timer.unref?.();
@@ -3714,99 +3868,37 @@ export class AngelBrokerService {
           headers: {
             'User-Agent': 'Profitbull-Backend/1.0',
             ...(options.headers || {}),
+            Connection: 'close',
           },
           body: options.body,
         });
         const rawText = await res.text();
+        if (isAngelHost) {
+          console.log(
+            `[ANGEL_SMARTAPI][ROUTE_OK] host=${targetUrl.hostname} route=DIRECT_NAT_FETCH status=${res.status} elapsedMs=${Date.now() - reqStartedAt}`
+          );
+        }
         return { ok: res.ok, status: res.status, rawText };
       } catch (fetchErr: any) {
         const fetchReason = describeOutboundNetworkError(fetchErr, fetchTimeoutMs);
         const fetchStage = classifySmartApiNetworkStage(fetchErr, false);
+        const fetchCode = String(fetchErr?.cause?.code || fetchErr?.code || 'NONE').toUpperCase();
+        console.error(
+          `[ANGEL_SMARTAPI][ALL_ROUTES_FAILED] host=${targetUrl.hostname} routes=DIRECT_NAT->FETCH directCode=${directErrCode} fetchCode=${fetchCode} stage=${fetchStage} detail=${fetchReason}`
+        );
         const combinedErr = new Error(
           `HTTPS ${targetUrl.hostname} failed [IPv4 Agent (${ipv4Stage}): ${ipv4Reason}; Fetch Fallback (${fetchStage}): ${fetchReason}]`
         );
         (combinedErr as any).stage = fetchStage;
+        (combinedErr as any).code = fetchErr?.cause?.code || fetchErr?.code || directErrCode;
         throw combinedErr;
       } finally {
         clearTimeout(timer);
       }
     }
 
-    // Route HTTPS request through configured static-IP HTTP/HTTPS proxy using the exact same
-    // HttpsProxyAgent + axios (`proxy: false`) pattern used by subscriber AABP960143.
-    const proxySecrets = [
-      proxyUrl.password ? decodeURIComponent(proxyUrl.password) : '',
-      proxyUrl.username ? decodeURIComponent(proxyUrl.username) : '',
-    ];
-    const maskedProxyLabel = `${proxyUrl.protocol}//${proxyUrl.hostname}:${
-      proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80)
-    }`;
-    const proxyStartedAt = Date.now();
-    try {
-      const httpsAgent = new HttpsProxyAgent(proxyUrl.toString());
-      const requestHeaders: Record<string, string> = {
-        'User-Agent': 'Profitbull-Backend/1.0',
-      };
-      const proxyHostIsIpv4 = net.isIP(proxyUrl.hostname) === 4;
-      for (const [k, v] of Object.entries(options.headers || {})) {
-        // Align X-ClientPublicIP with the static proxy IPv4 literal so Angel One never sees Cloud NAT IP
-        if (isAngelHost && proxyHostIsIpv4 && k.toLowerCase() === 'x-clientpublicip') {
-          continue;
-        }
-        requestHeaders[k] = v;
-      }
-      if (isAngelHost && proxyHostIsIpv4) {
-        requestHeaders['X-ClientPublicIP'] = proxyUrl.hostname;
-      }
-
-      const response = await axios.request<string>({
-        url: targetUrlStr,
-        method: options.method || 'GET',
-        headers: requestHeaders,
-        data: options.body,
-        httpsAgent,
-        proxy: false,
-        maxRedirects: 0,
-        timeout: timeoutMs,
-        responseType: 'text',
-        transformResponse: [
-          (data) => (typeof data === 'string' ? data : data == null ? '' : String(data)),
-        ],
-        validateStatus: () => true,
-      });
-
-      const status = response.status || 0;
-      const rawText = typeof response.data === 'string' ? response.data : String(response.data ?? '');
-      if (status === 407) {
-        console.error(
-          `[ANGEL_SMARTAPI][PROXY_FAIL] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=PROXY status=407 elapsedMs=${Date.now() - proxyStartedAt} detail=Proxy authentication failed (HTTP 407)`
-        );
-      } else if (isAngelHost && status >= 400) {
-        console.error(
-          `[ANGEL_SMARTAPI][PROXY_HTTP_STATUS] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=HTTP status=${status} elapsedMs=${Date.now() - proxyStartedAt}`
-        );
-      }
-      return {
-        ok: status >= 200 && status < 300,
-        status,
-        rawText,
-        outboundIpUsed: proxyHostIsIpv4 ? proxyUrl.hostname : this.detectedPublicIp,
-      };
-    } catch (proxyErr: any) {
-      const stage = classifySmartApiNetworkStage(proxyErr, true);
-      const rawReason = describeOutboundNetworkError(proxyErr, timeoutMs);
-      const cleanReason = maskSecretsInText(rawReason, proxySecrets);
-      const errCode = proxyErr?.cause?.code || proxyErr?.code || 'NONE';
-      const elapsedMs = Date.now() - proxyStartedAt;
-      console.error(
-        `[ANGEL_SMARTAPI][PROXY_FAIL] host=${targetUrl.hostname} proxy=${maskedProxyLabel} stage=${stage} code=${errCode} elapsedMs=${elapsedMs} detail=${cleanReason}`
-      );
-      const wrapped = new Error(`Static proxy request failed [${stage}]: ${cleanReason}`);
-      (wrapped as any).stage = stage;
-      (wrapped as any).code = errCode;
-      (wrapped as any).viaProxy = true;
-      throw wrapped;
-    }
+    // Route HTTPS request through configured static-IP HTTP/HTTPS proxy using a fresh HttpsProxyAgent (keepAlive=false).
+    return await executeViaProxy(primaryProxyUrl, false);
   }
 
   public buildSmartApiHeaders(
@@ -3850,10 +3942,14 @@ export class AngelBrokerService {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          try {
+            probeAgent?.destroy();
+          } catch {}
           if (err) reject(err);
           else resolve(value || '');
         };
 
+        const probeAgent = createFreshAngelHttpsAgent();
         const req = https.request(
           {
             protocol: 'https:',
@@ -3866,7 +3962,7 @@ export class AngelBrokerService {
               'User-Agent': 'Profitbull-Backend/1.0',
               Connection: 'close',
             },
-            agent: IPV4_HTTPS_AGENT,
+            agent: probeAgent,
             family: 4,
             servername: 'api.ipify.org',
             timeout: timeoutMs,
@@ -3967,11 +4063,10 @@ export class AngelBrokerService {
       liveEgressIp = await this.probeDirectEgressIpViaIpify(4500);
     }
 
-    // Admin AACN805612 uses DIRECT_NAT routing (34.93.207.42 in asia-south1 Mumbai), NO proxy, keepAlive=false, 30s timeout, up to 2 retries (500ms/1500ms backoff on ECONNRESET/EPIPE/ETIMEDOUT).
-    const loginTimeoutMs = isAdminLogin
-      ? Math.min(35000, Math.max(30000, params.timeoutMs || 30000))
-      : Math.min(30000, Math.max(5000, params.timeoutMs || 15000));
-    const maxLoginAttempts = isAdminLogin ? 3 : 1;
+    // Admin AACN805612 tries DIRECT_NAT first with fresh keepAlive=false sockets, 8s per-attempt timeout,
+    // up to 2 retries (300ms backoff on ECONNRESET/ETIMEDOUT), and optional static proxy fallback via httpRequestThroughOptionalProxy.
+    const loginTimeoutMs = 8000;
+    const maxLoginAttempts = 1;
     const routeLabel = isAdminLogin ? 'DIRECT_NAT' : 'SUBSCRIBER';
     if (isAdminLogin) {
       this.lastRoute = 'DIRECT_NAT';
@@ -3985,7 +4080,7 @@ export class AngelBrokerService {
         res = await this.httpRequestThroughOptionalProxy(SMARTAPI_LOGIN_URL, {
           method: 'POST',
           timeoutMs: loginTimeoutMs,
-          maxAttempts: 1,
+          maxAttempts: isAdminLogin ? 3 : 2,
           noFetchFallback: true,
           headers: this.buildSmartApiHeaders(false, { apiKey: cleanApiKey }),
           body: JSON.stringify({
@@ -5044,11 +5139,15 @@ export class AngelBrokerService {
         return;
       }
 
+      const scripAgent = createFreshAngelHttpsAgent();
       let settled = false;
       const finish = (err?: Error, res?: { status: number; bodyText: string }) => {
         if (settled) return;
         settled = true;
         clearTimeout(hardTimer);
+        try {
+          scripAgent.destroy();
+        } catch {}
         if (err) reject(err);
         else resolve(res!);
       };
@@ -5059,7 +5158,7 @@ export class AngelBrokerService {
           hostname: targetUrl.hostname,
           port: Number(targetUrl.port || 443),
           path: `${targetUrl.pathname}${targetUrl.search}`,
-          agent: IPV4_HTTPS_AGENT,
+          agent: scripAgent,
           family: 4,
           servername: targetUrl.hostname,
           headers: {
