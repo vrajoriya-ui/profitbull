@@ -757,7 +757,7 @@ function normalizeAngelOrderStatus(raw: unknown): AngelOrderBookStatus {
   return 'OPEN';
 }
 
-function parseAngelExpiryToMs(raw: string): number {
+function parseAngelExpiryToMs(raw: string, exchange?: string): number {
   const s = String(raw || '').trim().toUpperCase();
   // Format: "26NOV2026" or "28NOV2024"
   const m = s.match(/^(\d{2})([A-Z]{3})(\d{4})$/);
@@ -778,8 +778,9 @@ function parseAngelExpiryToMs(raw: string): number {
   };
   const monthIdx = months[m[2]];
   if (monthIdx === undefined) return Number.MAX_SAFE_INTEGER;
-  // End of trading day in IST (15:30 IST = 10:00 UTC)
-  return Date.UTC(Number(m[3]), monthIdx, Number(m[1]), 10, 0, 0);
+  // End of trading day in IST: MCX trades until 23:30 IST (18:00 UTC); NSE/NFO/BFO close at 15:30 IST (10:00 UTC)
+  const utcHour = String(exchange || '').toUpperCase() === 'MCX' ? 18 : 10;
+  return Date.UTC(Number(m[3]), monthIdx, Number(m[1]), utcHour, 0, 0);
 }
 
 export class AngelBrokerService {
@@ -842,9 +843,13 @@ export class AngelBrokerService {
   // 3) MCX Commodity options ("CRUDEOIL|6100|CE") and futures ("CRUDEOIL") -> nearest-first contracts
   private mcxOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
   private mcxFutureIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
+  // 3a) NFO Index Futures ("BANKNIFTY", "NIFTY") -> nearest-first active monthly FUTIDX contracts
+  private nfoFutureIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
   // 3b) BSE F&O (BFO) Index Options ("SENSEX|80500|CE") -> nearest-first official contracts
   private bfoOptionIndex: Map<string, ScripMasterOptionEntry[]> = new Map();
   private bfoSensexContracts: ScripMasterOptionEntry[] = [];
+  // Short-lived LTP cache (2-minute TTL) for HTTP 429 / timeout resilience
+  private ltpCache: Map<string, { ltp: number; fetchedAt: number }> = new Map();
   // 4) NSE equity symbol ("RELIANCE" or "RELIANCE-EQ") -> { token, symbol }
   private nseEqBySymbol: Map<string, { token: string; symbol: string }> = new Map();
   private scripMasterLoadedAt: number = 0;
@@ -4956,6 +4961,7 @@ export class AngelBrokerService {
         nfoOptionEntries: Array.from(this.nfoOptionIndex.entries()),
         mcxOptionEntries: Array.from(this.mcxOptionIndex.entries()),
         mcxFutureEntries: Array.from(this.mcxFutureIndex.entries()),
+        nfoFutureEntries: Array.from(this.nfoFutureIndex.entries()),
         bfoOptionEntries: Array.from(this.bfoOptionIndex.entries()),
         bfoSensexContracts: this.bfoSensexContracts,
         byTradingSymbolEntries: Array.from(this.nfoByTradingSymbol.entries()),
@@ -4989,6 +4995,7 @@ export class AngelBrokerService {
       this.nfoOptionIndex = new Map(parsed.nfoOptionEntries);
       this.mcxOptionIndex = new Map(parsed.mcxOptionEntries || []);
       this.mcxFutureIndex = new Map(parsed.mcxFutureEntries || []);
+      this.nfoFutureIndex = new Map(parsed.nfoFutureEntries || []);
       this.bfoOptionIndex = new Map(parsed.bfoOptionEntries || []);
       this.bfoSensexContracts = activeBfoSensex;
       this.nfoByTradingSymbol = new Map(parsed.byTradingSymbolEntries || []);
@@ -5222,6 +5229,7 @@ export class AngelBrokerService {
         const nextIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextMcxOptIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextMcxFutIndex = new Map<string, ScripMasterOptionEntry[]>();
+        const nextNfoFutIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextBfoOptIndex = new Map<string, ScripMasterOptionEntry[]>();
         const nextBfoSensexList: ScripMasterOptionEntry[] = [];
         const nextByTradingSymbol = new Map<string, ScripMasterOptionEntry>();
@@ -5255,7 +5263,7 @@ export class AngelBrokerService {
             (instr === 'OPTIDX' || instr === 'FUTIDX');
           if (!isNfoValid && !isMcxValid && !isBfoValid) continue;
 
-          const expiryMs = parseAngelExpiryToMs(String(item?.expiry || ''));
+          const expiryMs = parseAngelExpiryToMs(String(item?.expiry || ''), exch);
           if (expiryMs < nowMs) continue;
 
           const baseName = String(item?.name || '').toUpperCase().trim();
@@ -5290,6 +5298,10 @@ export class AngelBrokerService {
               const bucket = nextMcxFutIndex.get(baseName);
               if (bucket) bucket.push(futEntry);
               else nextMcxFutIndex.set(baseName, [futEntry]);
+            } else if (exch === 'NFO' && instr === 'FUTIDX' && baseName) {
+              const bucket = nextNfoFutIndex.get(baseName);
+              if (bucket) bucket.push(futEntry);
+              else nextNfoFutIndex.set(baseName, [futEntry]);
             }
             continue;
           }
@@ -5351,6 +5363,9 @@ export class AngelBrokerService {
         for (const bucket of nextMcxFutIndex.values()) {
           bucket.sort((a, b) => a.expiryMs - b.expiryMs);
         }
+        for (const bucket of nextNfoFutIndex.values()) {
+          bucket.sort((a, b) => a.expiryMs - b.expiryMs);
+        }
         for (const bucket of nextBfoOptIndex.values()) {
           bucket.sort((a, b) => a.expiryMs - b.expiryMs);
         }
@@ -5361,6 +5376,7 @@ export class AngelBrokerService {
         this.nfoOptionIndex = nextIndex;
         this.mcxOptionIndex = nextMcxOptIndex;
         this.mcxFutureIndex = nextMcxFutIndex;
+        this.nfoFutureIndex = nextNfoFutIndex;
         this.bfoOptionIndex = nextBfoOptIndex;
         this.bfoSensexContracts = nextBfoSensexList;
         this.nfoByTradingSymbol = nextByTradingSymbol;
@@ -5443,10 +5459,104 @@ export class AngelBrokerService {
   }
 
   /**
-   * Returns a concrete diagnostic string explaining why an MCX lookup failed
-   * (cache empty, API timeout, or no active expiry found for the symbol).
+   * Returns nearest active unexpired monthly NFO FUTIDX contract from the cached Scrip Master.
    */
-  public getMcxScripMasterDiagnostic(rawSymbol: string): string {
+  public getNearestActiveNfoFuture(rawSymbol: string): ScripMasterOptionEntry | null {
+    const sym = String(rawSymbol || '')
+      .trim()
+      .toUpperCase()
+      .replace(/^NFO:/i, '')
+      .replace(/^NSE:/i, '')
+      .replace(/(?:1!|2!|!)$/, '')
+      .trim();
+    const nowMs = Date.now();
+    const direct = this.nfoFutureIndex.get(sym);
+    if (direct && direct.length > 0) {
+      const active = direct.filter((e) => e.expiryMs >= nowMs);
+      if (active.length > 0) {
+        active.sort((a, b) => a.expiryMs - b.expiryMs);
+        return active[0];
+      }
+    }
+    // Fallback scan over nfoByTradingSymbol (handles older disk caches without nfoFutureEntries)
+    const fallback: ScripMasterOptionEntry[] = [];
+    for (const entry of this.nfoByTradingSymbol.values()) {
+      if (
+        entry.exch_seg === 'NFO' &&
+        entry.instrumenttype === 'FUTIDX' &&
+        (entry.name === sym || entry.symbol.startsWith(sym)) &&
+        entry.expiryMs >= nowMs
+      ) {
+        fallback.push(entry);
+      }
+    }
+    if (fallback.length === 0) return null;
+    fallback.sort((a, b) => a.expiryMs - b.expiryMs);
+    return fallback[0];
+  }
+
+  /**
+   * Direct scan of cached MCX OPTFUT / OPTCOM option contracts matching symbol, option type (CE/PE),
+   * and unexpired expiry date. Returns exact matching contract counts for diagnostics.
+   */
+  public findNearestMcxOptionContract(
+    rawSymbol: string,
+    optType: 'CE' | 'PE'
+  ): {
+    contract: ScripMasterOptionEntry | null;
+    stats: {
+      normalizedSymbol: string;
+      optType: 'CE' | 'PE';
+      totalMatchingName: number;
+      matchingOptType: number;
+      unexpiredMatching: number;
+      mcxOptionKeysLoaded: number;
+      mcxFutureKeysLoaded: number;
+      lastError: string | null;
+    };
+  } {
+    const cleanSym = this.normalizeMcxSymbol(rawSymbol);
+    const nowMs = Date.now();
+    let totalMatchingName = 0;
+    let matchingOptType = 0;
+    const unexpiredCandidates: ScripMasterOptionEntry[] = [];
+
+    for (const bucket of this.mcxOptionIndex.values()) {
+      for (const entry of bucket) {
+        if (entry.exch_seg !== 'MCX') continue;
+        if (entry.instrumenttype !== 'OPTFUT' && entry.instrumenttype !== 'OPTCOM') continue;
+        const entryName = this.normalizeMcxSymbol(entry.name);
+        if (entryName !== cleanSym && !entry.symbol.startsWith(cleanSym)) continue;
+        totalMatchingName += 1;
+        if (!entry.symbol.endsWith(optType) && entry.optionType !== optType) continue;
+        matchingOptType += 1;
+        if (entry.expiryMs >= nowMs) {
+          unexpiredCandidates.push(entry);
+        }
+      }
+    }
+
+    unexpiredCandidates.sort((a, b) => a.expiryMs - b.expiryMs);
+    return {
+      contract: unexpiredCandidates[0] || null,
+      stats: {
+        normalizedSymbol: cleanSym,
+        optType,
+        totalMatchingName,
+        matchingOptType,
+        unexpiredMatching: unexpiredCandidates.length,
+        mcxOptionKeysLoaded: this.mcxOptionIndex.size,
+        mcxFutureKeysLoaded: this.mcxFutureIndex.size,
+        lastError: this.scripMasterLastError,
+      },
+    };
+  }
+
+  /**
+   * Returns a concrete diagnostic string explaining why an MCX lookup failed
+   * (cache empty, API timeout, or no active expiry found for the symbol) with exact counts.
+   */
+  public getMcxScripMasterDiagnostic(rawSymbol: string, optType?: 'CE' | 'PE'): string {
     const cleanSym = this.normalizeMcxSymbol(rawSymbol);
     const mcxOptBuckets = this.mcxOptionIndex.size;
     const mcxFutBuckets = this.mcxFutureIndex.size;
@@ -5454,16 +5564,18 @@ export class AngelBrokerService {
 
     if (mcxOptBuckets === 0 && mcxFutBuckets === 0) {
       if (/timeout|etimedout|deadline/i.test(errText)) {
-        return `API timeout loading MCX Scrip Master (${errText})`;
+        return `API timeout loading MCX Scrip Master (${errText}) [mcxOpts=0, mcxFuts=0]`;
       }
       return errText
-        ? `MCX Scrip Master cache empty (${errText})`
-        : 'MCX Scrip Master cache empty (fresh download has not succeeded yet)';
+        ? `MCX Scrip Master cache empty (${errText}) [mcxOpts=0, mcxFuts=0]`
+        : 'MCX Scrip Master cache empty (fresh download has not succeeded yet) [mcxOpts=0, mcxFuts=0]';
     }
 
     const nowMs = Date.now();
     let matchingOptTotal = 0;
     let matchingOptActive = 0;
+    let matchingOptTypeTotal = 0;
+    let matchingOptTypeActive = 0;
     for (const bucket of this.mcxOptionIndex.values()) {
       for (const entry of bucket) {
         if (
@@ -5472,7 +5584,12 @@ export class AngelBrokerService {
           (this.normalizeMcxSymbol(entry.name) === cleanSym || entry.symbol.startsWith(cleanSym))
         ) {
           matchingOptTotal += 1;
-          if (entry.expiryMs >= nowMs) matchingOptActive += 1;
+          const active = entry.expiryMs >= nowMs;
+          if (active) matchingOptActive += 1;
+          if (!optType || entry.symbol.endsWith(optType) || entry.optionType === optType) {
+            matchingOptTypeTotal += 1;
+            if (active) matchingOptTypeActive += 1;
+          }
         }
       }
     }
@@ -5484,16 +5601,20 @@ export class AngelBrokerService {
       }
     }
 
+    const countsTag = `[counts: totalName=${matchingOptTotal}, activeOpt=${matchingOptActive}, ${
+      optType ? `${optType}Total=${matchingOptTypeTotal}, ${optType}Active=${matchingOptTypeActive}, ` : ''
+    }activeFut=${matchingFutActive}, mcxOptKeys=${mcxOptBuckets}, mcxFutKeys=${mcxFutBuckets}]`;
+
     if (matchingOptActive === 0 && matchingFutActive === 0) {
       const refreshNote = errText ? `; last refresh error: ${errText}` : '';
       return matchingOptTotal > 0
-        ? `no active expiry found for ${cleanSym} (all ${matchingOptTotal} cached MCX OPTFUT/OPTCOM entries expired${refreshNote})`
-        : `no active expiry found for ${cleanSym} in MCX cache (${mcxOptBuckets} option keys, ${mcxFutBuckets} future keys loaded${refreshNote})`;
+        ? `no active expiry found for ${cleanSym} (all cached MCX OPTFUT/OPTCOM entries expired${refreshNote}) ${countsTag}`
+        : `no active expiry found for ${cleanSym} in MCX cache${refreshNote} ${countsTag}`;
     }
 
     return errText
-      ? `API/lookup error for ${cleanSym}: ${errText}`
-      : `no matching active MCX contract found for ${cleanSym}`;
+      ? `API/lookup error for ${cleanSym}: ${errText} ${countsTag}`
+      : `no matching active MCX contract found for ${cleanSym} ${countsTag}`;
   }
 
   /**
@@ -5776,6 +5897,22 @@ export class AngelBrokerService {
           ? 'MCX'
           : 'NFO';
       await this.ensureScripMasterLoaded();
+      if (targetExch === 'NFO') {
+        const nearestNfoFut = this.getNearestActiveNfoFuture(underlying);
+        if (nearestNfoFut) {
+          return {
+            resolved: true,
+            exchange: 'NFO',
+            tradingsymbol: nearestNfoFut.symbol,
+            symboltoken: nearestNfoFut.token,
+            lotsize: nearestNfoFut.lotsize,
+            expiry: nearestNfoFut.expiryRaw,
+            instrumenttype: nearestNfoFut.instrumenttype,
+            tickSize: nearestNfoFut.tickSize,
+            freezeQty: nearestNfoFut.freezeQty,
+          };
+        }
+      }
       if (targetExch === 'MCX') {
         const directCandidates = this.mcxFutureIndex.get(underlying);
         let nearestFut = directCandidates ? pickActiveCandidate(directCandidates) : null;
@@ -6034,61 +6171,160 @@ export class AngelBrokerService {
    * Uses the modern Market Data Quote API (`market/v1/quote/`, mode: LTP) first,
    * then automatically falls back to `order/v1/getLtpData`.
    */
+  public async fetchLiveLtpWithDetails(
+    exchange: string,
+    tradingsymbol: string,
+    symboltoken: string,
+    ctx?: AngelBrokerSessionContext,
+    options?: { preferGetLtpDataFirst?: boolean; maxRetries?: number }
+  ): Promise<{
+    ltp: number | null;
+    source: 'LIVE_QUOTE' | 'LIVE_LTP_DATA' | 'CACHE_2M' | 'NONE';
+    error: string | null;
+  }> {
+    const auth = this.resolveActiveSessionAuth(ctx);
+    if (!auth.verified) {
+      return { ltp: null, source: 'NONE', error: auth.errorMessage || 'Angel One session not verified/connected.' };
+    }
+    if (!tradingsymbol || !symboltoken) {
+      return { ltp: null, source: 'NONE', error: 'Missing tradingsymbol or symboltoken for LTP lookup.' };
+    }
+    const exch = exchange || 'NFO';
+    const cacheKey = `${exch}:${String(symboltoken)}`;
+    const maxRetries = Math.min(2, Math.max(0, options?.maxRetries ?? 2));
+    const TWO_MIN_MS = 2 * 60 * 1000;
+    const errors: string[] = [];
+
+    const tryQuote = async (): Promise<{ ltp: number | null; retryable: boolean; errText: string | null }> => {
+      try {
+        const { ok, status, json } = await this.smartApiFetchWithRecovery(
+          SMARTAPI_MARKET_QUOTE_URL,
+          {
+            method: 'POST',
+            timeoutMs: 4500,
+            body: JSON.stringify({
+              mode: 'LTP',
+              exchangeTokens: {
+                [exch]: [String(symboltoken)],
+              },
+            }),
+          },
+          ctx
+        );
+        const fetched = Array.isArray(json?.data?.fetched) ? json.data.fetched : [];
+        const firstLtp = Number(fetched[0]?.ltp ?? 0);
+        if (ok && Number.isFinite(firstLtp) && firstLtp > 0) {
+          return { ltp: firstLtp, retryable: false, errText: null };
+        }
+        const errCode = json?.errorcode ? String(json.errorcode) : '';
+        const errMsg = String(json?.message || '').trim();
+        const detail = `marketQuote HTTP ${status}${errCode ? ` [${errCode}]` : ''}${errMsg ? `: ${errMsg}` : ' (empty LTP)'}`;
+        return {
+          ltp: null,
+          retryable: status === 429 || status >= 500,
+          errText: detail,
+        };
+      } catch (err: any) {
+        const code = String(err?.cause?.code || err?.code || '');
+        const msg = err?.message || String(err);
+        const retryable = /429|timeout|etimedout|econnaborted|econnreset|epipe/i.test(`${code} ${msg}`);
+        return {
+          ltp: null,
+          retryable,
+          errText: `marketQuote exception${code ? ` [${code}]` : ''}: ${msg}`,
+        };
+      }
+    };
+
+    const tryGetLtpData = async (): Promise<{ ltp: number | null; retryable: boolean; errText: string | null }> => {
+      try {
+        const { ok, status, json } = await this.smartApiFetchWithRecovery(
+          SMARTAPI_LTP_DATA_URL,
+          {
+            method: 'POST',
+            timeoutMs: 4500,
+            body: JSON.stringify({
+              exchange: exch,
+              tradingsymbol,
+              symboltoken: String(symboltoken),
+            }),
+          },
+          ctx
+        );
+        const ltp = Number(json?.data?.ltp ?? 0);
+        if (ok && Number.isFinite(ltp) && ltp > 0) {
+          return { ltp, retryable: false, errText: null };
+        }
+        const errCode = json?.errorcode ? String(json.errorcode) : '';
+        const errMsg = String(json?.message || '').trim();
+        const detail = `getLtpData HTTP ${status}${errCode ? ` [${errCode}]` : ''}${errMsg ? `: ${errMsg}` : ' (empty LTP)'}`;
+        return {
+          ltp: null,
+          retryable: status === 429 || status >= 500,
+          errText: detail,
+        };
+      } catch (err: any) {
+        const code = String(err?.cause?.code || err?.code || '');
+        const msg = err?.message || String(err);
+        const retryable = /429|timeout|etimedout|econnaborted|econnreset|epipe/i.test(`${code} ${msg}`);
+        return {
+          ltp: null,
+          retryable,
+          errText: `getLtpData exception${code ? ` [${code}]` : ''}: ${msg}`,
+        };
+      }
+    };
+
+    const steps = options?.preferGetLtpDataFirst
+      ? [
+          { source: 'LIVE_LTP_DATA' as const, fn: tryGetLtpData },
+          { source: 'LIVE_QUOTE' as const, fn: tryQuote },
+        ]
+      : [
+          { source: 'LIVE_QUOTE' as const, fn: tryQuote },
+          { source: 'LIVE_LTP_DATA' as const, fn: tryGetLtpData },
+        ];
+
+    for (const step of steps) {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const res = await step.fn();
+        if (res.ltp !== null && res.ltp > 0) {
+          this.ltpCache.set(cacheKey, { ltp: res.ltp, fetchedAt: Date.now() });
+          return { ltp: res.ltp, source: step.source, error: null };
+        }
+        if (res.errText) errors.push(`${step.source}#${attempt + 1}: ${res.errText}`);
+        if (res.retryable && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        break;
+      }
+    }
+
+    const cached = this.ltpCache.get(cacheKey);
+    if (cached && cached.ltp > 0 && Date.now() - cached.fetchedAt < TWO_MIN_MS) {
+      return {
+        ltp: cached.ltp,
+        source: 'CACHE_2M',
+        error: errors.length ? errors.join(' | ') : null,
+      };
+    }
+
+    return {
+      ltp: null,
+      source: 'NONE',
+      error: errors.length ? errors.join(' | ') : 'Empty LTP returned by Angel One SmartAPI.',
+    };
+  }
+
   public async fetchLiveLtp(
     exchange: string,
     tradingsymbol: string,
     symboltoken: string,
     ctx?: AngelBrokerSessionContext
   ): Promise<number | null> {
-    const auth = this.resolveActiveSessionAuth(ctx);
-    if (!auth.verified || !tradingsymbol || !symboltoken) return null;
-    const exch = exchange || 'NFO';
-
-    // 1. Primary: SmartAPI Market Data Quote endpoint (mode: LTP)
-    try {
-      const { ok, json } = await this.smartApiFetchWithRecovery(
-        SMARTAPI_MARKET_QUOTE_URL,
-        {
-          method: 'POST',
-          timeoutMs: 4500,
-          body: JSON.stringify({
-            mode: 'LTP',
-            exchangeTokens: {
-              [exch]: [String(symboltoken)],
-            },
-          }),
-        },
-        ctx
-      );
-      const fetched = Array.isArray(json?.data?.fetched) ? json.data.fetched : [];
-      const firstLtp = Number(fetched[0]?.ltp ?? 0);
-      if (ok && Number.isFinite(firstLtp) && firstLtp > 0) {
-        return firstLtp;
-      }
-    } catch {
-      // Fall through to legacy getLtpData
-    }
-
-    // 2. Fallback: Legacy order/v1/getLtpData
-    try {
-      const { json } = await this.smartApiFetchWithRecovery(
-        SMARTAPI_LTP_DATA_URL,
-        {
-          method: 'POST',
-          timeoutMs: 4500,
-          body: JSON.stringify({
-            exchange: exch,
-            tradingsymbol,
-            symboltoken,
-          }),
-        },
-        ctx
-      );
-      const ltp = Number(json?.data?.ltp ?? 0);
-      return Number.isFinite(ltp) && ltp > 0 ? ltp : null;
-    } catch {
-      return null;
-    }
+    const result = await this.fetchLiveLtpWithDetails(exchange, tradingsymbol, symboltoken, ctx);
+    return result.ltp;
   }
 
   /**

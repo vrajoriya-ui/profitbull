@@ -1445,26 +1445,85 @@ async function resolveWebhookSmartApiContract(params: {
   }
 
   // PART C.6: NFO Index Option Chain Resolution (BANKNIFTY & NIFTY / NIFTY50)
+  // Fallback chain:
+  //   1) Angel One SmartAPI getLtpData on NSE index spot token (BANKNIFTY 99926009 / "Nifty Bank", NIFTY 99926000 / "NIFTY")
+  //   2) Nearest active monthly FUTIDX futures token from cached Scrip Master
+  //   3) Retry HTTP 429 / timeouts (500ms, max 2 retries) and use <2m cached LTP before failing
   if (params.target.route === 'NFO_INDEX') {
-    const futContract = await angelBrokerService.resolveContractToken(
-      `${params.target.symbol} FUT`,
-      'NFO',
-      undefined,
-      adminCtx
-    );
+    const ltpErrors: string[] = [];
     let underlyingSpot = 0;
-    if (futContract.resolved && futContract.symboltoken) {
-      const liveFutLtp = await angelBrokerService
-        .fetchLiveLtp('NFO', futContract.tradingsymbol, futContract.symboltoken, adminCtx)
-        .catch(() => null);
-      if (liveFutLtp && Number.isFinite(liveFutLtp) && liveFutLtp > 0) {
-        underlyingSpot = Number(liveFutLtp);
+
+    const spotCandidates =
+      params.target.symbol === 'BANKNIFTY'
+        ? [
+            { exchange: 'NSE', tradingsymbol: 'Nifty Bank', symboltoken: '99926009' },
+            { exchange: 'NSE', tradingsymbol: 'BANKNIFTY', symboltoken: '99926009' },
+          ]
+        : [
+            { exchange: 'NSE', tradingsymbol: 'NIFTY', symboltoken: '99926000' },
+            { exchange: 'NSE', tradingsymbol: 'Nifty 50', symboltoken: '99926000' },
+          ];
+
+    // Step 1: Index spot LTP via getLtpData first
+    for (const spot of spotCandidates) {
+      const spotRes = await angelBrokerService.fetchLiveLtpWithDetails(
+        spot.exchange,
+        spot.tradingsymbol,
+        spot.symboltoken,
+        adminCtx,
+        { preferGetLtpDataFirst: true, maxRetries: 2 }
+      );
+      if (spotRes.ltp && Number.isFinite(spotRes.ltp) && spotRes.ltp > 0) {
+        underlyingSpot = Number(spotRes.ltp);
+        break;
+      }
+      if (spotRes.error) {
+        ltpErrors.push(`SPOT(${spot.exchange}:${spot.tradingsymbol}/${spot.symboltoken}): ${spotRes.error}`);
       }
     }
+
+    // Step 2: Nearest active monthly FUTIDX from cached Scrip Master (or resolveContractToken fallback)
     if (underlyingSpot <= 0) {
+      await angelBrokerService.ensureScripMasterLoaded().catch(() => {});
+      const cachedFut = angelBrokerService.getNearestActiveNfoFuture(params.target.symbol);
+      const futContract = cachedFut
+        ? {
+            resolved: true as const,
+            exchange: 'NFO',
+            tradingsymbol: cachedFut.symbol,
+            symboltoken: cachedFut.token,
+          }
+        : await angelBrokerService.resolveContractToken(
+            `${params.target.symbol} FUT`,
+            'NFO',
+            undefined,
+            adminCtx
+          );
+
+      if (futContract.resolved && futContract.symboltoken) {
+        const futRes = await angelBrokerService.fetchLiveLtpWithDetails(
+          'NFO',
+          futContract.tradingsymbol,
+          futContract.symboltoken,
+          adminCtx,
+          { preferGetLtpDataFirst: false, maxRetries: 2 }
+        );
+        if (futRes.ltp && Number.isFinite(futRes.ltp) && futRes.ltp > 0) {
+          underlyingSpot = Number(futRes.ltp);
+        } else if (futRes.error) {
+          ltpErrors.push(`FUTIDX(NFO:${futContract.tradingsymbol}/${futContract.symboltoken}): ${futRes.error}`);
+        }
+      } else {
+        const futErr = !futContract.resolved ? futContract.error : 'No active FUTIDX contract found';
+        ltpErrors.push(`FUTIDX_LOOKUP(${params.target.symbol}): ${futErr}`);
+      }
+    }
+
+    if (underlyingSpot <= 0) {
+      const fullErr = ltpErrors.length > 0 ? ltpErrors.join(' || ') : 'All spot/futures LTP attempts returned empty.';
       return {
         ok: false,
-        error: `NFO spot/futures LTP lookup failed for ${params.target.symbol}. Cannot compute ATM ${params.mappedAction} strike.`,
+        error: `NFO spot/futures LTP lookup failed for ${params.target.symbol}. Cannot compute ATM ${params.mappedAction} strike. Details: ${fullErr}`,
       };
     }
 
@@ -1486,10 +1545,17 @@ async function resolveWebhookSmartApiContract(params: {
     const lotSize = optContract.lotsize && optContract.lotsize > 0 ? optContract.lotsize : fallbackLot;
     const tickSize = optContract.tickSize && optContract.tickSize >= 0.01 ? optContract.tickSize : 0.05;
     const totalUnits = lotSize * params.lockedLots;
-    const liveLtp = await angelBrokerService
-      .fetchLiveLtp('NFO', optContract.tradingsymbol, optContract.symboltoken, adminCtx)
-      .catch(() => null);
-    const ltp = liveLtp && Number.isFinite(liveLtp) && liveLtp > 0 ? Number(liveLtp) : null;
+    const optLtpRes = await angelBrokerService.fetchLiveLtpWithDetails(
+      'NFO',
+      optContract.tradingsymbol,
+      optContract.symboltoken,
+      adminCtx,
+      { maxRetries: 2 }
+    );
+    const ltp =
+      optLtpRes.ltp && Number.isFinite(optLtpRes.ltp) && optLtpRes.ltp > 0
+        ? Number(optLtpRes.ltp)
+        : null;
     const limitPrice = ltp ? roundToTick(ltp * (1 + params.limitBufferPct), tickSize) : 0;
 
     return {
@@ -1511,6 +1577,8 @@ async function resolveWebhookSmartApiContract(params: {
 
   // MCX NATURALGAS / NATGASMINI dynamic resolution (strip TradingView suffixes like 1!, trim, uppercase)
   const normalizedMcxSymbol = angelBrokerService.normalizeMcxSymbol(params.target.symbol);
+  await angelBrokerService.ensureScripMasterLoaded().catch(() => {});
+
   const futContract = await angelBrokerService.resolveContractToken(
     `${normalizedMcxSymbol} FUT`,
     'MCX',
@@ -1520,20 +1588,19 @@ async function resolveWebhookSmartApiContract(params: {
 
   let underlyingSpot = 0;
   if (futContract.resolved && futContract.symboltoken) {
-    const liveFutLtp = await angelBrokerService
-      .fetchLiveLtp(
-        futContract.exchange,
-        futContract.tradingsymbol,
-        futContract.symboltoken,
-        adminCtx
-      )
-      .catch(() => null);
-    if (liveFutLtp && Number.isFinite(liveFutLtp) && liveFutLtp > 0) {
-      underlyingSpot = Number(liveFutLtp);
+    const futLtpRes = await angelBrokerService.fetchLiveLtpWithDetails(
+      futContract.exchange,
+      futContract.tradingsymbol,
+      futContract.symboltoken,
+      adminCtx,
+      { maxRetries: 2 }
+    );
+    if (futLtpRes.ltp && Number.isFinite(futLtpRes.ltp) && futLtpRes.ltp > 0) {
+      underlyingSpot = Number(futLtpRes.ltp);
     }
   }
 
-  // Try ATM option contract first (MCX OPTFUT/OPTCOM); gracefully fall back to nearest active futures contract
+  // 1) Try ATM option contract first (MCX OPTFUT/OPTCOM)
   let chosen = null as typeof futContract | null;
   if (underlyingSpot > 0) {
     const atmStrike = calculateATMStrike(underlyingSpot, normalizedMcxSymbol);
@@ -1546,17 +1613,52 @@ async function resolveWebhookSmartApiContract(params: {
     }
   }
 
+  // 2) Direct scan of cached MCX OPTFUT/OPTCOM contracts matching symbol + CE/PE + nearest unexpired expiry
+  if (!chosen) {
+    const directOpt = angelBrokerService.findNearestMcxOptionContract(
+      normalizedMcxSymbol,
+      params.mappedAction
+    );
+    if (directOpt.contract) {
+      chosen = {
+        resolved: true,
+        exchange: 'MCX',
+        tradingsymbol: directOpt.contract.symbol,
+        symboltoken: directOpt.contract.token,
+        lotsize: directOpt.contract.lotsize,
+        expiry: directOpt.contract.expiryRaw,
+        instrumenttype: directOpt.contract.instrumenttype,
+        tickSize: directOpt.contract.tickSize,
+        freezeQty: directOpt.contract.freezeQty,
+      };
+    }
+  }
+
+  // 3) Gracefully fall back to nearest active futures contract if no matching option was found
   if (!chosen && futContract.resolved && futContract.symboltoken) {
     chosen = futContract;
   }
 
   if (!chosen || !chosen.resolved || !chosen.symboltoken) {
-    const diagReason = angelBrokerService.getMcxScripMasterDiagnostic(normalizedMcxSymbol);
+    const directStats = angelBrokerService.findNearestMcxOptionContract(
+      normalizedMcxSymbol,
+      params.mappedAction
+    ).stats;
+    const diagReason = angelBrokerService.getMcxScripMasterDiagnostic(
+      normalizedMcxSymbol,
+      params.mappedAction
+    );
     const futErr = !futContract.resolved ? futContract.error : undefined;
-    const detail = futErr && !futErr.includes(diagReason) ? `${diagReason} (${futErr})` : diagReason;
+    const detailParts = [
+      diagReason,
+      `matchedContracts=${directStats.totalMatchingName}, ${params.mappedAction}Contracts=${directStats.matchingOptType}, unexpired${params.mappedAction}=${directStats.unexpiredMatching}`,
+    ];
+    if (futErr && !diagReason.includes(futErr)) {
+      detailParts.push(`futLookupError=${futErr}`);
+    }
     return {
       ok: false,
-      error: `MCX Scrip Master lookup failed for ${normalizedMcxSymbol} (${params.mappedAction}): ${detail}`,
+      error: `MCX Scrip Master lookup failed for ${normalizedMcxSymbol} (${params.mappedAction}): ${detailParts.join(' | ')}`,
     };
   }
 
@@ -2583,7 +2685,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       lots: effectiveSignalLots,
       errorReason: sanitizeText(
         err?.message || 'Failed to resolve Angel One SmartAPI contract token.',
-        320
+        4000
       ),
     });
   }
