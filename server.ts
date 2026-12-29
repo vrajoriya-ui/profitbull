@@ -468,8 +468,8 @@ async function startServer() {
           });
         }
 
-        // Send HTTP 200 ACK immediately BEFORE any Angel One, Scrip Master, ATR, order, or DB calls
-        res.status(200).json({ success: true, status: 'ACCEPTED' });
+        // Send HTTP 200 ACK immediately (<200ms) BEFORE any Angel One, Scrip Master, ATR, order, or DB calls
+        res.status(200).json({ status: 'accepted' });
         const ackMs = Date.now() - ackStartedAt;
         console.log(
           `[WEBHOOK_ACK][FAST] status=200 symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${ackMs}`
@@ -8974,6 +8974,12 @@ async function startServer() {
     startPersistentSessionWatchdog(persistentSessionHooks);
     void warmTradingViewSecretCache();
     adminTradingStrategyStore.startFirestoreLiveSync();
+    // Pre-warm Angel One Scrip Master (including MCX OPTFUT/OPTCOM & FUTCOM) once on boot and refresh daily
+    void angelBrokerService.ensureScripMasterLoaded(false).catch(() => {});
+    const dailyScripRefreshTimer = setInterval(() => {
+      void angelBrokerService.ensureScripMasterLoaded(true).catch(() => {});
+    }, 24 * 60 * 60 * 1000);
+    dailyScripRefreshTimer.unref?.();
   });
   // Tune HTTP Keep-Alive to reuse TCP/TLS connections across mobile 3G/4G/5G towers
   httpServer.keepAliveTimeout = 65_000;

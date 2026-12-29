@@ -1509,9 +1509,10 @@ async function resolveWebhookSmartApiContract(params: {
     };
   }
 
-  // MCX NATURALGAS / NATGASMINI dynamic resolution
+  // MCX NATURALGAS / NATGASMINI dynamic resolution (strip TradingView suffixes like 1!, trim, uppercase)
+  const normalizedMcxSymbol = angelBrokerService.normalizeMcxSymbol(params.target.symbol);
   const futContract = await angelBrokerService.resolveContractToken(
-    `${params.target.symbol} FUT`,
+    `${normalizedMcxSymbol} FUT`,
     'MCX',
     undefined,
     adminCtx
@@ -1532,11 +1533,11 @@ async function resolveWebhookSmartApiContract(params: {
     }
   }
 
-  // Try ATM option contract first; gracefully fall back to nearest active futures contract
+  // Try ATM option contract first (MCX OPTFUT/OPTCOM); gracefully fall back to nearest active futures contract
   let chosen = null as typeof futContract | null;
   if (underlyingSpot > 0) {
-    const atmStrike = calculateATMStrike(underlyingSpot, params.target.symbol);
-    const optQuery = `${params.target.symbol} ${atmStrike} ${params.mappedAction}`;
+    const atmStrike = calculateATMStrike(underlyingSpot, normalizedMcxSymbol);
+    const optQuery = `${normalizedMcxSymbol} ${atmStrike} ${params.mappedAction}`;
     const optContract = await angelBrokerService
       .resolveContractToken(optQuery, 'MCX', undefined, adminCtx)
       .catch(() => null);
@@ -1550,12 +1551,12 @@ async function resolveWebhookSmartApiContract(params: {
   }
 
   if (!chosen || !chosen.resolved || !chosen.symboltoken) {
+    const diagReason = angelBrokerService.getMcxScripMasterDiagnostic(normalizedMcxSymbol);
     const futErr = !futContract.resolved ? futContract.error : undefined;
+    const detail = futErr && !futErr.includes(diagReason) ? `${diagReason} (${futErr})` : diagReason;
     return {
       ok: false,
-      error: `MCX Scrip Master lookup failed for ${params.target.symbol} (${params.mappedAction}): ${
-        futErr || 'No active contract token found.'
-      }`,
+      error: `MCX Scrip Master lookup failed for ${normalizedMcxSymbol} (${params.mappedAction}): ${detail}`,
     };
   }
 

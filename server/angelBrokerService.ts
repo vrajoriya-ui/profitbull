@@ -5123,15 +5123,17 @@ export class AngelBrokerService {
   }
 
   public async ensureScripMasterLoaded(force = false): Promise<void> {
-    const SIX_HOURS = 6 * 60 * 60 * 1000;
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
     const todayIst = this.getCurrentIstDateString();
     const isFreshSession = this.scripMasterLoadedIstDate === todayIst;
-    const hasCoreContracts = this.nfoOptionIndex.size > 0 && this.bfoSensexContracts.length > 0;
+    const hasMcxContracts = this.mcxOptionIndex.size > 0 || this.mcxFutureIndex.size > 0;
+    const hasCoreContracts =
+      this.nfoOptionIndex.size > 0 && this.bfoSensexContracts.length > 0 && hasMcxContracts;
     if (
       !force &&
       hasCoreContracts &&
       isFreshSession &&
-      Date.now() - this.scripMasterLoadedAt < SIX_HOURS
+      Date.now() - this.scripMasterLoadedAt < ONE_DAY_MS
     ) {
       return;
     }
@@ -5142,7 +5144,7 @@ export class AngelBrokerService {
       if (
         this.loadScripMasterCacheFromDisk() &&
         this.scripMasterLoadedIstDate === todayIst &&
-        Date.now() - this.scripMasterLoadedAt < SIX_HOURS
+        Date.now() - this.scripMasterLoadedAt < ONE_DAY_MS
       ) {
         return;
       }
@@ -5168,11 +5170,11 @@ export class AngelBrokerService {
         let lastErrMsg = '';
 
         // Always fetch directly over DIRECT_NAT IPv4 with browser headers (no dead/removed proxy).
-        // Retry once with 1s backoff per host on ETIMEDOUT or ECONNRESET.
+        // Short 15s timeout with 2 retries (1s / 2s backoff) per host on transient errors.
         for (const candidateUrl of SMARTAPI_SCRIP_MASTER_URLS) {
           for (let attempt = 1; attempt <= 2; attempt++) {
             try {
-              const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 35000);
+              const directRes = await this.fetchScripMasterDirectIpv4(candidateUrl, 15000);
               lastStatus = directRes.status;
               if (directRes.status >= 200 && directRes.status < 300) {
                 const trimmed = directRes.bodyText.trim();
@@ -5193,11 +5195,11 @@ export class AngelBrokerService {
               const rawMsg = fetchErr?.message || String(fetchErr);
               lastErrMsg = errCode && !rawMsg.includes(errCode) ? `${errCode}: ${rawMsg}` : rawMsg;
               const isRetryable =
-                attempt === 1 &&
-                (/^(ETIMEDOUT|ECONNRESET)$/.test(errCode) ||
-                  /ETIMEDOUT|ECONNRESET|TIMEOUT/i.test(rawMsg));
+                attempt < 2 &&
+                (/^(ETIMEDOUT|ECONNRESET|EPIPE)$/.test(errCode) ||
+                  /ETIMEDOUT|ECONNRESET|EPIPE|TIMEOUT|socket hang up/i.test(rawMsg));
               if (isRetryable) {
-                await new Promise((r) => setTimeout(r, 1000));
+                await new Promise((r) => setTimeout(r, 1000 * attempt));
                 continue;
               }
               break;
@@ -5388,7 +5390,10 @@ export class AngelBrokerService {
           this.scripMasterFailureCount === 1;
 
         const hasExistingMemoryCache =
-          this.nfoOptionIndex.size > 0 || this.bfoSensexContracts.length > 0;
+          this.nfoOptionIndex.size > 0 ||
+          this.bfoSensexContracts.length > 0 ||
+          this.mcxOptionIndex.size > 0 ||
+          this.mcxFutureIndex.size > 0;
         if (!hasExistingMemoryCache && this.loadScripMasterCacheFromDisk()) {
           if (shouldLog) {
             this.scripMasterLastLogAt = nowMs;
@@ -5399,6 +5404,7 @@ export class AngelBrokerService {
           return;
         }
         if (hasExistingMemoryCache) {
+          this.scripMasterLastError = msg;
           if (shouldLog) {
             this.scripMasterLastLogAt = nowMs;
             console.warn(
@@ -5420,6 +5426,74 @@ export class AngelBrokerService {
     })();
 
     return this.scripMasterLoadingPromise;
+  }
+
+  /**
+   * Normalizes TradingView / user MCX symbols by stripping exchange prefixes,
+   * continuous futures suffixes (1!, 2!, !), and whitespace, returning uppercase.
+   */
+  public normalizeMcxSymbol(raw: string): string {
+    return String(raw || '')
+      .trim()
+      .toUpperCase()
+      .replace(/^MCX:/i, '')
+      .replace(/\s+/g, '')
+      .replace(/(?:1!|2!|!)$/, '')
+      .trim();
+  }
+
+  /**
+   * Returns a concrete diagnostic string explaining why an MCX lookup failed
+   * (cache empty, API timeout, or no active expiry found for the symbol).
+   */
+  public getMcxScripMasterDiagnostic(rawSymbol: string): string {
+    const cleanSym = this.normalizeMcxSymbol(rawSymbol);
+    const mcxOptBuckets = this.mcxOptionIndex.size;
+    const mcxFutBuckets = this.mcxFutureIndex.size;
+    const errText = String(this.scripMasterLastError || '').trim();
+
+    if (mcxOptBuckets === 0 && mcxFutBuckets === 0) {
+      if (/timeout|etimedout|deadline/i.test(errText)) {
+        return `API timeout loading MCX Scrip Master (${errText})`;
+      }
+      return errText
+        ? `MCX Scrip Master cache empty (${errText})`
+        : 'MCX Scrip Master cache empty (fresh download has not succeeded yet)';
+    }
+
+    const nowMs = Date.now();
+    let matchingOptTotal = 0;
+    let matchingOptActive = 0;
+    for (const bucket of this.mcxOptionIndex.values()) {
+      for (const entry of bucket) {
+        if (
+          entry.exch_seg === 'MCX' &&
+          (entry.instrumenttype === 'OPTFUT' || entry.instrumenttype === 'OPTCOM') &&
+          (this.normalizeMcxSymbol(entry.name) === cleanSym || entry.symbol.startsWith(cleanSym))
+        ) {
+          matchingOptTotal += 1;
+          if (entry.expiryMs >= nowMs) matchingOptActive += 1;
+        }
+      }
+    }
+
+    let matchingFutActive = 0;
+    for (const [k, bucket] of this.mcxFutureIndex.entries()) {
+      if (this.normalizeMcxSymbol(k) === cleanSym || k.startsWith(cleanSym)) {
+        matchingFutActive += bucket.filter((e) => e.expiryMs >= nowMs).length;
+      }
+    }
+
+    if (matchingOptActive === 0 && matchingFutActive === 0) {
+      const refreshNote = errText ? `; last refresh error: ${errText}` : '';
+      return matchingOptTotal > 0
+        ? `no active expiry found for ${cleanSym} (all ${matchingOptTotal} cached MCX OPTFUT/OPTCOM entries expired${refreshNote})`
+        : `no active expiry found for ${cleanSym} in MCX cache (${mcxOptBuckets} option keys, ${mcxFutBuckets} future keys loaded${refreshNote})`;
+    }
+
+    return errText
+      ? `API/lookup error for ${cleanSym}: ${errText}`
+      : `no matching active MCX contract found for ${cleanSym}`;
   }
 
   /**
@@ -5627,10 +5701,26 @@ export class AngelBrokerService {
       let bestNearest: ScripMasterOptionEntry | null = null;
       let bestDiff = Number.MAX_SAFE_INTEGER;
       const targetNames = new Set([underlying, rawUnderlying]);
+      const normalizedMcxTarget = exchange === 'MCX' ? this.normalizeMcxSymbol(rawUnderlying) : '';
+      if (normalizedMcxTarget) targetNames.add(normalizedMcxTarget);
       const tolerance = Math.max(100, strike * 0.03);
       for (const bucket of optionIndex.values()) {
         const first = pickActiveCandidate(bucket);
-        if (!first || first.optionType !== optType || !targetNames.has(first.name)) continue;
+        if (!first || first.optionType !== optType) continue;
+        if (exchange === 'MCX') {
+          if (
+            first.exch_seg !== 'MCX' ||
+            (first.instrumenttype !== 'OPTFUT' && first.instrumenttype !== 'OPTCOM')
+          ) {
+            continue;
+          }
+          const matchesMcx =
+            targetNames.has(this.normalizeMcxSymbol(first.name)) ||
+            (normalizedMcxTarget && first.symbol.startsWith(normalizedMcxTarget));
+          if (!matchesMcx) continue;
+        } else if (!targetNames.has(first.name)) {
+          continue;
+        }
         const diff = Math.abs(first.strike - strike);
         if (diff <= tolerance && diff < bestDiff) {
           bestDiff = diff;
@@ -5674,7 +5764,11 @@ export class AngelBrokerService {
     // 0b. Space-separated Commodity/MCX Futures format: "CRUDEOIL FUT", "GOLDM FUT", "NATURALGAS FUT"
     const futMatch = clean.match(/^([A-Z0-9&_\-]+)\s+FUT$/);
     if (futMatch) {
-      const underlying = futMatch[1].trim();
+      const rawFutBase = futMatch[1].trim();
+      const underlying =
+        requestedExchange === 'MCX' || isMcxCommoditySymbol(this.normalizeMcxSymbol(rawFutBase))
+          ? this.normalizeMcxSymbol(rawFutBase)
+          : rawFutBase.replace(/(?:1!|2!|!)$/, '').trim();
       const targetExch =
         requestedExchange && requestedExchange !== 'AUTO'
           ? requestedExchange
@@ -5683,8 +5777,22 @@ export class AngelBrokerService {
           : 'NFO';
       await this.ensureScripMasterLoaded();
       if (targetExch === 'MCX') {
-        const candidates = this.mcxFutureIndex.get(underlying);
-        const nearestFut = candidates ? pickActiveCandidate(candidates) : null;
+        const directCandidates = this.mcxFutureIndex.get(underlying);
+        let nearestFut = directCandidates ? pickActiveCandidate(directCandidates) : null;
+        if (!nearestFut) {
+          // Fallback scan matching normalized MCX symbol name or tradingsymbol prefix
+          const fallbackEntries: ScripMasterOptionEntry[] = [];
+          for (const [k, bucket] of this.mcxFutureIndex.entries()) {
+            if (
+              this.normalizeMcxSymbol(k) === underlying ||
+              bucket.some((e) => e.exch_seg === 'MCX' && e.symbol.startsWith(underlying))
+            ) {
+              fallbackEntries.push(...bucket.filter((e) => e.exch_seg === 'MCX'));
+            }
+          }
+          fallbackEntries.sort((a, b) => a.expiryMs - b.expiryMs);
+          nearestFut = pickActiveCandidate(fallbackEntries);
+        }
         if (nearestFut) {
           return {
             resolved: true,
@@ -5714,8 +5822,10 @@ export class AngelBrokerService {
         exchange: targetExch,
         tradingsymbol: clean,
         error:
-          this.scripMasterLastError ||
-          `Unable to resolve active ${targetExch} futures contract token for "${clean}" in Angel One Scrip Master.`,
+          targetExch === 'MCX'
+            ? this.getMcxScripMasterDiagnostic(underlying)
+            : this.scripMasterLastError ||
+              `Unable to resolve active ${targetExch} futures contract token for "${clean}" in Angel One Scrip Master.`,
       };
     }
 
