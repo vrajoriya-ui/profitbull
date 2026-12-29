@@ -66,6 +66,41 @@ class AngelAutoSessionManager {
   }
 
   /**
+   * Mirror a verified Angel One SmartAPI admin login into SQLite system_config so
+   * background auto-relogin and boot hydration never revert to a stale MPIN/token.
+   */
+  public syncVerifiedAdminSession(params: {
+    clientId?: string | null;
+    apiKey?: string | null;
+    mpin?: string | null;
+    totpSecret?: string | null;
+    jwtToken?: string | null;
+    refreshToken?: string | null;
+    feedToken?: string | null;
+    actor?: string;
+  }): BrokerStaticIpVaultPublic {
+    this.clearCredentialBlock();
+    const actor = params.actor || 'admin-connect';
+    systemConfigVaultService.saveVaultCredentials(
+      {
+        clientId: params.clientId || undefined,
+        apiKey: params.apiKey || undefined,
+        mpin: params.mpin || undefined,
+        totpSecret: params.totpSecret || undefined,
+      },
+      actor
+    );
+    return systemConfigVaultService.saveSessionTokens({
+      jwtToken: params.jwtToken || null,
+      refreshToken: params.refreshToken || null,
+      feedToken: params.feedToken || null,
+      status: 'SUCCESS',
+      error: null,
+      actor,
+    });
+  }
+
+  /**
    * Generate a fresh RFC 6238 6-digit TOTP using speakeasy from the Base32 secret stored in system_config.
    */
   public generateTotpCode(base32Secret: string): string {
@@ -114,19 +149,33 @@ class AngelAutoSessionManager {
       const vaultCreds = systemConfigVaultService.getDecryptedVault();
       let { clientId, apiKey, mpin, totpSecret, verifiedStaticIpv4 } = vaultCreds;
 
-      // Sync newer credentials from Persistent_Broker_Sessions if SQLite vault is empty OR holds a stale MPIN
+      // Sync newer or verified credentials from Persistent_Broker_Sessions if SQLite vault is empty OR holds a stale MPIN
+      let syncedFromPersisted = false;
       const persisted = await getDecryptedPersistentSession(ADMIN_PERSISTENT_SESSION_ID);
       if (persisted && persisted.keepAliveOnLogout) {
         const persistedTime = Date.parse(persisted.updatedAt || '') || 0;
-        const vaultTime = Date.parse(vaultCreds.sessionUpdatedAt || '') || 0;
+        const vaultPub = systemConfigVaultService.getPublicVault();
+        const vaultTime = Date.parse(vaultPub.updatedAt || vaultCreds.sessionUpdatedAt || '') || 0;
         const vaultIsEmpty = !clientId || !apiKey || !mpin || !totpSecret;
-        const vaultFailedLast = systemConfigVaultService.getPublicVault().lastAutoLoginStatus === 'FAILED';
-        const hasDifferentMpin = Boolean(persisted.mpin && persisted.mpin !== mpin);
-        if (vaultIsEmpty || (hasDifferentMpin && (vaultFailedLast || persistedTime >= vaultTime))) {
+        const vaultFailedLast = vaultPub.lastAutoLoginStatus === 'FAILED';
+        const hasDifferentCreds =
+          Boolean(persisted.mpin && persisted.mpin !== mpin) ||
+          Boolean(persisted.clientCode && persisted.clientCode !== clientId) ||
+          Boolean(persisted.apiKey && persisted.apiKey !== apiKey) ||
+          Boolean(persisted.totpSecret && persisted.totpSecret !== totpSecret);
+        const persistedLooksHealthy = Boolean(persisted.isConnected && !persisted.lastError);
+        if (
+          vaultIsEmpty ||
+          (hasDifferentCreds && (persistedTime > vaultTime || (vaultFailedLast && persistedLooksHealthy)))
+        ) {
           clientId = persisted.clientCode || clientId;
           apiKey = persisted.apiKey || apiKey;
           mpin = persisted.mpin || mpin;
           totpSecret = persisted.totpSecret || totpSecret;
+          syncedFromPersisted = true;
+          console.log(
+            `[SESSION_PERSIST][VAULT_SYNC] role=ADMIN clientCode=${clientId} reason=Synced newer/verified credentials from Persistent_Broker_Sessions`
+          );
         }
       }
 
@@ -179,8 +228,14 @@ class AngelAutoSessionManager {
         this.clearCredentialBlock();
       }
 
-      // Ensure AngelBrokerService has the persisted API key & static IP headers loaded before login
-      angelBrokerService.hydrateFromVault(vaultCreds);
+      // Ensure AngelBrokerService has the merged (potentially synced) API key & static IP headers loaded before login
+      angelBrokerService.hydrateFromVault({
+        ...vaultCreds,
+        clientId,
+        apiKey,
+        mpin,
+        totpSecret,
+      });
 
       const totp = this.generateTotpCode(totpSecret);
       if (!/^\d{6}$/.test(totp)) {
@@ -224,6 +279,12 @@ class AngelAutoSessionManager {
 
         if (loginRes.json?.status === true && jwtToken.length > 20) {
           this.clearCredentialBlock();
+          if (syncedFromPersisted) {
+            systemConfigVaultService.saveVaultCredentials(
+              { clientId, apiKey, mpin, totpSecret },
+              `auto-session:${reason}`
+            );
+          }
           const updatedVault = systemConfigVaultService.saveSessionTokens({
             jwtToken,
             refreshToken: refreshToken || null,

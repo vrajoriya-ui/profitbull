@@ -2343,6 +2343,12 @@ export async function handleIncomingTradingViewWebhook(params: {
     true
   );
 
+  console.log(
+    `[TV_WEBHOOK][STEP=RECEIVED] logId=${logId} symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} action=${action || 'UNKNOWN'} mappedAction=${mappedAction || 'NONE'} dryRun=${isDryRun} firestoreWritten=${Boolean(currentLog.firestoreWritten)}`
+  );
+
+  let hasFinalized = false;
+
   const finalize = async (
     httpStatus: number,
     success: boolean,
@@ -2368,6 +2374,11 @@ export async function handleIncomingTradingViewWebhook(params: {
       },
       false
     );
+    hasFinalized = true;
+
+    console.log(
+      `[TV_WEBHOOK][STEP=ORDER_RESULT] logId=${logId} httpStatus=${httpStatus} status=${currentLog.status} symbol=${currentLog.symbol} exchange=${currentLog.exchange} tradingsymbol=${currentLog.tradingsymbol || 'NONE'} orderId=${currentLog.orderId || 'NONE'} firestoreWritten=${Boolean(currentLog.firestoreWritten)} reason=${nextReason || 'NONE'}`
+    );
 
     return {
       httpStatus,
@@ -2390,6 +2401,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     };
   };
 
+  try {
   // STEP 1: Secret Authentication (`REJECTED_AUTH`, HTTP 401 / 503 if unset)
   const providedSecret =
     (payload?.secret !== undefined && String(payload.secret).trim() !== ''
@@ -2401,7 +2413,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   const authCheck = await verifyTradingViewSecret(providedSecret);
   if (!authCheck.ok) {
-    return finalize(
+    return await finalize(
       authCheck.statusCode,
       false,
       {
@@ -2415,7 +2427,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   // STEP 2: Dry-Run Separation (`dryRun: true`, `test: true`, or `action: "TEST"`)
   const gateState = await fetchFreshWebhookGateState();
   if (isDryRun) {
-    return finalize(200, true, {
+    return await finalize(200, true, {
       status: 'TEST_OK',
       executionMode: 'DRY_RUN',
       lots: gateState.lockedLots,
@@ -2427,7 +2439,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   // Validate action mapping & target instrument before claiming idempotency lock
   if (!mappedAction) {
-    return finalize(202, false, {
+    return await finalize(202, false, {
       status: 'BLOCKED_RULE_UNMAPPED_SIGNAL',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
@@ -2436,7 +2448,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
 
   if (!normalizedTarget.supported) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_UNSUPPORTED_SYMBOL',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
@@ -2462,7 +2474,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   // Fail-closed if Firestore config cannot be read AND no last known valid config exists
   if (!gateState.configAvailable) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_CONFIG_UNAVAILABLE',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       errorReason:
@@ -2483,7 +2495,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   // STEP 3 — GATE 1: Master Switch (`masterAutoTrading === true`)
   if (!gateState.masterAutoTrading) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_ADMIN_OFF',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: effectiveSignalLots,
@@ -2495,7 +2507,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   // STEP 4 — GATE 2: Market Hours (IST Mon–Fri: BFO/NFO 09:15–15:30, MCX 09:00–23:30)
   const marketStatus = isExchangeMarketOpenIST(normalizedTarget.exchange, now);
   if (!marketStatus.open) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_MARKET_CLOSED',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: effectiveSignalLots,
@@ -2512,7 +2524,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   const [cutH, cutM] = cutoffHhmm.split(':').map((v) => Number(v));
   const cutoffMin = (Number.isFinite(cutH) ? cutH : 15) * 60 + (Number.isFinite(cutM) ? cutM : 15);
   if (clockIst.minutesOfDay >= cutoffMin) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_AFTER_HARD_SQUAREOFF',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: effectiveSignalLots,
@@ -2531,7 +2543,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     trend: incomingTrend,
   });
   if (!zoneAndTrend.allowed) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: zoneAndTrend.status || 'BLOCKED_NO_TRADE_ZONE',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: effectiveSignalLots,
@@ -2548,7 +2560,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     logId,
   });
   if (!lockCheck.acquired) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_DUPLICATE',
       liveExecutionEnabled: gateState.tradingViewRuleEnabled,
       lots: effectiveSignalLots,
@@ -2560,7 +2572,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   // STEP 6 — GATE 4: Independent Active Rules & Risk Limits (from unified admin_config/trading_strategy)
   if (!gateState.tradingViewRuleEnabled) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_TRADINGVIEW_OFF',
       liveExecutionEnabled: false,
       lots: effectiveSignalLots,
@@ -2570,7 +2582,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
 
   if (gateState.globalTradingMode !== 'LIVE') {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_PAPER_MODE',
       executionMode: 'PAPER',
       liveExecutionEnabled: true,
@@ -2591,7 +2603,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     gateState.enforceDailyLossLimit &&
     riskMetrics.netDayMtmInr <= -Math.abs(gateState.dailyMaxLossInr)
   ) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_DAILY_LOSS_LIMIT',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2605,7 +2617,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     gateState.pauseAfterTarget &&
     riskMetrics.netDayMtmInr >= gateState.dailyProfitTargetInr
   ) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_PROFIT_TARGET_LOCKED',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2620,7 +2632,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     gateState.globalStrategy
   );
   if (profitLockCheck.breached) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_TRAILING_PROFIT_LOCK',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2629,7 +2641,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
 
   if (riskMetrics.openPositionsCount >= gateState.maxOpenPositions) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_MAX_OPEN_POSITIONS',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2638,7 +2650,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
 
   if (gateState.monotonicTslEnforced && !gateState.trailingSlEnabled) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_TSL_CONFIG',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2649,7 +2661,7 @@ export async function handleIncomingTradingViewWebhook(params: {
 
   // PART B.5: Respect Admin / Auto-Pause weak-engine PAPER mode
   if (isEnginePausedToPaper('tradingview_jay_ganesh_v3')) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_RULE_PAPER_MODE',
       executionMode: 'PAPER',
       liveExecutionEnabled: true,
@@ -2662,7 +2674,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   // Anti-whipsaw protection from unified Global Strategy & Risk Console (plus legacy cooldown check)
   const globalAntiWhipsaw = adminTradingStrategyStore.getAntiWhipsawStatus(istParts.dateStr);
   if (globalAntiWhipsaw.isCoolingDown) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_ENGINE_COOLDOWN',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2671,7 +2683,7 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
   const engineCooldown = getEngineCooldownStatus('tradingview_jay_ganesh_v3');
   if (engineCooldown.isCoolingDown) {
-    return finalize(200, false, {
+    return await finalize(200, false, {
       status: 'BLOCKED_ENGINE_COOLDOWN',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
@@ -2689,7 +2701,10 @@ export async function handleIncomingTradingViewWebhook(params: {
       limitBufferPct: gateState.limitBufferPct,
     });
     if (!resolution.ok) {
-      return finalize(200, false, {
+      console.log(
+        `[TV_WEBHOOK][STEP=SCRIP_RESOLVED] logId=${logId} ok=false symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${resolution.error}`
+      );
+      return await finalize(200, false, {
         status: 'ORDER_FAILED',
         executionMode: 'LIVE',
         liveExecutionEnabled: true,
@@ -2698,16 +2713,26 @@ export async function handleIncomingTradingViewWebhook(params: {
       });
     }
     resolvedContract = resolution.contract;
+    console.log(
+      `[TV_WEBHOOK][STEP=SCRIP_RESOLVED] logId=${logId} ok=true symbol=${normalizedTarget.symbol} exchange=${resolvedContract.exchange} tradingsymbol=${resolvedContract.tradingsymbol} token=${resolvedContract.symboltoken} qty=${resolvedContract.totalUnitsDisplay}`
+    );
+    console.log(
+      `[TV_WEBHOOK][STEP=LTP_FETCHED] logId=${logId} ok=${resolvedContract.ltp !== null && resolvedContract.ltp > 0} tradingsymbol=${resolvedContract.tradingsymbol} ltp=${resolvedContract.ltp ?? 'NULL'} limitPrice=${resolvedContract.limitPrice}`
+    );
   } catch (err: any) {
-    return finalize(200, false, {
+    const errReason = sanitizeText(
+      err?.message || 'Failed to resolve Angel One SmartAPI contract token.',
+      10000
+    );
+    console.log(
+      `[TV_WEBHOOK][STEP=SCRIP_RESOLVED] logId=${logId} ok=false symbol=${normalizedTarget.symbol} exchange=${normalizedTarget.exchange} reason=${errReason}`
+    );
+    return await finalize(200, false, {
       status: 'ORDER_FAILED',
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
       lots: effectiveSignalLots,
-      errorReason: sanitizeText(
-        err?.message || 'Failed to resolve Angel One SmartAPI contract token.',
-        4000
-      ),
+      errorReason: errReason,
     });
   }
 
@@ -2716,7 +2741,7 @@ export async function handleIncomingTradingViewWebhook(params: {
     const slippagePct =
       Math.abs(resolvedContract.ltp - incomingSignalPrice) / incomingSignalPrice * 100;
     if (slippagePct > symbolOverride.maxSlippagePct) {
-      return finalize(200, false, {
+      return await finalize(200, false, {
         status: 'SKIPPED_HIGH_SLIPPAGE',
         executionMode: 'LIVE',
         liveExecutionEnabled: true,
@@ -2908,7 +2933,7 @@ export async function handleIncomingTradingViewWebhook(params: {
         ? `Partial: ${successCount}/${accountResults.length} placed (${limitNote}) · ${dispatchSummary}`
         : `${successCount}/${accountResults.length} placed · ${limitNote} · ${resolvedContract.quantityLabel} · ${dispatchSummary}`;
 
-    return finalize(200, true, {
+    return await finalize(200, true, {
       status: 'ORDER_PLACED',
       executionMode: 'LIVE',
       liveExecutionEnabled: true,
@@ -2926,7 +2951,7 @@ export async function handleIncomingTradingViewWebhook(params: {
       ? failedResults.map(formatAccountTag).join(' | ')
       : 'No eligible Angel One SmartAPI accounts available for live execution.';
 
-  return finalize(200, false, {
+  return await finalize(200, false, {
     status: 'ORDER_FAILED',
     executionMode: 'LIVE',
     liveExecutionEnabled: true,
@@ -2937,6 +2962,51 @@ export async function handleIncomingTradingViewWebhook(params: {
     accountResults,
     errorReason: sanitizeText(combinedErr, 10000),
   });
+  } catch (unexpectedErr: unknown) {
+    const errorMessage =
+      unexpectedErr instanceof Error
+        ? unexpectedErr.message
+        : typeof unexpectedErr === 'object' && unexpectedErr !== null && 'code' in unexpectedErr
+          ? String((unexpectedErr as any).code)
+          : String(unexpectedErr);
+    const fullReason = sanitizeText(
+      `Unhandled webhook processing error: ${errorMessage}`,
+      10000
+    );
+    console.error(`[TV_WEBHOOK][UNHANDLED_ERROR] logId=${logId} reason=${fullReason}`, unexpectedErr);
+    return await finalize(
+      200,
+      false,
+      {
+        status: 'ORDER_FAILED',
+        executionMode: isDryRun ? 'DRY_RUN' : 'LIVE',
+        errorReason: fullReason,
+      },
+      'UNHANDLED_WEBHOOK_ERROR'
+    );
+  } finally {
+    if (!hasFinalized) {
+      const fallbackReason =
+        'Webhook execution exited before final status write; marked ORDER_FAILED fail-safe.';
+      try {
+        currentLog = await upsertWebhookLog(
+          {
+            ...currentLog,
+            status: 'ORDER_FAILED',
+            executionStatus: 'ORDER_FAILED',
+            errorReason: fallbackReason,
+            rejectionReason: fallbackReason,
+          },
+          false
+        );
+        console.log(
+          `[TV_WEBHOOK][STEP=ORDER_RESULT] logId=${logId} status=ORDER_FAILED symbol=${currentLog.symbol} exchange=${currentLog.exchange} firestoreWritten=${Boolean(currentLog.firestoreWritten)} reason=${fallbackReason}`
+        );
+      } catch (finallyErr) {
+        console.error(`[TV_WEBHOOK][FINALLY_WRITE_ERROR] logId=${logId}`, finallyErr);
+      }
+    }
+  }
 }
 
 /**

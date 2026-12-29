@@ -414,14 +414,14 @@ async function startServer() {
     }
   });
 
-  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX & MCX:NATURALGAS1!)
+  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX, NSE:NIFTY/BANKNIFTY & MCX:NATURALGAS1!)
   // Supports both /api/webhooks/tradingview and /api/webhooks/tradingview/ plus text/plain & application/json.
-  // Validates payload & secret synchronously, returns HTTP 200 ACCEPTED immediately (<100ms),
-  // and runs all broker/Scrip Master/ATR SL/TSL/DB work in a detached setImmediate background task.
+  // Awaits handleIncomingTradingViewWebhook before returning HTTP response so Cloud Run never throttles CPU
+  // mid-execution and webhook_logs always transitions from RECEIVED to its final status.
   app.post(
     ['/api/webhooks/tradingview', '/api/webhooks/tradingview/'],
     adminRateLimiter,
-    (req, res) => {
+    async (req, res) => {
       const ackStartedAt = Date.now();
       const rawInput = req.body;
       const headerSecret = req.headers['x-webhook-secret'];
@@ -438,7 +438,7 @@ async function startServer() {
         if (parsed.parseMode === 'empty') {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[WEBHOOK_ACK][FAST] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
+            `[WEBHOOK_SYNC][REJECT] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
           );
           return res.status(400).json({
             success: false,
@@ -459,7 +459,7 @@ async function startServer() {
         if (!secretCheck.ok) {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[WEBHOOK_ACK][FAST] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
+            `[WEBHOOK_SYNC][REJECT] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
           );
           return res.status(secretCheck.statusCode).json({
             success: false,
@@ -468,47 +468,25 @@ async function startServer() {
           });
         }
 
-        // Send HTTP 200 ACK immediately (<200ms) BEFORE any Angel One, Scrip Master, ATR, order, or DB calls
-        res.status(200).json({ status: 'accepted' });
-        const ackMs = Date.now() - ackStartedAt;
         console.log(
-          `[WEBHOOK_ACK][FAST] status=200 symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${ackMs}`
+          `[WEBHOOK_SYNC][START] symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_HANDLER' : 'SYNC_OK'}`
         );
 
-        // Execute all trade processing, login/retry, order placement, DB writes, and ATR SL/TSL asynchronously
-        setImmediate(() => {
-          void (async () => {
-            const bgStartedAt = Date.now();
-            console.log(
-              `[WEBHOOK_BG][START] symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode}`
-            );
-            try {
-              const bgRes = await handleIncomingTradingViewWebhook({
-                rawInput,
-                headerSecret,
-                querySecret,
-                contentType,
-              });
-              console.log(
-                `[WEBHOOK_BG][DONE] symbol=${ackSymbol} action=${ackAction} httpStatus=${bgRes.httpStatus} status=${bgRes.response.status} elapsedMs=${Date.now() - bgStartedAt}`
-              );
-            } catch (bgErr) {
-              const errorMessage =
-                bgErr instanceof Error
-                  ? bgErr.message
-                  : typeof bgErr === 'object' && bgErr !== null && 'code' in bgErr
-                    ? String((bgErr as any).code)
-                    : String(bgErr);
-              console.error('[Webhook Firestore Write Error]', {
-                context: 'WEBHOOK_BG',
-                symbol: ackSymbol,
-                action: ackAction,
-                elapsedMs: Date.now() - bgStartedAt,
-                errorMessage,
-                rawError: bgErr,
-              });
-            }
-          })();
+        // Await full processing (cached Scrip Master + short timeouts) before responding so Cloud Run
+        // keeps CPU allocated until Firestore webhook_logs is updated from RECEIVED to final status.
+        const result = await handleIncomingTradingViewWebhook({
+          rawInput,
+          headerSecret,
+          querySecret,
+          contentType,
+        });
+
+        console.log(
+          `[WEBHOOK_SYNC][DONE] logId=${result.response.log.id} symbol=${ackSymbol} action=${ackAction} httpStatus=${result.httpStatus} status=${result.response.status} firestoreWritten=${result.response.firestoreWritten} elapsedMs=${Date.now() - ackStartedAt}`
+        );
+
+        return res.status(result.httpStatus).json({
+          ...result.response,
         });
       } catch (err) {
         const ackMs = Date.now() - ackStartedAt;
@@ -519,7 +497,8 @@ async function startServer() {
               ? String((err as any).code)
               : String(err);
         console.error(
-          `[WEBHOOK_ACK][FAST] status=500 elapsedMs=${ackMs} reason=${errorMessage}`
+          `[WEBHOOK_SYNC][ERROR] status=500 elapsedMs=${ackMs} reason=${errorMessage}`,
+          err
         );
         if (!res.headersSent) {
           return res.status(500).json({
@@ -2628,6 +2607,22 @@ async function startServer() {
           lastRefreshAt: nowIso,
           lastVerifiedAt: nowIso,
           lastError: null,
+        });
+
+        // Keep SQLite system_config in sync with the verified credentials & tokens so
+        // watchdog/boot auto-relogin never replays an older invalid MPIN (AB1007).
+        angelAutoSessionManager.syncVerifiedAdminSession({
+          clientId: String(clientCode || adminTokens.clientCode || '').trim().toUpperCase(),
+          apiKey: typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : adminTokens.apiKey,
+          mpin: typeof mpin === 'string' && mpin.trim() ? mpin.trim() : adminTokens.mpin,
+          totpSecret:
+            typeof totpSecret === 'string' && totpSecret.trim()
+              ? totpSecret.trim().toUpperCase().replace(/[\s-]/g, '')
+              : adminTokens.totpSecret,
+          jwtToken: adminTokens.jwtToken,
+          refreshToken: adminTokens.refreshToken,
+          feedToken: adminTokens.feedToken,
+          actor: session.email || 'admin-connect',
         });
       }
       res.status(result.success ? 200 : 400).json({
@@ -8929,6 +8924,18 @@ async function startServer() {
           staticIpVerified: connInfo.staticIpVerificationStatus === 'VERIFIED',
           verifiedAt: connInfo.lastSuccessfulIpVerificationAt || null,
         });
+        if (s.clientId && s.apiKey && s.mpin && s.jwtToken) {
+          angelAutoSessionManager.syncVerifiedAdminSession({
+            clientId: s.clientId,
+            apiKey: s.apiKey,
+            mpin: s.mpin,
+            totpSecret: s.totpSecret || null,
+            jwtToken: s.jwtToken,
+            refreshToken: s.refreshToken,
+            feedToken: s.feedToken,
+            actor: 'boot-hydrate',
+          });
+        }
       },
       autoReloginAdmin: async (reason: string) => {
         const res = await angelAutoSessionManager.autoLoginFromVault(reason);
