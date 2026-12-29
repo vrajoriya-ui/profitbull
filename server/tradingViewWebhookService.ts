@@ -3036,3 +3036,44 @@ export async function processTradingViewWebhookAlert(payload: TradingViewWebhook
     contentType: 'application/json',
   });
 }
+
+/**
+ * Background async webhook execution pipeline invoked immediately after HTTP 200 ACK
+ * so TradingView never hits its 3-second timeout. Preserves all logging, Scrip Master lookup,
+ * proxy-first SmartAPI routing, SQLite persistence, and automatic SL/TSL placement.
+ */
+export async function processWebhookTradeAsync(params: {
+  rawInput: unknown;
+  headerSecret?: unknown;
+  querySecret?: unknown;
+  contentType?: string;
+}): Promise<void> {
+  const bgStartedAt = Date.now();
+  const parsed = parseTradingViewWebhookRawBody(params.rawInput);
+  const payload = parsed.payload || {};
+  const symbol = String(payload.symbol || 'UNKNOWN').trim().slice(0, 48) || 'UNKNOWN';
+  const action = String(payload.action || 'UNKNOWN').trim().slice(0, 32) || 'UNKNOWN';
+  const exchange = String(payload.exchange || 'AUTO').trim().slice(0, 24) || 'AUTO';
+
+  console.log(
+    `[TV_WEBHOOK][BG_START] symbol=${symbol} action=${action} exchange=${exchange} parseMode=${parsed.parseMode}`
+  );
+
+  try {
+    const result = await handleIncomingTradingViewWebhook(params);
+    console.log(
+      `[TV_WEBHOOK][BG_OK] logId=${result.response.log.id} symbol=${result.response.log.symbol} exchange=${result.response.log.exchange} action=${action} httpStatus=${result.httpStatus} status=${result.response.status} orderId=${result.response.orderId || 'NONE'} firestoreWritten=${result.response.firestoreWritten} elapsedMs=${Date.now() - bgStartedAt}`
+    );
+  } catch (err: unknown) {
+    const errMsg =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as any).code)
+          : String(err);
+    console.error(
+      `[TV_WEBHOOK][BG_ERROR] symbol=${symbol} action=${action} exchange=${exchange} elapsedMs=${Date.now() - bgStartedAt} reason=${errMsg}`,
+      err
+    );
+  }
+}

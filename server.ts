@@ -94,6 +94,7 @@ import {
   getTradingViewWebhookConfig,
   handleIncomingTradingViewWebhook,
   parseTradingViewWebhookRawBody,
+  processWebhookTradeAsync,
   resolveConfiguredTradingViewSecret,
   setTradingViewLiveExecution,
   verifyTradingViewSecretSync,
@@ -415,14 +416,14 @@ async function startServer() {
     }
   });
 
-  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (BSE:SENSEX, NSE:NIFTY/BANKNIFTY & MCX:NATURALGAS1!)
+  // TradingView Webhook Endpoint — Jay-Ganesh Multisignal V3 (NSE:NIFTY, NSE:BANKNIFTY, BSE:SENSEX & MCX:NATURALGAS1!)
   // Supports both /api/webhooks/tradingview and /api/webhooks/tradingview/ plus text/plain & application/json.
-  // Awaits handleIncomingTradingViewWebhook before returning HTTP response so Cloud Run never throttles CPU
-  // mid-execution and webhook_logs always transitions from RECEIVED to its final status.
+  // Returns HTTP 200 immediately (<200ms) after validating payload & secret so TradingView never hits its 3s timeout,
+  // then executes Scrip Master lookup, SmartAPI order placement, DB writes, and SL/TSL asynchronously in the background.
   app.post(
     ['/api/webhooks/tradingview', '/api/webhooks/tradingview/'],
     adminRateLimiter,
-    async (req, res) => {
+    (req, res) => {
       const ackStartedAt = Date.now();
       const rawInput = req.body;
       const headerSecret = req.headers['x-webhook-secret'];
@@ -435,11 +436,12 @@ async function startServer() {
         const payload = parsed.payload || {};
         const ackSymbol = String(payload.symbol || 'UNKNOWN').trim().slice(0, 48) || 'UNKNOWN';
         const ackAction = String(payload.action || 'UNKNOWN').trim().slice(0, 32) || 'UNKNOWN';
+        const ackExchange = String(payload.exchange || 'AUTO').trim().slice(0, 24) || 'AUTO';
 
         if (parsed.parseMode === 'empty') {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[WEBHOOK_SYNC][REJECT] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
+            `[TV_WEBHOOK][ACK_REJECT] status=400 symbol=${ackSymbol} action=${ackAction} reason=EMPTY_PAYLOAD elapsedMs=${ackMs}`
           );
           return res.status(400).json({
             success: false,
@@ -460,7 +462,7 @@ async function startServer() {
         if (!secretCheck.ok) {
           const ackMs = Date.now() - ackStartedAt;
           console.log(
-            `[WEBHOOK_SYNC][REJECT] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
+            `[TV_WEBHOOK][ACK_REJECT] status=${secretCheck.statusCode} symbol=${ackSymbol} action=${ackAction} reason=AUTH_REJECTED elapsedMs=${ackMs}`
           );
           return res.status(secretCheck.statusCode).json({
             success: false,
@@ -469,25 +471,29 @@ async function startServer() {
           });
         }
 
+        // Send HTTP 200 OK IMMEDIATELY (<200ms) BEFORE Scrip Master, SmartAPI, DB, or SL/TSL calls
+        const timestamp = new Date().toISOString();
+        res.status(200).json({
+          status: 'received',
+          symbol: ackSymbol,
+          timestamp,
+        });
         console.log(
-          `[WEBHOOK_SYNC][START] symbol=${ackSymbol} action=${ackAction} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_HANDLER' : 'SYNC_OK'}`
+          `[TV_WEBHOOK][ACK_200] symbol=${ackSymbol} action=${ackAction} exchange=${ackExchange} parseMode=${parsed.parseMode} auth=${secretCheck.deferredAuth ? 'DEFERRED_BG' : 'SYNC_OK'} elapsedMs=${Date.now() - ackStartedAt} timestamp=${timestamp}`
         );
 
-        // Await full processing (cached Scrip Master + short timeouts) before responding so Cloud Run
-        // keeps CPU allocated until Firestore webhook_logs is updated from RECEIVED to final status.
-        const result = await handleIncomingTradingViewWebhook({
+        // Execute full trade pipeline asynchronously in the background
+        void processWebhookTradeAsync({
           rawInput,
           headerSecret,
           querySecret,
           contentType,
-        });
-
-        console.log(
-          `[WEBHOOK_SYNC][DONE] logId=${result.response.log.id} symbol=${ackSymbol} action=${ackAction} httpStatus=${result.httpStatus} status=${result.response.status} firestoreWritten=${result.response.firestoreWritten} elapsedMs=${Date.now() - ackStartedAt}`
-        );
-
-        return res.status(result.httpStatus).json({
-          ...result.response,
+        }).catch((bgErr: unknown) => {
+          const errMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
+          console.error(
+            `[TV_WEBHOOK][BG_ERROR] symbol=${ackSymbol} action=${ackAction} exchange=${ackExchange} reason=${errMsg}`,
+            bgErr
+          );
         });
       } catch (err) {
         const ackMs = Date.now() - ackStartedAt;
@@ -498,7 +504,7 @@ async function startServer() {
               ? String((err as any).code)
               : String(err);
         console.error(
-          `[WEBHOOK_SYNC][ERROR] status=500 elapsedMs=${ackMs} reason=${errorMessage}`,
+          `[TV_WEBHOOK][BG_ERROR] status=500 elapsedMs=${ackMs} reason=${errorMessage}`,
           err
         );
         if (!res.headersSent) {
