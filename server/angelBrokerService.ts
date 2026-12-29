@@ -8035,7 +8035,7 @@ export class AngelBrokerService {
   public async getOrderFillAvgPriceWithRetry(
     orderId: string,
     options?: {
-      exchange?: 'NFO' | 'BFO' | 'MCX';
+      exchange?: 'NSE' | 'NFO' | 'BFO' | 'MCX';
       tradingsymbol?: string;
       symboltoken?: string | null;
       fallbackPrice?: number;
@@ -8652,7 +8652,7 @@ export class AngelBrokerService {
       positionSide: 'BUY' | 'SELL';
       quantity: number;
       lots?: number;
-      exchange?: 'NFO' | 'BFO' | 'MCX';
+      exchange?: 'NSE' | 'NFO' | 'BFO' | 'MCX';
       stopLossPrice: number;
       targetPrice: number;
       producttype?: 'INTRADAY' | 'CARRYFORWARD' | 'DELIVERY';
@@ -8679,8 +8679,14 @@ export class AngelBrokerService {
     }
 
     const exitSide: 'BUY' | 'SELL' = params.positionSide === 'BUY' ? 'SELL' : 'BUY';
-    const slExchange: 'NFO' | 'BFO' | 'MCX' =
-      params.exchange === 'MCX' ? 'MCX' : params.exchange === 'BFO' ? 'BFO' : 'NFO';
+    const slExchange: 'NSE' | 'NFO' | 'BFO' | 'MCX' =
+      params.exchange === 'MCX'
+        ? 'MCX'
+        : params.exchange === 'BFO'
+        ? 'BFO'
+        : params.exchange === 'NSE'
+        ? 'NSE'
+        : 'NFO';
     const cachedMeta = this.nfoByTradingSymbol.get(String(params.tradingsymbol || '').toUpperCase());
     const tick = cachedMeta?.tickSize && cachedMeta.tickSize >= 0.01 ? cachedMeta.tickSize : 0.05;
     const roundTick = (val: number) => Number(Math.max(tick, Math.round(val / tick) * tick).toFixed(2));

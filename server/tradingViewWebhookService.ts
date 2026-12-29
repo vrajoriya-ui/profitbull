@@ -2471,6 +2471,11 @@ export async function handleIncomingTradingViewWebhook(params: {
   const incomingAdx = toOptNum(payload?.adx);
   const incomingVwap = toOptNum(payload?.vwap);
   const incomingTrend = sanitizeText(payload?.trend, 24) || null;
+  const incomingStopLoss =
+    toOptNum((payload as any)?.sl) ??
+    toOptNum((payload as any)?.stopLoss) ??
+    toOptNum((payload as any)?.stop_loss) ??
+    toOptNum((payload as any)?.slPrice);
 
   // Fail-closed if Firestore config cannot be read AND no last known valid config exists
   if (!gateState.configAvailable) {
@@ -2829,20 +2834,32 @@ export async function handleIncomingTradingViewWebhook(params: {
           lots: effectiveSignalLots,
           producttype: 'INTRADAY' as const,
           executionMode: 'BROKER_LIVE' as const,
+          side: 'BUY' as const,
           entryOrderId: orderRes.orderId,
           fallbackEntryPrice,
+          payloadStopLoss: incomingStopLoss,
           tickSize: resolvedContract.tickSize,
         };
 
-        // Async post-entry registration: fetches avgPrice + 5m ATR(14), places fail-closed SL, and starts upward-only TSL
-        // without blocking the fast 200 OK ACK to TradingView.
-        setImmediate(() => {
-          void attachWebhookAtrSlAndRegisterTsl(slParams, slCtx).catch((slErr: any) => {
-            console.error(
-              `[WEBHOOK_ATR_SL][FAILED] symbol=${slParams.tradingsymbol} orderId=${slParams.entryOrderId} reason=${slErr?.message || String(slErr)}`
-            );
-          });
-        });
+        // Await initial SL placement & SQLite TSL registration immediately so Cloud Run cannot
+        // throttle CPU before the protective SL order is placed and persisted.
+        let slOutcomeMsg = 'SL registration pending';
+        try {
+          const slAttachRes = await attachWebhookAtrSlAndRegisterTsl(slParams, slCtx);
+          if (slAttachRes.protected && slAttachRes.initialSl !== null) {
+            slOutcomeMsg = `SL ₹${slAttachRes.initialSl.toFixed(2)} placed (${slAttachRes.source || 'atr'}, orderId=${slAttachRes.slOrderId || 'LOCAL'})`;
+          } else if (slAttachRes.attached && slAttachRes.initialSl !== null) {
+            slOutcomeMsg = `Local TSL ₹${slAttachRes.initialSl.toFixed(2)} active (broker SL failed: ${slAttachRes.reason || 'unknown'})`;
+          } else {
+            slOutcomeMsg = `SL failed: ${slAttachRes.reason || 'unknown'}`;
+          }
+        } catch (slErr: any) {
+          const errMsg = slErr?.message || String(slErr);
+          slOutcomeMsg = `SL failed: ${errMsg}`;
+          console.error(
+            `[TV_WEBHOOK][SL_FAILED] symbol=${slParams.tradingsymbol} reason=${errMsg} brokerResponse=${JSON.stringify({ orderId: slParams.entryOrderId, error: errMsg })}`
+          );
+        }
 
         accountResults.push({
           account: acct.account,
@@ -2855,12 +2872,12 @@ export async function handleIncomingTradingViewWebhook(params: {
           tradingsymbol: slParams.tradingsymbol,
           quantity: slParams.quantity,
           errorCode: null,
-          message: `Entry placed · ATR(14) SL & TSL registration queued`,
+          message: `Entry placed · ${slOutcomeMsg}`,
         });
         console.log(
           `[TV_WEBHOOK][ORDER_PLACED] clientId=${resolvedClientId || 'N/A'} proxyIpUsed=${
             resolvedProxyIpUsed || 'DEFAULT'
-          } orderStatus=ATR_SL_QUEUED orderid=${orderRes.orderId} symbol=${slParams.tradingsymbol}`
+          } orderStatus=ORDER_PLACED orderid=${orderRes.orderId} symbol=${slParams.tradingsymbol} sl=${slOutcomeMsg}`
         );
       } else {
         const errCode = orderRes.errorCode || 'BROKER_REJECTED';

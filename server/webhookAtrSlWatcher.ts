@@ -1,10 +1,13 @@
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import {
+  acquireExitLockAndCancelBrokerSl,
   placeInitialBrokerSlWithFailClosed,
+  releaseExitLockAndFinalizeTrade,
   trailBrokerSlUpwardOnly,
 } from './brokerStopLossGuard';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import { getIstClockParts } from './globalRiskProtectionService';
+import { getDb } from './db';
 
 export interface OhlcvCandle {
   timestamp: string;
@@ -15,23 +18,38 @@ export interface OhlcvCandle {
   volume?: number;
 }
 
+export type WebhookSlExchange = 'NSE' | 'NFO' | 'BFO' | 'MCX';
+export type WebhookSlSource = 'payload' | 'atr' | 'default';
+
 export interface AttachWebhookAtrSlParams {
   tradeId: string;
   subscriberId: string;
   subscriberEmail: string;
   clientCode: string | null;
-  exchange: 'NFO' | 'BFO' | 'MCX';
+  exchange: WebhookSlExchange;
   tradingsymbol: string;
   symboltoken: string;
   underlyingSymbol: string;
   mappedAction: 'CE' | 'PE';
+  side?: 'BUY' | 'SELL';
   quantity: number;
   lots: number;
   producttype?: 'INTRADAY' | 'CARRYFORWARD';
   executionMode: 'BROKER_LIVE' | 'PAPER_TRADING';
   entryOrderId: string;
   fallbackEntryPrice: number;
+  payloadStopLoss?: number | null;
   tickSize?: number;
+}
+
+export interface AttachWebhookAtrSlResult {
+  attached: boolean;
+  protected: boolean;
+  slOrderId: string | null;
+  entryPrice: number;
+  initialSl: number | null;
+  source: WebhookSlSource | null;
+  reason?: string;
 }
 
 interface TrackedWebhookAtrPosition {
@@ -39,10 +57,11 @@ interface TrackedWebhookAtrPosition {
   subscriberId: string;
   subscriberEmail: string;
   clientCode: string | null;
-  exchange: 'NFO' | 'BFO' | 'MCX';
+  exchange: WebhookSlExchange;
   tradingsymbol: string;
   symboltoken: string;
   underlyingSymbol: string;
+  side: 'BUY' | 'SELL';
   quantity: number;
   lots: number;
   lotSize: number;
@@ -55,10 +74,11 @@ interface TrackedWebhookAtrPosition {
   atr: number;
   ema9: number | null;
   atrMultiplier: number;
-  atrSource: 'ATR_14_5M' | 'FALLBACK_SL_PCT';
+  slSource: WebhookSlSource;
   initialSL: number;
   currentSL: number;
   highestLTP: number;
+  lowestLTP: number;
   breakevenApplied: boolean;
   partialExitApplied: boolean;
   partialExitOrderId: string | null;
@@ -69,8 +89,8 @@ interface TrackedWebhookAtrPosition {
 }
 
 const INDICATOR_CACHE_TTL_MS = 60_000;
-const TSL_POLL_INTERVAL_MS = 15_000;
-const TSL_MODIFY_COOLDOWN_MS = 10_000;
+const TSL_POLL_INTERVAL_MS = 10_000;
+const TSL_MODIFY_COOLDOWN_MS = 8_000;
 const MAX_POSITION_WATCH_AGE_MS = 24 * 60 * 60 * 1000;
 
 const indicatorCache = new Map<
@@ -79,8 +99,254 @@ const indicatorCache = new Map<
 >();
 const trackedWebhookPositions = new Map<string, TrackedWebhookAtrPosition>();
 
+let schemaReady = false;
 let watcherTimer: ReturnType<typeof setInterval> | null = null;
 let watcherTickInFlight = false;
+
+function ensureTslTableSchema(): void {
+  if (schemaReady) return;
+  try {
+    const db = getDb();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_tsl_positions (
+        trade_id TEXT PRIMARY KEY,
+        subscriber_id TEXT NOT NULL,
+        subscriber_email TEXT NOT NULL,
+        client_code TEXT,
+        exchange TEXT NOT NULL,
+        tradingsymbol TEXT NOT NULL,
+        symboltoken TEXT NOT NULL,
+        underlying_symbol TEXT NOT NULL,
+        side TEXT NOT NULL DEFAULT 'BUY',
+        quantity INTEGER NOT NULL,
+        lots INTEGER NOT NULL,
+        lot_size INTEGER NOT NULL,
+        producttype TEXT NOT NULL DEFAULT 'INTRADAY',
+        execution_mode TEXT NOT NULL DEFAULT 'BROKER_LIVE',
+        entry_order_id TEXT NOT NULL,
+        sl_order_id TEXT,
+        entry_price REAL NOT NULL,
+        initial_sl REAL NOT NULL,
+        sl_price REAL NOT NULL,
+        trailing_sl REAL NOT NULL,
+        highest_price REAL NOT NULL,
+        lowest_price REAL NOT NULL,
+        risk_distance REAL NOT NULL,
+        atr REAL NOT NULL,
+        ema9 REAL,
+        atr_multiplier REAL NOT NULL,
+        sl_source TEXT NOT NULL DEFAULT 'atr',
+        breakeven_applied INTEGER NOT NULL DEFAULT 0,
+        partial_exit_applied INTEGER NOT NULL DEFAULT 0,
+        partial_exit_order_id TEXT,
+        tick_size REAL NOT NULL DEFAULT 0.05,
+        last_modify_at_ms INTEGER NOT NULL,
+        registered_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        exit_order_id TEXT,
+        closed_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhook_tsl_status ON webhook_tsl_positions(status);
+    `);
+    schemaReady = true;
+  } catch (err: any) {
+    console.error(`[TSL_MONITOR][DB_SCHEMA_ERROR] reason=${err?.message || String(err)}`);
+  }
+}
+
+function persistPositionToSqlite(
+  pos: TrackedWebhookAtrPosition,
+  status: 'OPEN' | 'CLOSED' = 'OPEN',
+  exitOrderId: string | null = null,
+  closedReason: string | null = null
+): void {
+  try {
+    ensureTslTableSchema();
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO webhook_tsl_positions (
+        trade_id, subscriber_id, subscriber_email, client_code, exchange,
+        tradingsymbol, symboltoken, underlying_symbol, side, quantity, lots, lot_size,
+        producttype, execution_mode, entry_order_id, sl_order_id,
+        entry_price, initial_sl, sl_price, trailing_sl, highest_price, lowest_price,
+        risk_distance, atr, ema9, atr_multiplier, sl_source,
+        breakeven_applied, partial_exit_applied, partial_exit_order_id,
+        tick_size, last_modify_at_ms, registered_at_ms,
+        status, exit_order_id, closed_reason, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?
+      )
+      ON CONFLICT(trade_id) DO UPDATE SET
+        quantity = excluded.quantity,
+        lots = excluded.lots,
+        sl_order_id = excluded.sl_order_id,
+        sl_price = excluded.sl_price,
+        trailing_sl = excluded.trailing_sl,
+        highest_price = excluded.highest_price,
+        lowest_price = excluded.lowest_price,
+        atr = excluded.atr,
+        ema9 = excluded.ema9,
+        breakeven_applied = excluded.breakeven_applied,
+        partial_exit_applied = excluded.partial_exit_applied,
+        partial_exit_order_id = excluded.partial_exit_order_id,
+        last_modify_at_ms = excluded.last_modify_at_ms,
+        status = excluded.status,
+        exit_order_id = COALESCE(excluded.exit_order_id, webhook_tsl_positions.exit_order_id),
+        closed_reason = COALESCE(excluded.closed_reason, webhook_tsl_positions.closed_reason),
+        updated_at = excluded.updated_at
+    `).run(
+      pos.tradeId,
+      pos.subscriberId,
+      pos.subscriberEmail,
+      pos.clientCode,
+      pos.exchange,
+      pos.tradingsymbol,
+      pos.symboltoken,
+      pos.underlyingSymbol,
+      pos.side,
+      pos.quantity,
+      pos.lots,
+      pos.lotSize,
+      pos.producttype,
+      pos.executionMode,
+      pos.entryOrderId,
+      pos.slOrderId,
+      pos.entryPrice,
+      pos.initialSL,
+      pos.currentSL,
+      pos.currentSL,
+      pos.highestLTP,
+      pos.lowestLTP,
+      pos.riskDistance,
+      pos.atr,
+      pos.ema9,
+      pos.atrMultiplier,
+      pos.slSource,
+      pos.breakevenApplied ? 1 : 0,
+      pos.partialExitApplied ? 1 : 0,
+      pos.partialExitOrderId,
+      pos.tickSize,
+      pos.lastModifyAtMs,
+      pos.registeredAtMs,
+      status,
+      exitOrderId,
+      closedReason,
+      new Date().toISOString()
+    );
+  } catch (err: any) {
+    console.error(
+      `[TSL_MONITOR][DB_WRITE_ERROR] symbol=${pos.tradingsymbol} tradeId=${pos.tradeId} reason=${err?.message || String(err)}`
+    );
+  }
+}
+
+function buildBrokerCtx(
+  subscriberId: string,
+  subscriberEmail: string
+): AngelBrokerSessionContext {
+  const isAdmin =
+    !subscriberEmail ||
+    subscriberEmail.toLowerCase() === 'admin' ||
+    subscriberId.toUpperCase() === 'ADMIN';
+  return isAdmin ? { role: 'ADMIN' } : { role: 'SUBSCRIBER', subscriberEmail };
+}
+
+/**
+ * Rehydrates all OPEN TradingView webhook SL/TSL positions from SQLite on server boot
+ * so protective stop-losses & trailing stop-losses survive container restarts and logouts.
+ */
+export function hydrateWebhookAtrTslWatcherOnBoot(): number {
+  let hydrated = 0;
+  try {
+    ensureTslTableSchema();
+    const db = getDb();
+    const cutoffMs = Date.now() - MAX_POSITION_WATCH_AGE_MS;
+    const rows = db
+      .prepare(`SELECT * FROM webhook_tsl_positions WHERE status = 'OPEN' ORDER BY registered_at_ms ASC`)
+      .all() as Array<Record<string, any>>;
+
+    for (const row of rows) {
+      const registeredAtMs = Number(row.registered_at_ms || 0);
+      if (registeredAtMs < cutoffMs) {
+        db.prepare(
+          `UPDATE webhook_tsl_positions SET status = 'CLOSED', closed_reason = 'EXPIRED_MAX_AGE', updated_at = ? WHERE trade_id = ?`
+        ).run(new Date().toISOString(), String(row.trade_id));
+        continue;
+      }
+
+      const rawEx = String(row.exchange || 'NFO').toUpperCase();
+      const exchange: WebhookSlExchange =
+        rawEx === 'MCX' ? 'MCX' : rawEx === 'BFO' ? 'BFO' : rawEx === 'NSE' ? 'NSE' : 'NFO';
+      const side: 'BUY' | 'SELL' = String(row.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+      const rawSrc = String(row.sl_source || 'atr').toLowerCase();
+      const slSource: WebhookSlSource =
+        rawSrc === 'payload' || rawSrc === 'default' ? rawSrc : 'atr';
+      const subscriberId = String(row.subscriber_id || 'ADMIN');
+      const subscriberEmail = String(row.subscriber_email || '');
+
+      const pos: TrackedWebhookAtrPosition = {
+        tradeId: String(row.trade_id),
+        subscriberId,
+        subscriberEmail,
+        clientCode: row.client_code ? String(row.client_code) : null,
+        exchange,
+        tradingsymbol: String(row.tradingsymbol),
+        symboltoken: String(row.symboltoken),
+        underlyingSymbol: String(row.underlying_symbol),
+        side,
+        quantity: Math.max(1, Number(row.quantity || 1)),
+        lots: Math.max(1, Number(row.lots || 1)),
+        lotSize: Math.max(1, Number(row.lot_size || 1)),
+        producttype:
+          String(row.producttype || 'INTRADAY').toUpperCase() === 'CARRYFORWARD'
+            ? 'CARRYFORWARD'
+            : 'INTRADAY',
+        executionMode:
+          String(row.execution_mode || 'BROKER_LIVE').toUpperCase() === 'PAPER_TRADING'
+            ? 'PAPER_TRADING'
+            : 'BROKER_LIVE',
+        entryOrderId: String(row.entry_order_id),
+        slOrderId: row.sl_order_id ? String(row.sl_order_id) : null,
+        entryPrice: Number(row.entry_price || 0),
+        initialSL: Number(row.initial_sl || row.sl_price || 0),
+        currentSL: Number(row.trailing_sl || row.sl_price || row.initial_sl || 0),
+        highestLTP: Number(row.highest_price || row.entry_price || 0),
+        lowestLTP: Number(row.lowest_price || row.entry_price || 0),
+        riskDistance: Math.max(0.05, Number(row.risk_distance || 0.05)),
+        atr: Number(row.atr || 0),
+        ema9: row.ema9 != null && Number.isFinite(Number(row.ema9)) ? Number(row.ema9) : null,
+        atrMultiplier: Number(row.atr_multiplier || 1.5),
+        slSource,
+        breakevenApplied: Number(row.breakeven_applied || 0) === 1,
+        partialExitApplied: Number(row.partial_exit_applied || 0) === 1,
+        partialExitOrderId: row.partial_exit_order_id ? String(row.partial_exit_order_id) : null,
+        tickSize: Math.max(0.01, Number(row.tick_size || 0.05)),
+        lastModifyAtMs: Number(row.last_modify_at_ms || 0),
+        registeredAtMs,
+        ctx: buildBrokerCtx(subscriberId, subscriberEmail),
+      };
+
+      trackedWebhookPositions.set(pos.tradeId, pos);
+      hydrated += 1;
+    }
+
+    if (hydrated > 0) {
+      ensureWatcherLoopRunning();
+      console.log(`[TSL_MONITOR][HYDRATED] openPositions=${hydrated} pollMs=${TSL_POLL_INTERVAL_MS}`);
+    }
+  } catch (err: any) {
+    console.error(`[TSL_MONITOR][HYDRATE_ERROR] reason=${err?.message || String(err)}`);
+  }
+  return hydrated;
+}
 
 export function roundToOptionTick(value: number, tick = 0.05): number {
   const safeTick = Number.isFinite(tick) && tick >= 0.01 ? tick : 0.05;
@@ -164,7 +430,7 @@ function formatIstAngelCandleDate(date: Date): string {
  */
 export async function fetchSymbolAtrAndEma9(
   params: {
-    exchange: 'NFO' | 'BFO' | 'MCX';
+    exchange: WebhookSlExchange;
     symboltoken: string;
     tradingsymbol: string;
   },
@@ -203,7 +469,7 @@ export async function fetchSymbolAtrAndEma9(
 
 export async function fetchSymbolAtr14(
   params: {
-    exchange: 'NFO' | 'BFO' | 'MCX';
+    exchange: WebhookSlExchange;
     symboltoken: string;
     tradingsymbol: string;
   },
@@ -229,6 +495,10 @@ function stopWatcherLoopIfIdle(): void {
 }
 
 export function unregisterWebhookAtrPosition(tradeId: string): void {
+  const existing = trackedWebhookPositions.get(tradeId);
+  if (existing) {
+    persistPositionToSqlite(existing, 'CLOSED', null, 'UNREGISTERED');
+  }
   trackedWebhookPositions.delete(tradeId);
   stopWatcherLoopIfIdle();
 }
@@ -239,6 +509,7 @@ export function getWebhookAtrSlWatcherStatus(): {
   positions: Array<{
     tradeId: string;
     symbol: string;
+    side: 'BUY' | 'SELL';
     entryOrderId: string;
     slOrderId: string | null;
     entryPrice: number;
@@ -247,6 +518,7 @@ export function getWebhookAtrSlWatcherStatus(): {
     initialSL: number;
     currentSL: number;
     highestLTP: number;
+    lowestLTP: number;
     breakevenApplied: boolean;
     partialExitApplied: boolean;
     atrSource: string;
@@ -258,6 +530,7 @@ export function getWebhookAtrSlWatcherStatus(): {
     positions: Array.from(trackedWebhookPositions.values()).map((p) => ({
       tradeId: p.tradeId,
       symbol: p.tradingsymbol,
+      side: p.side,
       entryOrderId: p.entryOrderId,
       slOrderId: p.slOrderId,
       entryPrice: p.entryPrice,
@@ -266,20 +539,139 @@ export function getWebhookAtrSlWatcherStatus(): {
       initialSL: p.initialSL,
       currentSL: p.currentSL,
       highestLTP: p.highestLTP,
+      lowestLTP: p.lowestLTP,
       breakevenApplied: p.breakevenApplied,
       partialExitApplied: p.partialExitApplied,
-      atrSource: p.atrSource,
+      atrSource: p.slSource,
     })),
   };
+}
+
+function getDefaultSlPctForSymbol(exchange: WebhookSlExchange, underlyingSymbol: string): number {
+  const sym = underlyingSymbol.toUpperCase();
+  if (exchange === 'NSE') return 1.5;
+  if (sym.includes('NATURALGAS')) return 12;
+  if (sym.includes('SENSEX')) return 15;
+  if (sym.includes('BANKNIFTY')) return 15;
+  if (sym.includes('NIFTY')) return 15;
+  return 15;
+}
+
+/**
+ * Triggers an immediate protective exit order when live LTP breaches `currentSL`,
+ * checking broker SL fill status via atomic exit lock to avoid duplicate orders.
+ */
+async function triggerBreachExit(
+  pos: TrackedWebhookAtrPosition,
+  liveLtp: number,
+  istDateStr: string
+): Promise<void> {
+  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+  const lockRes = await acquireExitLockAndCancelBrokerSl(
+    {
+      tradeId: pos.tradeId,
+      engine: 'TRADINGVIEW_WEBHOOK',
+      tradingsymbol: pos.tradingsymbol,
+      slOrderId: pos.slOrderId,
+      reason: `TSL_BREACH_LTP_${liveLtp.toFixed(2)}_SL_${pos.currentSL.toFixed(2)}`,
+      executionMode: pos.executionMode,
+    },
+    pos.ctx
+  );
+
+  if (lockRes.alreadyExecutedByBrokerSl) {
+    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+    console.log(
+      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitId}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'SL_HIT',
+      brokerSLStatus: 'SL_HIT',
+      exitOrderId: exitId,
+      exitPrice: lockRes.averagePrice || liveLtp,
+      exitReason: 'BROKER_SL_FILLED',
+    });
+    persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
+    const isWin =
+      pos.side === 'BUY'
+        ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+        : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+    const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+    adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+    trackedWebhookPositions.delete(pos.tradeId);
+    return;
+  }
+
+  if (!lockRes.acquired) {
+    return;
+  }
+
+  let exitOrderId: string | null = null;
+  let exitErr: string | null = null;
+  try {
+    const exitRes = await angelBrokerService.placeOrderLive(
+      {
+        symbol: pos.tradingsymbol,
+        symboltoken: pos.symboltoken,
+        side: exitSide,
+        quantity: pos.quantity,
+        lots: pos.lots,
+        exchange: pos.exchange,
+        variety: 'NORMAL',
+        producttype: pos.producttype,
+        duration: 'DAY',
+        ordertype: 'MARKET',
+        orderPurpose: 'SL_EXIT',
+        idempotencyKey: `TSL-EXIT-${pos.tradeId}`,
+      },
+      pos.ctx
+    );
+    if (exitRes.success && exitRes.orderId) {
+      exitOrderId = exitRes.orderId;
+    } else {
+      exitErr = exitRes.message || exitRes.errorCode || 'TSL exit rejected by broker';
+    }
+  } catch (err: any) {
+    exitErr = err?.message || String(err);
+  }
+
+  if (exitOrderId) {
+    console.log(
+      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitOrderId}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'SL_HIT',
+      brokerSLStatus: 'SL_HIT',
+      exitOrderId,
+      exitPrice: liveLtp,
+      exitReason: `TSL breach at LTP ${liveLtp.toFixed(2)} (SL ${pos.currentSL.toFixed(2)})`,
+    });
+    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TSL_BREACH_EXIT_PLACED');
+    const isWin =
+      pos.side === 'BUY'
+        ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+        : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+    const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+    adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+    trackedWebhookPositions.delete(pos.tradeId);
+  } else {
+    console.error(
+      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=FAILED reason=${exitErr || 'UNKNOWN'}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'OPEN',
+      lastSlError: exitErr || 'TSL breach exit failed; will retry on next poll',
+    });
+  }
 }
 
 /**
  * Periodic rate-limited trade management & trailing stop-loss loop driven directly
  * by unified `admin_config/trading_strategy` (`global_strategy`):
- * 1. Auto Breakeven at configured R:R (default 1:1 R:R).
- * 2. Partial Profit Exit (default 50% qty at 1:2 R:R), letting runner trail uncapped.
- * 3. Active upward-only Trailing SL using ATR(14) / 5m EMA 9.
- * 4. Feeds stop-out outcomes to anti-whipsaw tracker.
+ * 1. Immediate breach detection & protective exit order across NSE, NFO, BFO, MCX.
+ * 2. Auto Breakeven at configured R:R (default 1:1 R:R).
+ * 3. Partial Profit Exit (default 50% qty at 1:2 R:R), letting runner trail uncapped.
+ * 4. Strict upward-only (BUY) / downward-only (SELL) Trailing SL persisted to SQLite on every ratchet.
  */
 async function tickWebhookAtrTsl(): Promise<void> {
   if (watcherTickInFlight || trackedWebhookPositions.size === 0) return;
@@ -291,6 +683,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
 
     for (const [tradeId, pos] of Array.from(trackedWebhookPositions.entries())) {
       if (nowMs - pos.registeredAtMs > MAX_POSITION_WATCH_AGE_MS) {
+        persistPositionToSqlite(pos, 'CLOSED', null, 'EXPIRED_MAX_AGE');
         trackedWebhookPositions.delete(tradeId);
         continue;
       }
@@ -306,8 +699,25 @@ async function tickWebhookAtrTsl(): Promise<void> {
           continue;
         }
 
+        let extremaChanged = false;
         if (liveLtp > pos.highestLTP) {
           pos.highestLTP = Number(liveLtp.toFixed(2));
+          extremaChanged = true;
+        }
+        if (pos.lowestLTP <= 0 || liveLtp < pos.lowestLTP) {
+          pos.lowestLTP = Number(liveLtp.toFixed(2));
+          extremaChanged = true;
+        }
+        if (extremaChanged) {
+          persistPositionToSqlite(pos, 'OPEN');
+        }
+
+        // 0. IMMEDIATE SL / TSL BREACH CHECK (handles gaps, fast moves, or rejected/local SL)
+        const isBreached =
+          pos.side === 'BUY' ? liveLtp <= pos.currentSL : liveLtp >= pos.currentSL;
+        if (isBreached) {
+          await triggerBreachExit(pos, liveLtp, istDateStr);
+          continue;
         }
 
         // Refresh 5m ATR(14) & EMA(9) smoothly via 60s cache
@@ -323,16 +733,18 @@ async function tickWebhookAtrTsl(): Promise<void> {
         if (ind.atr && ind.atr > 0) pos.atr = ind.atr;
         if (ind.ema9 && ind.ema9 > 0) pos.ema9 = ind.ema9;
 
-        const maxSafeTrigger = roundToOptionTick(liveLtp - pos.tickSize, pos.tickSize);
-
         // 1. PARTIAL PROFIT EXIT (default: book 50% qty at 1:2 R:R; runner trails uncapped)
         const partialTriggerPrice =
-          pos.entryPrice + pos.riskDistance * globalCfg.partialExitTriggerRr;
+          pos.side === 'BUY'
+            ? pos.entryPrice + pos.riskDistance * globalCfg.partialExitTriggerRr
+            : pos.entryPrice - pos.riskDistance * globalCfg.partialExitTriggerRr;
+        const hitPartialTrigger =
+          pos.side === 'BUY' ? liveLtp >= partialTriggerPrice : liveLtp <= partialTriggerPrice;
         if (
           globalCfg.partialExitEnabled &&
           !pos.partialExitApplied &&
           pos.lots >= 2 &&
-          liveLtp >= partialTriggerPrice
+          hitPartialTrigger
         ) {
           const exitLots = Math.max(
             1,
@@ -344,7 +756,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
               {
                 symbol: pos.tradingsymbol,
                 symboltoken: pos.symboltoken,
-                side: 'SELL',
+                side: pos.side === 'BUY' ? 'SELL' : 'BUY',
                 quantity: exitQty,
                 lots: exitLots,
                 exchange: pos.exchange,
@@ -361,6 +773,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
               pos.partialExitOrderId = partialRes.orderId;
               pos.lots = Math.max(1, pos.lots - exitLots);
               pos.quantity = Math.max(pos.lotSize, pos.quantity - exitQty);
+              persistPositionToSqlite(pos, 'OPEN');
               adminTradingStrategyStore.recordTradeOutcome(istDateStr, 'WIN');
               console.log(
                 `[WEBHOOK_PARTIAL_EXIT][BOOKED] symbol=${pos.tradingsymbol} exitLots=${exitLots} exitQty=${exitQty} runnerQty=${pos.quantity} ltp=${liveLtp.toFixed(2)} orderId=${partialRes.orderId} rr=1:${globalCfg.partialExitTriggerRr}`
@@ -369,52 +782,78 @@ async function tickWebhookAtrTsl(): Promise<void> {
           }
         }
 
-        // 2. COMPUTE UPWARD-ONLY CANDIDATE SL (Breakeven + ATR / 5m EMA 9)
+        // 2. COMPUTE MONOTONIC CANDIDATE SL (Upward-only for BUY, Downward-only for SELL)
         let candidateSL = pos.currentSL;
-        let triggerTag = 'TSL';
+        let isStrictlyBetter = false;
 
-        // 2a. Auto Breakeven at configured R:R (default 1:1 R:R)
-        const beTriggerPrice = pos.entryPrice + pos.riskDistance * globalCfg.breakevenTriggerRr;
-        if (
-          globalCfg.autoBreakevenEnabled &&
-          !pos.breakevenApplied &&
-          pos.highestLTP >= beTriggerPrice
-        ) {
-          const beFloor = roundToOptionTick(pos.entryPrice + pos.tickSize, pos.tickSize);
-          if (beFloor > candidateSL && beFloor < maxSafeTrigger) {
-            candidateSL = beFloor;
-            triggerTag = `BREAKEVEN_1:${globalCfg.breakevenTriggerRr}`;
+        if (pos.side === 'BUY') {
+          const maxSafeTrigger = roundToOptionTick(liveLtp - pos.tickSize, pos.tickSize);
+          const beTriggerPrice = pos.entryPrice + pos.riskDistance * globalCfg.breakevenTriggerRr;
+          if (
+            globalCfg.autoBreakevenEnabled &&
+            !pos.breakevenApplied &&
+            pos.highestLTP >= beTriggerPrice
+          ) {
+            const beFloor = roundToOptionTick(pos.entryPrice + pos.tickSize, pos.tickSize);
+            if (beFloor > candidateSL && beFloor < maxSafeTrigger) {
+              candidateSL = beFloor;
+            }
           }
+
+          const atrTrail = roundToOptionTick(
+            pos.highestLTP - globalCfg.trailingAtrMultiplier * activeAtr,
+            pos.tickSize
+          );
+          const ema9Trail =
+            pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
+          let modeTrail = atrTrail;
+          if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
+            modeTrail = ema9Trail;
+          } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
+            modeTrail = Math.max(atrTrail, ema9Trail);
+          }
+
+          if (modeTrail > candidateSL && modeTrail < maxSafeTrigger) {
+            candidateSL = modeTrail;
+          }
+          isStrictlyBetter = candidateSL > pos.currentSL + 0.009 && candidateSL < maxSafeTrigger;
+        } else {
+          const minSafeTrigger = roundToOptionTick(liveLtp + pos.tickSize, pos.tickSize);
+          const beTriggerPrice = pos.entryPrice - pos.riskDistance * globalCfg.breakevenTriggerRr;
+          if (
+            globalCfg.autoBreakevenEnabled &&
+            !pos.breakevenApplied &&
+            pos.lowestLTP <= beTriggerPrice
+          ) {
+            const beCeil = roundToOptionTick(
+              Math.max(pos.tickSize, pos.entryPrice - pos.tickSize),
+              pos.tickSize
+            );
+            if (beCeil < candidateSL && beCeil > minSafeTrigger) {
+              candidateSL = beCeil;
+            }
+          }
+
+          const atrTrail = roundToOptionTick(
+            pos.lowestLTP + globalCfg.trailingAtrMultiplier * activeAtr,
+            pos.tickSize
+          );
+          const ema9Trail =
+            pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
+          let modeTrail = atrTrail;
+          if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
+            modeTrail = ema9Trail;
+          } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
+            modeTrail = Math.min(atrTrail, ema9Trail);
+          }
+
+          if (modeTrail < candidateSL && modeTrail > minSafeTrigger) {
+            candidateSL = modeTrail;
+          }
+          isStrictlyBetter = candidateSL < pos.currentSL - 0.009 && candidateSL > minSafeTrigger;
         }
 
-        // 2b. Runner Trailing SL (ATR / 5m EMA 9 / ATR_OR_EMA9)
-        const atrTrail = roundToOptionTick(
-          pos.highestLTP - globalCfg.trailingAtrMultiplier * activeAtr,
-          pos.tickSize
-        );
-        const ema9Trail =
-          pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
-
-        let modeTrail = atrTrail;
-        if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
-          modeTrail = ema9Trail;
-        } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
-          modeTrail = Math.max(atrTrail, ema9Trail);
-        }
-
-        if (modeTrail > candidateSL) {
-          candidateSL = modeTrail;
-          triggerTag =
-            globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail && ema9Trail >= atrTrail
-              ? 'TSL_EMA9'
-              : `TSL_${globalCfg.trailingSlMode}`;
-        }
-
-        // Strictly upward-only and never push trigger >= current LTP
-        if (candidateSL <= pos.currentSL + 0.009) {
-          continue;
-        }
-        if (candidateSL >= maxSafeTrigger) {
+        if (!isStrictlyBetter) {
           continue;
         }
         if (nowMs - pos.lastModifyAtMs < TSL_MODIFY_COOLDOWN_MS) {
@@ -424,62 +863,81 @@ async function tickWebhookAtrTsl(): Promise<void> {
         const oldSL = pos.currentSL;
         pos.lastModifyAtMs = nowMs;
 
-        const trailRes = await trailBrokerSlUpwardOnly(
-          {
-            tradeId: pos.tradeId,
-            engine: 'TRADINGVIEW_WEBHOOK',
-            subscriberId: pos.subscriberId,
-            subscriberEmail: pos.subscriberEmail,
-            clientCode: pos.clientCode,
-            exchange: pos.exchange,
-            tradingsymbol: pos.tradingsymbol,
-            symboltoken: pos.symboltoken,
-            side: 'BUY',
-            quantity: pos.quantity,
-            lots: pos.lots,
-            producttype: pos.producttype,
-            executionMode: pos.executionMode,
-            existingOrderId: pos.slOrderId,
-            currentActiveSL: oldSL,
-            newSL: candidateSL,
-            // Uncapped runner: intentionally no fixed upper target exit
-            targetPrice: 0,
-            entryPrice: pos.entryPrice,
-          },
-          pos.ctx
-        );
-
-        if (trailRes.alreadyExecutedOnBroker) {
-          const outcome: 'WIN' | 'SL' | 'BREAKEVEN' =
-            pos.currentSL > pos.entryPrice + pos.tickSize * 2
-              ? 'WIN'
-              : pos.currentSL >= pos.entryPrice - pos.tickSize
-              ? 'BREAKEVEN'
-              : 'SL';
-          adminTradingStrategyStore.recordTradeOutcome(istDateStr, outcome);
-          trackedWebhookPositions.delete(tradeId);
-          continue;
-        }
-
-        if (trailRes.applied && trailRes.activeSL > oldSL + 0.009) {
-          pos.currentSL = trailRes.activeSL;
-          if (pos.currentSL >= pos.entryPrice) {
-            pos.breakevenApplied = true;
-          }
-          if (trailRes.slOrderId) {
-            pos.slOrderId = trailRes.slOrderId;
-          }
-          console.log(
-            `[WEBHOOK_ATR_TSL][MOVED] reason=${triggerTag} symbol=${pos.tradingsymbol} orderId=${pos.slOrderId || pos.entryOrderId} oldSL=${oldSL.toFixed(2)} newSL=${pos.currentSL.toFixed(2)} highestLTP=${pos.highestLTP.toFixed(2)} atr=${pos.atr.toFixed(2)} ema9=${pos.ema9 ? pos.ema9.toFixed(2) : 'N/A'}`
+        // Modify live broker SL order if we hold a broker slOrderId; otherwise ratchet tracked local SL
+        if (pos.slOrderId && pos.executionMode === 'BROKER_LIVE') {
+          const trailRes = await trailBrokerSlUpwardOnly(
+            {
+              tradeId: pos.tradeId,
+              engine: 'TRADINGVIEW_WEBHOOK',
+              subscriberId: pos.subscriberId,
+              subscriberEmail: pos.subscriberEmail,
+              clientCode: pos.clientCode,
+              exchange: pos.exchange === 'NSE' ? 'NFO' : pos.exchange,
+              tradingsymbol: pos.tradingsymbol,
+              symboltoken: pos.symboltoken,
+              side: pos.side,
+              quantity: pos.quantity,
+              lots: pos.lots,
+              producttype: pos.producttype,
+              executionMode: pos.executionMode,
+              existingOrderId: pos.slOrderId,
+              currentActiveSL: oldSL,
+              newSL: candidateSL,
+              targetPrice: 0,
+              entryPrice: pos.entryPrice,
+            },
+            pos.ctx
           );
+
+          if (trailRes.alreadyExecutedOnBroker) {
+            console.log(
+              `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${trailRes.slOrderId || pos.slOrderId}`
+            );
+            persistPositionToSqlite(pos, 'CLOSED', trailRes.slOrderId || pos.slOrderId, 'BROKER_SL_FILLED');
+            const isWin =
+              pos.side === 'BUY'
+                ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+                : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+            const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+            adminTradingStrategyStore.recordTradeOutcome(
+              istDateStr,
+              isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
+            );
+            trackedWebhookPositions.delete(tradeId);
+            continue;
+          }
+
+          if (trailRes.applied) {
+            pos.currentSL = trailRes.activeSL;
+            if (trailRes.slOrderId) {
+              pos.slOrderId = trailRes.slOrderId;
+            }
+          } else {
+            // Keep monotonic tracked local SL so breach protection still fires immediately on reversal
+            pos.currentSL = candidateSL;
+          }
+        } else {
+          pos.currentSL = candidateSL;
         }
+
+        if (
+          (pos.side === 'BUY' && pos.currentSL >= pos.entryPrice) ||
+          (pos.side === 'SELL' && pos.currentSL <= pos.entryPrice)
+        ) {
+          pos.breakevenApplied = true;
+        }
+
+        persistPositionToSqlite(pos, 'OPEN');
+        console.log(
+          `[TSL_MONITOR][RATCHET] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)}`
+        );
       } catch (err: any) {
         console.warn(
-          `[WEBHOOK_ATR_TSL][TICK_WARN] symbol=${pos.tradingsymbol} orderId=${pos.entryOrderId} reason=${err?.message || String(err)}`
+          `[TSL_MONITOR][TICK_WARN] symbol=${pos.tradingsymbol} orderId=${pos.entryOrderId} reason=${err?.message || String(err)}`
         );
       }
 
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
     }
   } finally {
     watcherTickInFlight = false;
@@ -488,14 +946,18 @@ async function tickWebhookAtrTsl(): Promise<void> {
 }
 
 /**
- * Async post-entry registration for executed TradingView webhook BUY_CE / BUY_PE orders.
- * Uses unified `admin_config/trading_strategy` (`global_strategy`) settings across all engines.
+ * Post-entry protective SL placement & TSL registration for executed TradingView webhook orders.
+ * Called awaited (NOT fire-and-forget setImmediate) so Cloud Run never throttles CPU before SL is placed.
+ * Priority: payload `sl`/`stopLoss` -> 5m ATR(14) -> configured default percentage.
+ * Persists initial SL and every subsequent TSL ratchet to SQLite `webhook_tsl_positions`.
  */
 export async function attachWebhookAtrSlAndRegisterTsl(
   params: AttachWebhookAtrSlParams,
   ctx?: AngelBrokerSessionContext
-): Promise<void> {
+): Promise<AttachWebhookAtrSlResult> {
   const tickSize = params.tickSize && params.tickSize >= 0.01 ? params.tickSize : 0.05;
+  const side: 'BUY' | 'SELL' = params.side === 'SELL' ? 'SELL' : 'BUY';
+
   try {
     const fillInfo = await angelBrokerService.getOrderFillAvgPriceWithRetry(
       params.entryOrderId,
@@ -510,13 +972,22 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     );
 
     if (fillInfo.status === 'REJECTED' || fillInfo.status === 'CANCELLED') {
+      const reason = `Entry order status is ${fillInfo.status}`;
       console.warn(
-        `[WEBHOOK_ATR_SL][FAILED] symbol=${params.tradingsymbol} orderId=${params.entryOrderId} reason=Entry order status is ${fillInfo.status}`
+        `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify(fillInfo)}`
       );
-      return;
+      return {
+        attached: false,
+        protected: false,
+        slOrderId: null,
+        entryPrice: 0,
+        initialSl: null,
+        source: null,
+        reason,
+      };
     }
 
-    const entryPrice =
+    let entryPrice =
       fillInfo.avgPrice > 0
         ? fillInfo.avgPrice
         : params.fallbackEntryPrice > 0
@@ -524,10 +995,28 @@ export async function attachWebhookAtrSlAndRegisterTsl(
         : 0;
 
     if (entryPrice <= 0) {
+      const liveFallbackLtp = await angelBrokerService
+        .fetchLiveLtp(params.exchange, params.tradingsymbol, params.symboltoken, ctx)
+        .catch(() => null);
+      if (liveFallbackLtp && liveFallbackLtp > 0) {
+        entryPrice = Number(liveFallbackLtp.toFixed(2));
+      }
+    }
+
+    if (entryPrice <= 0) {
+      const reason = 'Unable to determine executed entry price (avgPrice/LTP unavailable)';
       console.error(
-        `[WEBHOOK_ATR_SL][FAILED] symbol=${params.tradingsymbol} orderId=${params.entryOrderId} reason=Unable to determine executed entry price (avgPrice/LTP unavailable)`
+        `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify(fillInfo)}`
       );
-      return;
+      return {
+        attached: false,
+        protected: false,
+        slOrderId: null,
+        entryPrice: 0,
+        initialSl: null,
+        source: null,
+        reason,
+      };
     }
 
     const filledQuantity =
@@ -538,7 +1027,7 @@ export async function attachWebhookAtrSlAndRegisterTsl(
     // Unified global strategy parameters (initial SL ATR multiplier, trailing mode, etc.)
     const globalCfg = adminTradingStrategyStore.getGlobalStrategy();
     const atrMultiplier = globalCfg.initialSlAtrMultiplier || 1.5;
-    const defaultSlPct = 15;
+    const defaultSlPct = getDefaultSlPctForSymbol(params.exchange, params.underlyingSymbol);
 
     const ind = await fetchSymbolAtrAndEma9(
       {
@@ -549,24 +1038,49 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       ctx
     );
 
-    let atrSource: 'ATR_14_5M' | 'FALLBACK_SL_PCT' = 'ATR_14_5M';
+    let slSource: WebhookSlSource;
     let effectiveAtr: number;
     let initialSL: number;
 
-    if (ind.atr && ind.atr > 0) {
+    const payloadSlNum =
+      typeof params.payloadStopLoss === 'number' &&
+      Number.isFinite(params.payloadStopLoss) &&
+      params.payloadStopLoss > 0
+        ? roundToOptionTick(params.payloadStopLoss, tickSize)
+        : null;
+    const payloadSlValidSide =
+      payloadSlNum !== null &&
+      (side === 'BUY' ? payloadSlNum < entryPrice : payloadSlNum > entryPrice);
+
+    if (payloadSlValidSide && payloadSlNum !== null) {
+      slSource = 'payload';
+      initialSL = payloadSlNum;
+      const dist = Math.max(tickSize, Math.abs(entryPrice - initialSL));
+      effectiveAtr = ind.atr && ind.atr > 0 ? ind.atr : Number((dist / atrMultiplier).toFixed(4));
+    } else if (ind.atr && ind.atr > 0) {
+      slSource = 'atr';
       effectiveAtr = ind.atr;
-      initialSL = roundToOptionTick(entryPrice - atrMultiplier * effectiveAtr, tickSize);
+      initialSL =
+        side === 'BUY'
+          ? roundToOptionTick(entryPrice - atrMultiplier * effectiveAtr, tickSize)
+          : roundToOptionTick(entryPrice + atrMultiplier * effectiveAtr, tickSize);
     } else {
-      atrSource = 'FALLBACK_SL_PCT';
+      slSource = 'default';
       const fallbackDist = Math.max(tickSize, entryPrice * (defaultSlPct / 100));
       effectiveAtr = Number((fallbackDist / atrMultiplier).toFixed(4));
-      initialSL = roundToOptionTick(entryPrice - fallbackDist, tickSize);
+      initialSL =
+        side === 'BUY'
+          ? roundToOptionTick(entryPrice - fallbackDist, tickSize)
+          : roundToOptionTick(entryPrice + fallbackDist, tickSize);
     }
 
-    if (initialSL >= entryPrice) {
+    if (side === 'BUY' && initialSL >= entryPrice) {
       initialSL = roundToOptionTick(Math.max(tickSize, entryPrice - tickSize), tickSize);
+    } else if (side === 'SELL' && initialSL <= entryPrice) {
+      initialSL = roundToOptionTick(entryPrice + tickSize, tickSize);
     }
-    const riskDistance = Math.max(tickSize, Number((entryPrice - initialSL).toFixed(2)));
+
+    const riskDistance = Math.max(tickSize, Number(Math.abs(entryPrice - initialSL).toFixed(2)));
     const producttype: 'INTRADAY' | 'CARRYFORWARD' =
       params.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY';
 
@@ -577,10 +1091,10 @@ export async function attachWebhookAtrSlAndRegisterTsl(
         subscriberId: params.subscriberId,
         subscriberEmail: params.subscriberEmail,
         clientCode: params.clientCode,
-        exchange: params.exchange,
+        exchange: params.exchange === 'NSE' ? 'NFO' : params.exchange,
         tradingsymbol: params.tradingsymbol,
         symboltoken: params.symboltoken,
-        side: 'BUY',
+        side,
         quantity: filledQuantity,
         lots: safeLots,
         producttype,
@@ -588,31 +1102,14 @@ export async function attachWebhookAtrSlAndRegisterTsl(
         entryOrderId: params.entryOrderId,
         entryPrice,
         initialStopLoss: initialSL,
-        // Uncapped runner: no fixed upper target exit
         targetPrice: 0,
         entryFillAlreadyVerified: fillInfo.status === 'COMPLETE',
       },
       ctx
     );
 
-    if (!slGuardRes.protected || slGuardRes.emergencyExitTriggered) {
-      const reason =
-        slGuardRes.errorMessage ||
-        (slGuardRes.emergencyExitTriggered
-          ? `Fail-closed emergency exit triggered (${slGuardRes.emergencyExitOrderId || 'FAILED'})`
-          : `Broker SL status ${slGuardRes.brokerSLStatus}`);
-      console.error(
-        `[WEBHOOK_ATR_SL][FAILED] symbol=${params.tradingsymbol} orderId=${params.entryOrderId} reason=${reason}`
-      );
-      return;
-    }
-
     const activeSL = slGuardRes.activeSL || initialSL;
-    console.log(
-      `[WEBHOOK_ATR_SL][ATTACHED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} atr=${effectiveAtr.toFixed(2)} ema9=${ind.ema9 ? ind.ema9.toFixed(2) : 'N/A'} initialSL=${activeSL.toFixed(2)} orderId=${params.entryOrderId} slOrderId=${slGuardRes.slOrderId || 'LOCAL'} source=${atrSource} mult=${atrMultiplier} tslMode=${globalCfg.trailingSlMode} partialExit=${globalCfg.partialExitEnabled ? `${globalCfg.partialExitPct}%@1:${globalCfg.partialExitTriggerRr}` : 'OFF'}`
-    );
-
-    trackedWebhookPositions.set(params.tradeId, {
+    const basePos: TrackedWebhookAtrPosition = {
       tradeId: params.tradeId,
       subscriberId: params.subscriberId,
       subscriberEmail: params.subscriberEmail,
@@ -621,22 +1118,24 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       tradingsymbol: params.tradingsymbol,
       symboltoken: params.symboltoken,
       underlyingSymbol: params.underlyingSymbol,
+      side,
       quantity: filledQuantity,
       lots: safeLots,
       lotSize,
       producttype,
       executionMode: params.executionMode,
       entryOrderId: params.entryOrderId,
-      slOrderId: slGuardRes.slOrderId,
+      slOrderId: slGuardRes.slOrderId || null,
       entryPrice,
       riskDistance,
       atr: effectiveAtr,
       ema9: ind.ema9,
       atrMultiplier,
-      atrSource,
+      slSource,
       initialSL: activeSL,
       currentSL: activeSL,
       highestLTP: entryPrice,
+      lowestLTP: entryPrice,
       breakevenApplied: false,
       partialExitApplied: false,
       partialExitOrderId: null,
@@ -644,11 +1143,92 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       lastModifyAtMs: Date.now(),
       registeredAtMs: Date.now(),
       ctx,
-    });
-    ensureWatcherLoopRunning();
-  } catch (err: any) {
-    console.error(
-      `[WEBHOOK_ATR_SL][FAILED] symbol=${params.tradingsymbol} orderId=${params.entryOrderId} reason=${err?.message || String(err)}`
+    };
+
+    if (!slGuardRes.protected || slGuardRes.emergencyExitTriggered) {
+      const reason =
+        slGuardRes.errorMessage ||
+        (slGuardRes.emergencyExitTriggered
+          ? `Fail-closed emergency exit triggered (${slGuardRes.emergencyExitOrderId || 'FAILED'})`
+          : `Broker SL status ${slGuardRes.brokerSLStatus}`);
+      console.error(
+        `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify({
+          protected: slGuardRes.protected,
+          brokerSLStatus: slGuardRes.brokerSLStatus,
+          retryCount: slGuardRes.retryCount,
+          emergencyExitTriggered: slGuardRes.emergencyExitTriggered,
+          emergencyExitOrderId: slGuardRes.emergencyExitOrderId,
+          errorMessage: slGuardRes.errorMessage,
+        })}`
+      );
+
+      if (slGuardRes.emergencyExitTriggered && slGuardRes.emergencyExitSucceeded) {
+        persistPositionToSqlite(
+          basePos,
+          'CLOSED',
+          slGuardRes.emergencyExitOrderId || null,
+          'FAIL_CLOSED_EMERGENCY_EXIT'
+        );
+        return {
+          attached: false,
+          protected: false,
+          slOrderId: null,
+          entryPrice,
+          initialSl: activeSL,
+          source: slSource,
+          reason,
+        };
+      }
+
+      // Position is still open on broker without a resting SL order -> keep local SQLite tracker
+      // active so the TSL monitor watches live LTP and fires an immediate exit on breach.
+      basePos.slOrderId = null;
+      trackedWebhookPositions.set(params.tradeId, basePos);
+      persistPositionToSqlite(basePos, 'OPEN');
+      ensureWatcherLoopRunning();
+      return {
+        attached: true,
+        protected: false,
+        slOrderId: null,
+        entryPrice,
+        initialSl: activeSL,
+        source: slSource,
+        reason,
+      };
+    }
+
+    console.log(
+      `[TV_WEBHOOK][SL_PLACED] symbol=${params.tradingsymbol} entryPrice=${entryPrice.toFixed(2)} slPrice=${activeSL.toFixed(2)} slOrderId=${slGuardRes.slOrderId || 'LOCAL'} source=${slSource}`
     );
+
+    trackedWebhookPositions.set(params.tradeId, basePos);
+    persistPositionToSqlite(basePos, 'OPEN');
+    ensureWatcherLoopRunning();
+
+    return {
+      attached: true,
+      protected: true,
+      slOrderId: slGuardRes.slOrderId || null,
+      entryPrice,
+      initialSl: activeSL,
+      source: slSource,
+    };
+  } catch (err: any) {
+    const reason = err?.message || String(err);
+    console.error(
+      `[TV_WEBHOOK][SL_FAILED] symbol=${params.tradingsymbol} reason=${reason} brokerResponse=${JSON.stringify({
+        error: reason,
+        code: err?.code || null,
+      })}`
+    );
+    return {
+      attached: false,
+      protected: false,
+      slOrderId: null,
+      entryPrice: 0,
+      initialSl: null,
+      source: null,
+      reason,
+    };
   }
 }

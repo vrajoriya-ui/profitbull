@@ -35,6 +35,7 @@ import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts
 import { precisionTradingEngine } from './server/precisionTradingEngine.ts';
 import { nifty50SectorOptionsEngine } from './server/nifty50SectorOptionsEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
+import { hydrateWebhookAtrTslWatcherOnBoot } from './server/webhookAtrSlWatcher.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
 import { drawdownTradeSettingsService } from './server/drawdownTradeSettingsService.ts';
 import { systemTradingConfigService } from './server/systemTradingConfigService.ts';
@@ -8903,6 +8904,7 @@ async function startServer() {
     highVolumeOptionsEngine.startBackgroundScheduler();
     precisionTradingEngine.startBackgroundScheduler();
     autonomousTradingDaemon.start();
+    hydrateWebhookAtrTslWatcherOnBoot();
     startWeeklyLossAnalysisScheduler();
 
     // Hydrate persistent server-side SmartAPI sessions (Admin + Subscribers) & start 10-min watchdog
