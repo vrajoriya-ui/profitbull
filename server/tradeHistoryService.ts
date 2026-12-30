@@ -1,6 +1,13 @@
 import crypto from 'crypto';
 import { getDb } from './db';
 import { calculateFOCharges, isMcxCommoditySymbol } from '../src/utils/optionUtils';
+import {
+  getIstDayBoundsMs,
+  isClosedTradeStatus,
+  readClosedTradesFromFirestore,
+  toSubscriberTradeRecord,
+  writeClosedTradeToFirestore,
+} from './tradeHistoryFirestoreStore';
 import type {
   AlgoTradeOrder,
   DailyPerformanceRecord,
@@ -1495,7 +1502,32 @@ class TradeHistoryService {
        WHERE id = ?`
     ).run(exitPrice, pnl, pnlPercent, nextTime, nextStatus, nowIso, existing.id);
 
-    return this.getTradeById(existing.id)!;
+    const closed = this.getTradeById(existing.id)!;
+    const closedMeta = (closed.metadata || {}) as Record<string, any>;
+    void writeClosedTradeToFirestore({
+      tradeId: closed.id,
+      subscriberId: closed.subscriberId,
+      accountId: closed.subscriberId,
+      subscriberName: closed.subscriberName,
+      subscriberEmail: closed.subscriberEmail,
+      symbol: closed.optionSymbol || closed.symbol,
+      exchange: typeof closedMeta.exchange === 'string' ? closedMeta.exchange : null,
+      engine: typeof closedMeta.engine === 'string' ? closedMeta.engine : 'SUBSCRIBER_TRADE',
+      strategy: typeof closedMeta.strategy === 'string' ? closedMeta.strategy : 'SUBSCRIBER_TRADE',
+      side: closed.tradeType,
+      quantity: closed.quantity,
+      lots: Number(closedMeta.numberOfLots || 1),
+      entryPrice: closed.entryPrice,
+      exitPrice,
+      realizedPnl: pnl,
+      exitReason: typeof closedMeta.exitReason === 'string' ? closedMeta.exitReason : nextStatus,
+      entryOrderId: closed.brokerOrderId,
+      executionMode: closed.executionMode,
+      originalStatus: nextStatus,
+      openedAt: closed.createdAt,
+      closedAt: nowIso,
+    });
+    return closed;
   }
 
   public squareOffAllForSubscriber(
@@ -1532,6 +1564,30 @@ class TradeHistoryService {
         ? r.trade_time
         : `${r.trade_time} → ${exitTime}`;
       upd.run(exitPrice, pnl, pnlPercent, nextTime, nowIso, r.id);
+      const rMeta = parseJsonSafe(r.metadata_json) || {};
+      void writeClosedTradeToFirestore({
+        tradeId: String(r.id),
+        subscriberId: String(r.subscriber_id || subscriberId),
+        accountId: String(r.subscriber_id || subscriberId),
+        subscriberName: String(r.subscriber_name || subscriberId),
+        subscriberEmail: String(r.subscriber_email || ''),
+        symbol: String(r.option_symbol || r.symbol || 'UNKNOWN'),
+        exchange: typeof rMeta.exchange === 'string' ? rMeta.exchange : null,
+        engine: typeof rMeta.engine === 'string' ? rMeta.engine : 'SQUARE_OFF',
+        strategy: typeof rMeta.strategy === 'string' ? rMeta.strategy : 'SQUARE_OFF',
+        side: String(r.trade_type || 'BUY'),
+        quantity,
+        lots: Number(rMeta.numberOfLots || 1),
+        entryPrice,
+        exitPrice,
+        realizedPnl: pnl,
+        exitReason: 'HARD_SQUAREOFF',
+        entryOrderId: r.broker_order_id ? String(r.broker_order_id) : null,
+        executionMode: String(r.execution_mode || 'BROKER_LIVE'),
+        originalStatus: 'SQUARED_OFF',
+        openedAt: r.created_at || nowIso,
+        closedAt: nowIso,
+      });
     }
 
     return openRows.length;
@@ -1622,6 +1678,30 @@ class TradeHistoryService {
           nowIso,
           nowIso
         );
+      }
+
+      if (!isOpenList && isClosedTradeStatus(o.status)) {
+        void writeClosedTradeToFirestore({
+          tradeId: o.id,
+          subscriberId: adminUser.id,
+          accountId: adminUser.id,
+          subscriberName: adminUser.full_name || 'Administrator',
+          subscriberEmail: adminUser.email,
+          symbol: o.optionSymbol || o.symbol,
+          engine: 'ALGO_ENGINE',
+          strategy: 'ALGO_ENGINE',
+          side: o.side,
+          quantity: o.quantity,
+          entryPrice: Number((o.entryPrice || 0).toFixed(2)),
+          exitPrice: Number((exitVal ?? o.entryPrice ?? 0).toFixed(2)),
+          realizedPnl: Number((o.pnl || 0).toFixed(2)),
+          exitReason: o.orderBookStatus || o.status,
+          entryOrderId: o.brokerOrderId || null,
+          executionMode: o.executionMode,
+          originalStatus: o.status,
+          openedAt: o.entryTime || nowIso,
+          closedAt: nowIso,
+        });
       }
     }
   }
@@ -1731,6 +1811,147 @@ class TradeHistoryService {
       summary,
       subscribers: Array.from(subMap.values()),
       symbols: symbolRows.map((r) => String(r.symbol || '')).filter(Boolean),
+    };
+  }
+
+  public async getSubscriberTradesAsync(params: {
+    session: SubscriptionSessionResponse;
+    requestedSubscriberId?: string;
+    symbol?: string;
+    tradeType?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    pnlFilter?: string;
+  }): Promise<{ trades: SubscriberTradeRecord[]; summary: TradingHistorySummary }> {
+    // Run existing strict access checks + local SQLite query first
+    const localRes = this.getSubscriberTrades(params);
+    const effectiveSubscriberId =
+      params.session.role === 'ADMIN' && params.requestedSubscriberId
+        ? params.requestedSubscriberId
+        : params.session.subscriberId || '';
+    if (!effectiveSubscriberId) return localRes;
+
+    const startMs =
+      params.dateFrom && params.dateFrom.trim()
+        ? getIstDayBoundsMs(params.dateFrom.trim()).startMs
+        : undefined;
+    const endMs =
+      params.dateTo && params.dateTo.trim()
+        ? getIstDayBoundsMs(params.dateTo.trim()).endMs
+        : undefined;
+
+    const fsRes = await readClosedTradesFromFirestore({
+      subscriberId: effectiveSubscriberId,
+      startMs,
+      endMs,
+      limit: 500,
+      includeLegacyActiveTrades: true,
+    });
+
+    const merged = new Map<string, SubscriberTradeRecord>();
+    for (const t of localRes.trades) {
+      merged.set(t.id, t);
+    }
+
+    const symFilter = params.symbol?.trim().toUpperCase();
+    for (const doc of fsRes.trades) {
+      if (symFilter && symFilter !== 'ALL' && doc.symbol.toUpperCase() !== symFilter) continue;
+      if (params.tradeType === 'BUY' || params.tradeType === 'SELL') {
+        if (doc.side !== params.tradeType) continue;
+      }
+      if (params.pnlFilter === 'PROFIT' && doc.realizedPnl <= 0) continue;
+      if (params.pnlFilter === 'LOSS' && doc.realizedPnl >= 0) continue;
+      if (params.pnlFilter === 'BREAKEVEN' && doc.realizedPnl !== 0) continue;
+      merged.set(doc.tradeId, toSubscriberTradeRecord(doc));
+    }
+
+    const trades = Array.from(merged.values()).sort((a, b) => {
+      const bt = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      const at = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      return bt - at;
+    });
+    return {
+      trades,
+      summary: this.computeSummary(trades),
+    };
+  }
+
+  public async listAdminAllTradesAsync(
+    filters: AdminTradeHistoryFilter = {}
+  ): Promise<AdminTradeHistoryResponse> {
+    const localRes = this.listAdminAllTrades(filters);
+    const startMs =
+      filters.dateFrom && filters.dateFrom.trim()
+        ? getIstDayBoundsMs(filters.dateFrom.trim()).startMs
+        : undefined;
+    const endMs =
+      filters.dateTo && filters.dateTo.trim()
+        ? getIstDayBoundsMs(filters.dateTo.trim()).endMs
+        : undefined;
+
+    const fsRes = await readClosedTradesFromFirestore({
+      subscriberId:
+        filters.subscriberId && filters.subscriberId !== 'ALL'
+          ? filters.subscriberId.trim()
+          : undefined,
+      startMs,
+      endMs,
+      limit: 500,
+      includeLegacyActiveTrades: true,
+    });
+
+    const merged = new Map<string, SubscriberTradeRecord>();
+    for (const t of localRes.trades) {
+      merged.set(t.id, t);
+    }
+
+    const searchQ = filters.search?.trim().toLowerCase() || '';
+    const symQ =
+      filters.symbol && filters.symbol.trim().toUpperCase() !== 'ALL'
+        ? filters.symbol.trim().toUpperCase()
+        : '';
+
+    const subMap = new Map<string, AdminTradeHistorySubscriberOption>();
+    for (const s of localRes.subscribers) {
+      if (s.subscriberId) subMap.set(s.subscriberId, s);
+    }
+    const symSet = new Set<string>(localRes.symbols);
+
+    for (const doc of fsRes.trades) {
+      if (doc.symbol) symSet.add(doc.symbol);
+      if (doc.subscriberId && !subMap.has(doc.subscriberId)) {
+        subMap.set(doc.subscriberId, {
+          subscriberId: doc.subscriberId,
+          subscriberName: doc.subscriberName || doc.subscriberId,
+          mobileNumber: null,
+        });
+      }
+      if (symQ && !doc.symbol.toUpperCase().includes(symQ)) continue;
+      if (filters.tradeType === 'BUY' || filters.tradeType === 'SELL') {
+        if (doc.side !== filters.tradeType) continue;
+      }
+      if (filters.pnlFilter === 'PROFIT' && doc.realizedPnl <= 0) continue;
+      if (filters.pnlFilter === 'LOSS' && doc.realizedPnl >= 0) continue;
+      if (filters.pnlFilter === 'BREAKEVEN' && doc.realizedPnl !== 0) continue;
+      if (searchQ) {
+        const hay = `${doc.subscriberName} ${doc.subscriberId} ${doc.symbol} ${doc.engine} ${doc.exitReason}`.toLowerCase();
+        if (!hay.includes(searchQ)) continue;
+      }
+      // Canonical Firestore record overrides stale local copy for closed trades
+      merged.set(doc.tradeId, toSubscriberTradeRecord(doc));
+    }
+
+    const trades = Array.from(merged.values()).sort((a, b) => {
+      const bt = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      const at = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      return bt - at;
+    });
+
+    return {
+      trades,
+      summary: this.computeSummary(trades),
+      subscribers: Array.from(subMap.values()),
+      symbols: Array.from(symSet).sort(),
     };
   }
 

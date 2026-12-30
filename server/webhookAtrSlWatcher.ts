@@ -1714,6 +1714,28 @@ async function tickWebhookAtrTsl(): Promise<void> {
                   console.log(
                     `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${trailRes.slOrderId || pos.slOrderId}`
                   );
+                  await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+                    status: 'SL_HIT',
+                    brokerSLStatus: 'SL_HIT',
+                    exitOrderId: trailRes.slOrderId || pos.slOrderId,
+                    exitPrice: liveLtp,
+                    exitReason: 'BROKER_SL_FILLED',
+                    fallbackMeta: {
+                      subscriberId: pos.subscriberId,
+                      subscriberEmail: pos.subscriberEmail,
+                      clientCode: pos.clientCode,
+                      exchange: pos.exchange,
+                      symbol: pos.tradingsymbol,
+                      engine: 'TRADINGVIEW_WEBHOOK',
+                      side: pos.side,
+                      quantity: pos.quantity,
+                      lots: pos.lots,
+                      entryPrice: pos.entryPrice,
+                      entryOrderId: pos.entryOrderId,
+                      executionMode: pos.executionMode,
+                      openedAt: pos.entryTimestamp || pos.registeredAtMs,
+                    },
+                  });
                   persistPositionToSqlite(
                     pos,
                     'CLOSED',
@@ -1729,6 +1751,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
                     istDateStr,
                     isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
                   );
+                  exitRetryBlockedUntilMs.delete(tradeId);
                   trackedWebhookPositions.delete(tradeId);
                   appliedOnBroker = true;
                   skipModifyDueToClosedOrder = true;

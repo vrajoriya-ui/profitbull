@@ -27,6 +27,7 @@ import {
   EXPIRED_SUBSCRIPTION_MSG,
 } from './server/subscriptionService.ts';
 import { tradeHistoryService } from './server/tradeHistoryService.ts';
+import { getTodayTotalPnlIstFromFirestore } from './server/tradeHistoryFirestoreStore.ts';
 import { getDb } from './server/db.ts';
 import { foTradingEngine } from './server/foTradingEngine.ts';
 import { sensexOptionsEngine } from './server/sensexOptionsEngine.ts';
@@ -2082,10 +2083,10 @@ async function startServer() {
   });
 
   // Private Subscriber Trading History Endpoints
-  app.get('/api/trades/export', (req, res) => {
+  app.get('/api/trades/export', async (req, res) => {
     try {
       const session = (req as any).authSession;
-      const result = tradeHistoryService.getSubscriberTrades({
+      const result = await tradeHistoryService.getSubscriberTradesAsync({
         session,
         requestedSubscriberId:
           typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
@@ -2114,10 +2115,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/trades', (req, res) => {
+  app.get('/api/trades', async (req, res) => {
     try {
       const session = (req as any).authSession;
-      const result = tradeHistoryService.getSubscriberTrades({
+      const result = await tradeHistoryService.getSubscriberTradesAsync({
         session,
         requestedSubscriberId:
           typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
@@ -5202,9 +5203,9 @@ async function startServer() {
   });
 
   // Admin All Trading History & Filtered Export Endpoints (Strictly Admin Role Only)
-  app.get('/api/admin/trades', (req, res) => {
+  app.get('/api/admin/trades', async (req, res) => {
     try {
-      const result = tradeHistoryService.listAdminAllTrades({
+      const result = await tradeHistoryService.listAdminAllTradesAsync({
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         subscriberId:
           typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
@@ -5232,9 +5233,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/trades/export', (req, res) => {
+  app.get('/api/admin/trades/export', async (req, res) => {
     try {
-      const result = tradeHistoryService.listAdminAllTrades({
+      const result = await tradeHistoryService.listAdminAllTradesAsync({
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         subscriberId:
           typeof req.query.subscriberId === 'string' ? req.query.subscriberId : undefined,
@@ -5308,10 +5309,23 @@ async function startServer() {
   });
 
   // Admin F&O Strategy Configuration & Subscriber Risk Monitor Endpoints (Strictly Admin Role Only)
-  app.get('/api/admin/fo/overview', (req, res) => {
+  app.get('/api/admin/fo/overview', async (req, res) => {
     try {
       const state = marketEngine.refreshMarketData(false);
       const overview = foTradingEngine.getAdminMonitorOverview(state);
+      // Reconcile TODAY'S TOTAL P&L strictly against today's dateIST (Asia/Kolkata) in canonical Firestore `trade_history`
+      try {
+        const todayFs = await getTodayTotalPnlIstFromFirestore();
+        if (todayFs.tradeCount > 0) {
+          overview.aggregate.totalNetPnl = todayFs.totalRealizedPnl;
+          overview.aggregate.totalTradesToday = Math.max(
+            Number(overview.aggregate.totalTradesToday || 0),
+            todayFs.tradeCount
+          );
+        }
+      } catch {
+        // Non-fatal fallback to SQLite aggregate
+      }
       return sendJsonWithEtag(req, res, { success: true, overview });
     } catch (err: any) {
       res.status(400).json({

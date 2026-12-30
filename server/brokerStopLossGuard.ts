@@ -4,6 +4,12 @@ import {
   angelBrokerService,
   type AngelBrokerSessionContext,
 } from './angelBrokerService';
+import {
+  TRADE_HISTORY_COLLECTION,
+  writeClosedTradeToFirestore,
+} from './tradeHistoryFirestoreStore';
+
+export { TRADE_HISTORY_COLLECTION };
 
 // ============================================================================
 // CENTRALIZED BROKER-SIDE STOP-LOSS, MONOTONIC TRAILING & EXIT LOCK GUARD
@@ -1013,6 +1019,22 @@ export async function releaseExitLockAndFinalizeTrade(
     exitPrice?: number | null;
     exitReason?: string | null;
     lastSlError?: string | null;
+    realizedPnl?: number | null;
+    fallbackMeta?: Partial<{
+      subscriberId: string;
+      subscriberEmail: string;
+      clientCode: string | null;
+      exchange: string;
+      symbol: string;
+      engine: string;
+      side: 'BUY' | 'SELL';
+      quantity: number;
+      lots: number;
+      entryPrice: number;
+      entryOrderId: string | null;
+      executionMode: 'BROKER_LIVE' | 'PAPER_TRADING';
+      openedAt: string | number;
+    }>;
   }
 ): Promise<void> {
   inProcessExitLocks.delete(tradeId);
@@ -1043,12 +1065,20 @@ export async function releaseExitLockAndFinalizeTrade(
   }
 
   const db = safeGetDb();
-  if (!db) return;
-  try {
-    await db
-      .collection(ACTIVE_TRADES_COLLECTION)
-      .doc(sanitizeFirestoreTradeId(tradeId))
-      .set(
+  let remoteDoc: Partial<ActiveTradeSlRecord> | null = null;
+  if (db) {
+    try {
+      const docRef = db
+        .collection(ACTIVE_TRADES_COLLECTION)
+        .doc(sanitizeFirestoreTradeId(tradeId));
+      // Fetch existing doc on close if in-memory mirror is missing (e.g. after container restart)
+      if (patch.status !== 'OPEN' && (!existing || !existing.entryPrice || !existing.quantity)) {
+        const snap = await docRef.get().catch(() => null);
+        if (snap?.exists) {
+          remoteDoc = (snap.data() || {}) as Partial<ActiveTradeSlRecord>;
+        }
+      }
+      await docRef.set(
         {
           tradeId,
           ...updates,
@@ -1056,8 +1086,47 @@ export async function releaseExitLockAndFinalizeTrade(
         },
         { merge: true }
       );
-  } catch {
-    // non-fatal
+    } catch (err: any) {
+      if (patch.status !== 'OPEN') {
+        console.error(
+          `[TRADE_HISTORY_WRITE_FAILED] tradeId=${tradeId} error=active_trades_finalize_failed:${err?.message || String(err)}`
+        );
+      }
+    }
+  }
+
+  // Persist every closed trade atomically to canonical Firestore `trade_history`
+  if (patch.status === 'CLOSED' || patch.status === 'SL_HIT' || patch.status === 'EMERGENCY_EXITED') {
+    const base: Partial<ActiveTradeSlRecord> = {
+      ...(remoteDoc || {}),
+      ...(existing || {}),
+      ...updates,
+    };
+    const fb = patch.fallbackMeta;
+    await writeClosedTradeToFirestore({
+      tradeId,
+      subscriberId: base.subscriberId || fb?.subscriberId || 'ADMIN',
+      accountId: base.subscriberId || fb?.subscriberId || 'ADMIN',
+      subscriberEmail: base.subscriberEmail || fb?.subscriberEmail || '',
+      clientCode: base.clientCode ?? fb?.clientCode ?? null,
+      symbol: base.tradingsymbol || fb?.symbol || 'UNKNOWN',
+      exchange: base.exchange || fb?.exchange || null,
+      engine: base.engine || fb?.engine || 'ALGO_ENGINE',
+      strategy: base.engine || fb?.engine || 'ALGO_ENGINE',
+      side: base.side || fb?.side || 'BUY',
+      quantity: base.quantity ?? fb?.quantity ?? 0,
+      lots: base.lots ?? fb?.lots ?? 1,
+      entryPrice: base.entryPrice ?? fb?.entryPrice ?? 0,
+      exitPrice: patch.exitPrice ?? base.exitPrice ?? base.entryPrice ?? fb?.entryPrice ?? 0,
+      realizedPnl: patch.realizedPnl ?? null,
+      exitReason: patch.exitReason ?? base.exitReason ?? patch.status,
+      exitOrderId: patch.exitOrderId ?? base.exitOrderId ?? null,
+      entryOrderId: base.entryOrderId ?? fb?.entryOrderId ?? null,
+      executionMode: base.executionMode || fb?.executionMode || 'BROKER_LIVE',
+      originalStatus: patch.status,
+      openedAt: base.createdAtIso || fb?.openedAt || nowIso,
+      closedAt: nowIso,
+    });
   }
 }
 

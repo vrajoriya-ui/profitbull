@@ -13,6 +13,13 @@ import {
   getEnginePerformanceSummary,
   setEngineModeByAdmin,
 } from './enginePerformanceService';
+import {
+  TRADE_HISTORY_COLLECTION,
+  getIstDayBoundsMs,
+  parseTimestampMs,
+  readClosedTradesFromFirestore,
+  toDateIst,
+} from './tradeHistoryFirestoreStore';
 
 // ============================================================================
 // WEEKLY LOSS-TRADE SELF-ANALYSIS & RULE OPTIMIZATION
@@ -86,8 +93,12 @@ export interface WeeklyRuleProposal {
   totalTrades: number;
   totalWins: number;
   totalLosses: number;
+  winningTrades?: number;
+  losingTrades?: number;
   netPnL: number;
+  netPnl?: number;
   winRate: number;
+  sourceCollection?: string;
   insufficientData: boolean;
   noticeMessage: string | null;
   topLossPatterns: string[];
@@ -228,13 +239,44 @@ function ensureWeeklyTables(): void {
 }
 
 function toMs(raw: unknown): number {
-  if (!raw) return 0;
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  const s = String(raw).trim();
-  const direct = Date.parse(s);
-  if (Number.isFinite(direct)) return direct;
-  // Support "HH:mm:ss" with no date gracefully by returning 0
-  return 0;
+  return parseTimestampMs(raw);
+}
+
+function shiftIstDateDaysLocal(baseDateStr: string, daysDelta: number): string {
+  const [y, m, d] = baseDateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + daysDelta);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function mapEngineStringToEngineKey(rawEngine: string, symbol: string): EngineKey {
+  const e = String(rawEngine || '').toUpperCase().trim();
+  const s = String(symbol || '').toUpperCase().trim();
+  if (e.includes('WEBHOOK') || e.includes('JAY_GANESH') || e.includes('TVW')) {
+    return 'tradingview_jay_ganesh_v3';
+  }
+  if (e.includes('SENSEX') || s.includes('SENSEX')) {
+    return 'sensex_options_scalping';
+  }
+  if (e.includes('HIGH_VOL') || e.includes('HVO')) {
+    return 'high_vol_options_trail_sl';
+  }
+  if (e.includes('DIRECTIONAL') || e.includes('MOMENTUM')) {
+    return 'directional_momentum';
+  }
+  if (e.includes('PRECISION')) {
+    return 'precision_rules_engine';
+  }
+  if (e.includes('NIFTY50') || e.includes('SECTOR')) {
+    return 'nifty50_sector_options';
+  }
+  if (e.includes('FO_ENGINE') || e.includes('QUALIFIED')) {
+    return 'qualified_stocks_options';
+  }
+  return 'algo_engine';
 }
 
 function normalizeSymbolLabel(rawSymbol: string, exchange: string): string {
@@ -337,20 +379,55 @@ function captureCurrentLiveSnapshot(actor: string): PreviousRuleSnapshot {
   };
 }
 
-function loadClosedTradesLast7Days(windowStartMs: number, windowEndMs: number): NormalizedClosedTrade[] {
+async function loadClosedTradesLast7Days(
+  windowStartMs: number,
+  windowEndMs: number
+): Promise<{
+  trades: NormalizedClosedTrade[];
+  rawFirestoreCount: number;
+  legacyMergedCount: number;
+  indexWarning: string | null;
+}> {
   const db = getDb();
   const results: NormalizedClosedTrade[] = [];
   const seenIds = new Set<string>();
 
   const pushTrade = (t: NormalizedClosedTrade) => {
-    if (seenIds.has(t.id)) return;
+    const rawKey = t.id.replace(/^(sensex|prec|dm|hvo|sth)-/, '');
+    if (seenIds.has(t.id) || seenIds.has(rawKey)) return;
     if (!Number.isFinite(t.pnl)) return;
     if (t.exitTsMs > 0 && (t.exitTsMs < windowStartMs || t.exitTsMs > windowEndMs)) {
       return;
     }
     seenIds.add(t.id);
+    seenIds.add(rawKey);
     results.push(t);
   };
+
+  // 0. PRIMARY AUTHORITATIVE SOURCE: Canonical Firestore `trade_history` (+ legacy `active_trades` merge)
+  const fsRes = await readClosedTradesFromFirestore({
+    startMs: windowStartMs,
+    endMs: windowEndMs,
+    limit: 1000,
+    includeLegacyActiveTrades: true,
+  });
+  for (const doc of fsRes.trades) {
+    const engineKey = mapEngineStringToEngineKey(doc.engine || doc.strategy, doc.symbol);
+    pushTrade({
+      id: doc.tradeId,
+      engineKey,
+      engineName: ENGINE_DISPLAY_NAMES[engineKey],
+      symbol: normalizeSymbolLabel(doc.symbol, doc.exchange),
+      exchange: doc.exchange,
+      pnl: Number(doc.realizedPnl ?? 0),
+      entryTimeRaw: doc.openedAt,
+      exitTimeRaw: doc.closedAt,
+      exitTsMs: doc.closedAtMs,
+      entryWindow: classifyIstEntryWindow(doc.openedAt, doc.closedAtMs, doc.exchange),
+      exitReason: normalizeExitReason(doc.exitReasonDetail || doc.exitReason, doc.originalStatus, doc.realizedPnl),
+      signalMeta: `${doc.strategy} (${doc.executionMode})`,
+    });
+  }
 
   // 1. Sensex Options Trades
   try {
@@ -540,7 +617,12 @@ function loadClosedTradesLast7Days(windowStartMs: number, windowEndMs: number): 
     // Table may not exist yet
   }
 
-  return results;
+  return {
+    trades: results,
+    rawFirestoreCount: fsRes.rawCount,
+    legacyMergedCount: fsRes.legacyMergedCount,
+    indexWarning: fsRes.indexWarning,
+  };
 }
 
 async function readWebhookSignalsMetaReadOnly(windowStartMs: number): Promise<{
@@ -771,14 +853,16 @@ export async function runWeeklyLossAnalysis(options?: {
   triggeredBy?: string;
 }): Promise<WeeklyRuleProposal> {
   const now = new Date();
-  const windowEndMs = now.getTime();
-  const windowStartMs = windowEndMs - 7 * 24 * 60 * 60 * 1000;
-  const weekStart = getIstClockParts(new Date(windowStartMs)).dateStr;
-  const weekEnd = getIstClockParts(now).dateStr;
+  const weekEnd = toDateIst(now.getTime());
+  const weekStart = shiftIstDateDaysLocal(weekEnd, -7);
+  // Inclusive full IST calendar days: weekStart 00:00:00.000 IST -> weekEnd 23:59:59.999 IST
+  const windowStartMs = getIstDayBoundsMs(weekStart).startMs;
+  const windowEndMs = getIstDayBoundsMs(weekEnd).endMs;
   const manualRun = Boolean(options?.manualRun);
   const triggeredBy = String(options?.triggeredBy || 'admin').slice(0, 120);
 
-  const trades = loadClosedTradesLast7Days(windowStartMs, windowEndMs);
+  const loaded = await loadClosedTradesLast7Days(windowStartMs, windowEndMs);
+  const trades = loaded.trades;
   const webhookMeta = await readWebhookSignalsMetaReadOnly(windowStartMs);
   const liveCfg = getGlobalRiskProtectionConfig();
   const perf = getEnginePerformanceSummary({ applyAutoPause: false });
@@ -790,6 +874,10 @@ export async function runWeeklyLossAnalysis(options?: {
   const totalLosses = trades.filter((t) => t.pnl <= 0).length;
   const netPnL = Number(trades.reduce((s, t) => s + t.pnl, 0).toFixed(2));
   const winRate = totalTrades > 0 ? Number(((totalWins / totalTrades) * 100).toFixed(1)) : 0;
+
+  console.log(
+    `[WEEKLY_ANALYSIS] collection=${TRADE_HISTORY_COLLECTION} rangeIST=${weekStart}..${weekEnd} rawDocs=${loaded.rawFirestoreCount} legacyMerged=${loaded.legacyMergedCount} matchedClosed=${totalTrades} winningTrades=${totalWins} losingTrades=${totalLosses} winRate=${winRate}% netPnl=${netPnL.toFixed(2)}${loaded.indexWarning ? ' indexWarning=YES' : ''}`
+  );
 
   // Groupings
   const byEngineMap = new Map<
@@ -1071,8 +1159,12 @@ export async function runWeeklyLossAnalysis(options?: {
     totalTrades,
     totalWins,
     totalLosses,
+    winningTrades: totalWins,
+    losingTrades: totalLosses,
     netPnL,
+    netPnl: netPnL,
     winRate,
+    sourceCollection: TRADE_HISTORY_COLLECTION,
     insufficientData,
     noticeMessage: insufficientData ? INSUFFICIENT_DATA_MESSAGE : null,
     topLossPatterns,
