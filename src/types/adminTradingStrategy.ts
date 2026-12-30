@@ -13,7 +13,12 @@ export type StrategyInstrumentKey =
   | 'MCX_GOLDM'
   | 'MCX_NATURALGAS';
 
-export type ManagedEngineSymbol = 'NIFTY' | 'BANKNIFTY' | 'SENSEX' | 'NATURALGAS1!';
+export type ManagedEngineSymbol =
+  | 'NIFTY'
+  | 'BANKNIFTY'
+  | 'SENSEX'
+  | 'NATURALGAS1!'
+  | 'CRUDEOIL1!';
 
 export type DailyLossLimitMode = 'INR' | 'PCT';
 export type LotSizingMode = 'FIXED_LOTS' | 'RISK_PCT';
@@ -56,6 +61,14 @@ export const MANAGED_ENGINE_SYMBOLS: ReadonlyArray<{
     label: 'NATURALGAS1!',
     exchange: 'MCX',
     defaultLotSize: 1250,
+    defaultSlippagePct: 0.6,
+    hardSquareOffIst: '23:15',
+  },
+  {
+    key: 'CRUDEOIL1!',
+    label: 'CRUDEOIL1!',
+    exchange: 'MCX',
+    defaultLotSize: 100,
     defaultSlippagePct: 0.6,
     hardSquareOffIst: '23:15',
   },
@@ -131,6 +144,7 @@ export const DEFAULT_GLOBAL_STRATEGY_CONFIG: GlobalStrategyConfig = {
     BANKNIFTY: { lotMultiplier: 1, maxSlippagePct: 0.5 },
     SENSEX: { lotMultiplier: 1, maxSlippagePct: 0.6 },
     'NATURALGAS1!': { lotMultiplier: 1, maxSlippagePct: 0.6 },
+    'CRUDEOIL1!': { lotMultiplier: 1, maxSlippagePct: 0.6 },
   },
   initialSlAtrMultiplier: 1.5,
   autoBreakevenEnabled: true,
@@ -305,6 +319,7 @@ export function normalizeManagedEngineSymbol(rawSymbol: string): ManagedEngineSy
   if (upper.includes('BANKNIFTY')) return 'BANKNIFTY';
   if (upper.includes('SENSEX')) return 'SENSEX';
   if (upper.includes('NATURALGAS') || upper.includes('NATGAS')) return 'NATURALGAS1!';
+  if (upper.includes('CRUDEOIL')) return 'CRUDEOIL1!';
   return 'NIFTY';
 }
 
@@ -414,6 +429,7 @@ export function sanitizeGlobalStrategyConfig(
       BANKNIFTY: normalizeOverride('BANKNIFTY'),
       SENSEX: normalizeOverride('SENSEX'),
       'NATURALGAS1!': normalizeOverride('NATURALGAS1!'),
+      'CRUDEOIL1!': normalizeOverride('CRUDEOIL1!'),
     },
     initialSlAtrMultiplier: clampFloat(
       src.initialSlAtrMultiplier,

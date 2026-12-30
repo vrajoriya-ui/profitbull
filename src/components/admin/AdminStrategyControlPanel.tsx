@@ -200,6 +200,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
         BANKNIFTY: { ...DEFAULT_GLOBAL_STRATEGY_CONFIG.symbolOverrides.BANKNIFTY },
         SENSEX: { ...DEFAULT_GLOBAL_STRATEGY_CONFIG.symbolOverrides.SENSEX },
         'NATURALGAS1!': { ...DEFAULT_GLOBAL_STRATEGY_CONFIG.symbolOverrides['NATURALGAS1!'] },
+        'CRUDEOIL1!': { ...DEFAULT_GLOBAL_STRATEGY_CONFIG.symbolOverrides['CRUDEOIL1!'] },
       },
     });
   };
@@ -245,7 +246,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
 
       showToast(
         'success',
-        `Global Strategy & Risk Console saved to ${ADMIN_STRATEGY_PATH} and synced across NIFTY, BANKNIFTY, SENSEX & NATURALGAS1!.`
+        `Global Strategy & Risk Console saved to ${ADMIN_STRATEGY_PATH} and synced across NIFTY, BANKNIFTY, SENSEX, NATURALGAS1! & CRUDEOIL1!.`
       );
     } catch (err: any) {
       let code: string | null = err?.code != null ? String(err.code) : null;
@@ -307,7 +308,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             Single unified configuration persisted to Firestore and enforced across NIFTY,
-            BANKNIFTY, SENSEX, and NATURALGAS1!. Never resets on logout or Cloud Run restart.
+            BANKNIFTY, SENSEX, NATURALGAS1!, and CRUDEOIL1!. Never resets on logout or Cloud Run restart.
           </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono tabular-nums">
             <span className="inline-flex items-center gap-1 text-slate-300">
@@ -387,7 +388,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <ShieldCheck size={16} className="text-emerald-400 shrink-0" />
-              <span>Apply to All Engines (NIFTY, BANKNIFTY, SENSEX, NATURALGAS1!)</span>
+              <span>Apply to All Engines (NIFTY, BANKNIFTY, SENSEX, NATURALGAS1!, CRUDEOIL1!)</span>
             </div>
             <p className="mt-0.5 text-xs text-slate-400">
               Overrides duplicate per-engine risk and target settings so every webhook and auto
@@ -397,7 +398,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
           <ToggleSwitch
             checked={globalCfg.applyToAllEngines}
             onChange={(next) => updateGlobal('applyToAllEngines', next)}
-            label="Apply to All Engines (NIFTY, BANKNIFTY, SENSEX, NATURALGAS1!)"
+            label="Apply to All Engines (NIFTY, BANKNIFTY, SENSEX, NATURALGAS1!, CRUDEOIL1!)"
           />
         </div>
 
@@ -1140,7 +1141,7 @@ export const AdminStrategyControlPanel: React.FC<AdminStrategyControlPanelProps>
                 <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
                   Turning off <span className="font-semibold text-white">Enforce Daily Loss Limit</span>{' '}
                   removes the automated daily loss circuit breaker across NIFTY, BANKNIFTY, SENSEX,
-                  and NATURALGAS1!. Per-trade ATR Stop-Loss and mandatory hard square-off remain
+                  and NATURALGAS1!, CRUDEOIL1!. Per-trade ATR Stop-Loss and mandatory hard square-off remain
                   active.
                 </p>
               </div>

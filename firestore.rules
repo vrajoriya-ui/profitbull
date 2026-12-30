@@ -1354,11 +1354,12 @@ service cloud.firestore {
         g.riskPctPerTrade is number && g.riskPctPerTrade >= 0.1 && g.riskPctPerTrade <= 10 &&
         g.symbolOverrides is map &&
         g.symbolOverrides.keys().hasAll(['NIFTY', 'BANKNIFTY', 'SENSEX', 'NATURALGAS1!']) &&
-        g.symbolOverrides.keys().hasOnly(['NIFTY', 'BANKNIFTY', 'SENSEX', 'NATURALGAS1!']) &&
+        g.symbolOverrides.keys().hasOnly(['NIFTY', 'BANKNIFTY', 'SENSEX', 'NATURALGAS1!', 'CRUDEOIL1!']) &&
         isValidGlobalSymbolOverride(g.symbolOverrides.NIFTY) &&
         isValidGlobalSymbolOverride(g.symbolOverrides.BANKNIFTY) &&
         isValidGlobalSymbolOverride(g.symbolOverrides.SENSEX) &&
         isValidGlobalSymbolOverride(g.symbolOverrides['NATURALGAS1!']) &&
+        (!('CRUDEOIL1!' in g.symbolOverrides) || isValidGlobalSymbolOverride(g.symbolOverrides['CRUDEOIL1!'])) &&
         g.initialSlAtrMultiplier is number && g.initialSlAtrMultiplier >= 0.5 && g.initialSlAtrMultiplier <= 5.0 &&
         g.autoBreakevenEnabled is bool &&
         g.breakevenTriggerRr is number && g.breakevenTriggerRr >= 0.3 && g.breakevenTriggerRr <= 5.0 &&

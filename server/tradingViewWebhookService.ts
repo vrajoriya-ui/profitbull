@@ -450,6 +450,9 @@ export function parseTradingViewWebhookRawBody(rawInput: unknown): ParsedWebhook
     if (/NATURALGAS1!|NATURALGAS|NATGASMINI/i.test(trimmed)) {
       extracted.symbol = /NATGASMINI/i.test(trimmed) ? 'NATGASMINI' : 'NATURALGAS1!';
       extracted.exchange = extracted.exchange || 'MCX';
+    } else if (/CRUDEOIL1!|CRUDEOIL/i.test(trimmed)) {
+      extracted.symbol = 'CRUDEOIL1!';
+      extracted.exchange = extracted.exchange || 'MCX';
     } else if (/SENSEX/i.test(trimmed)) {
       extracted.symbol = 'SENSEX';
       extracted.exchange = extracted.exchange || 'BFO';
@@ -714,6 +717,33 @@ export function normalizeWebhookInstrument(
     };
   }
 
+  // 2b. MCX CRUDEOIL1! / CRUDEOIL / MCX:CRUDEOIL1!
+  if (strippedContinuous === 'CRUDEOIL') {
+    if (
+      exchPart &&
+      exchPart !== 'MCX' &&
+      exchPart !== 'AUTO' &&
+      exchPart !== 'COMEX' &&
+      exchPart !== 'NYMEX'
+    ) {
+      return {
+        supported: false,
+        route: 'UNSUPPORTED',
+        rawSymbol: cleanedSym || 'CRUDEOIL1!',
+        symbol: 'CRUDEOIL',
+        exchange: exchPart,
+        reason: `Unsupported exchange "${exchPart}" for CRUDEOIL. Use MCX.`,
+      };
+    }
+    return {
+      supported: true,
+      route: 'MCX_FO',
+      rawSymbol: cleanedSym || 'CRUDEOIL1!',
+      symbol: 'CRUDEOIL',
+      exchange: 'MCX',
+    };
+  }
+
   // PART C.6: NSE:BANKNIFTY / NFO:BANKNIFTY / BANKNIFTY1! & NSE:NIFTY / NFO:NIFTY / NIFTY50 / NIFTY1! -> NFO CE/PE option chain
   const isBankNiftyAlias =
     strippedContinuous === 'BANKNIFTY' ||
@@ -773,7 +803,7 @@ export function normalizeWebhookInstrument(
     rawSymbol: cleanedSym || 'UNKNOWN',
     symbol: strippedContinuous || 'UNKNOWN',
     exchange: exchPart || 'UNKNOWN',
-    reason: `Unsupported webhook symbol "${cleanedSym || 'UNKNOWN'}" (exchange: "${exchPart || 'UNKNOWN'}"). Supported targets: SENSEX (BFO), BANKNIFTY (NFO), NIFTY / NIFTY50 (NFO), and NATURALGAS1! (MCX).`,
+    reason: `Unsupported webhook symbol "${cleanedSym || 'UNKNOWN'}" (exchange: "${exchPart || 'UNKNOWN'}"). Supported targets: SENSEX (BFO), BANKNIFTY (NFO), NIFTY / NIFTY50 (NFO), NATURALGAS1! (MCX), and CRUDEOIL1! (MCX).`,
   };
 }
 
@@ -2066,7 +2096,10 @@ function mapDocToWebhookLog(
   const message = String(d.message || d.rawMessage || '');
   const action = String(d.action || '');
   const symbol = String(d.symbol || 'SENSEX');
-  const exchange = String(d.exchange || (symbol.includes('NATURALGAS') ? 'MCX' : 'BFO'));
+  const exchange = String(
+    d.exchange ||
+      (symbol.includes('NATURALGAS') || symbol.includes('CRUDEOIL') ? 'MCX' : 'BFO')
+  );
   const mappedAction =
     d.mappedAction === 'CE' || d.mappedAction === 'PE' ? d.mappedAction : null;
   const createdAtMs = Number(d.createdAtMs || 0);
@@ -2298,11 +2331,12 @@ export async function handleIncomingTradingViewWebhook(params: {
   const strategy =
     sanitizeText(payload?.strategy || 'Jay-Ganesh V3', 64) || 'Jay-Ganesh V3';
 
-  const inferredDefaultExchange = rawSymbolInput.includes('NATURALGAS')
-    ? 'MCX'
-    : /BANKNIFTY|NIFTY/.test(rawSymbolInput)
-    ? 'NFO'
-    : 'BFO';
+  const inferredDefaultExchange =
+    rawSymbolInput.includes('NATURALGAS') || rawSymbolInput.includes('CRUDEOIL')
+      ? 'MCX'
+      : /BANKNIFTY|NIFTY/.test(rawSymbolInput)
+      ? 'NFO'
+      : 'BFO';
   const normalizedTarget = normalizeWebhookInstrument(
     rawSymbolInput || 'SENSEX',
     rawExchangeInput || inferredDefaultExchange

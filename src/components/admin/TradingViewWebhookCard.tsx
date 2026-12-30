@@ -22,7 +22,7 @@ const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
 
 // PART C.7: Preserve BSE:SENSEX (BFO) and MCX:NATURALGAS1! verbatim; add NSE:BANKNIFTY (NFO) and NSE:NIFTY (NFO)
-type TemplateInstrument = 'SENSEX' | 'NATURALGAS' | 'BANKNIFTY' | 'NIFTY';
+type TemplateInstrument = 'SENSEX' | 'NATURALGAS' | 'BANKNIFTY' | 'NIFTY' | 'CRUDEOIL';
 
 const TEMPLATES: Record<
   TemplateInstrument,
@@ -102,6 +102,27 @@ const TEMPLATES: Record<
       action: 'BUY_PE',
       strategy: 'Jay-Ganesh V3',
       message: 'बेच दो',
+    }),
+  },
+  CRUDEOIL: {
+    label: 'MCX:CRUDEOIL1!',
+    buy: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'CRUDEOIL1!',
+      exchange: 'MCX',
+      action: 'BUY_CE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'CRUDEOIL Buy CE Signal',
+      dryRun: false,
+    }),
+    sell: JSON.stringify({
+      secret: '<TV_WEBHOOK_SECRET>',
+      symbol: 'CRUDEOIL1!',
+      exchange: 'MCX',
+      action: 'BUY_PE',
+      strategy: 'Jay-Ganesh V3',
+      message: 'CRUDEOIL Buy PE Signal',
+      dryRun: false,
     }),
   },
 };
@@ -380,6 +401,8 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
           symbol:
             templateInstrument === 'NATURALGAS'
               ? 'NATURALGAS1!'
+              : templateInstrument === 'CRUDEOIL'
+              ? 'CRUDEOIL1!'
               : templateInstrument === 'BANKNIFTY'
               ? 'BANKNIFTY'
               : templateInstrument === 'NIFTY'
@@ -626,7 +649,7 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
               Single-Line Alert JSON Templates (add <span className="font-mono text-blue-300">&quot;dryRun&quot;:true</span> for safe testing)
             </span>
             <div className="inline-flex flex-wrap rounded-lg border border-slate-800 bg-[#050914] p-0.5 text-[10px] font-semibold">
-              {(['SENSEX', 'NATURALGAS', 'BANKNIFTY', 'NIFTY'] as TemplateInstrument[]).map((inst) => (
+              {(['SENSEX', 'NATURALGAS', 'BANKNIFTY', 'NIFTY', 'CRUDEOIL'] as TemplateInstrument[]).map((inst) => (
                 <button
                   key={inst}
                   type="button"
@@ -647,7 +670,9 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
             <div className="rounded-lg border border-emerald-500/25 bg-[#080E1B] p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-emerald-300">
-                  Buy Alert (CE) · {activeTemplates.label}
+                  {templateInstrument === 'CRUDEOIL'
+                    ? `CRUDEOIL-CE · ${activeTemplates.label}`
+                    : `Buy Alert (CE) · ${activeTemplates.label}`}
                 </span>
                 <button
                   type="button"
@@ -655,7 +680,9 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
                     handleCopy(
                       `buy_${templateInstrument}`,
                       activeTemplates.buy,
-                      `Buy Alert (CE) ${activeTemplates.label} JSON`
+                      templateInstrument === 'CRUDEOIL'
+                        ? `CRUDEOIL-CE ${activeTemplates.label} JSON`
+                        : `Buy Alert (CE) ${activeTemplates.label} JSON`
                     )
                   }
                   className="px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
@@ -676,7 +703,9 @@ export const TradingViewWebhookCard: React.FC<TradingViewWebhookCardProps> = ({
             <div className="rounded-lg border border-rose-500/25 bg-[#080E1B] p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-rose-300">
-                  Sell Alert (PE) · {activeTemplates.label}
+                  {templateInstrument === 'CRUDEOIL'
+                    ? `CRUDEOIL-PE · ${activeTemplates.label}`
+                    : `Sell Alert (PE) · ${activeTemplates.label}`}
                 </span>
                 <button
                   type="button"

@@ -376,6 +376,26 @@ class SystemConfigVaultService {
     this.ensureSchema();
     const db = getDb();
     const nowIso = new Date().toISOString();
+    let payloadToStore: Record<string, any> = { ...strategyConfig };
+    try {
+      const existingRow = db
+        .prepare(`SELECT strategy_config_json FROM system_config WHERE id = 'global' LIMIT 1`)
+        .get() as { strategy_config_json?: string } | undefined;
+      if (existingRow?.strategy_config_json) {
+        const parsed = JSON.parse(existingRow.strategy_config_json) as Record<string, any>;
+        if (
+          parsed?.trading_strategy_symbol_overrides &&
+          typeof parsed.trading_strategy_symbol_overrides === 'object'
+        ) {
+          payloadToStore = {
+            ...payloadToStore,
+            trading_strategy_symbol_overrides: parsed.trading_strategy_symbol_overrides,
+          };
+        }
+      }
+    } catch {
+      // Keep base snapshot
+    }
     db.prepare(
       `UPDATE system_config
        SET strategy_config_json = ?,
@@ -385,7 +405,7 @@ class SystemConfigVaultService {
            updated_at = ?
        WHERE id = 'global'`
     ).run(
-      JSON.stringify(strategyConfig),
+      JSON.stringify(payloadToStore),
       strategyConfig.auto_trading_enabled ? 1 : 0,
       actorEmail,
       nowIso

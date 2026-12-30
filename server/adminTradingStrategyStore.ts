@@ -167,6 +167,37 @@ class AdminTradingStrategyStore {
         doc.created_at || nowIso,
         nowIso
       );
+
+      // Safely mirror CRUDEOIL1! rule override into SQLite system_config fallback
+      // without overwriting any existing keys inside strategy_config_json
+      try {
+        const sysRow = db
+          .prepare(`SELECT strategy_config_json FROM system_config WHERE id = 'global' LIMIT 1`)
+          .get() as { strategy_config_json?: string } | undefined;
+        if (sysRow?.strategy_config_json) {
+          const parsedSys = JSON.parse(sysRow.strategy_config_json) as Record<string, any>;
+          const existingOverrides =
+            parsedSys.trading_strategy_symbol_overrides &&
+            typeof parsedSys.trading_strategy_symbol_overrides === 'object'
+              ? parsedSys.trading_strategy_symbol_overrides
+              : {};
+          const crudeRule =
+            doc.global_strategy?.symbolOverrides?.['CRUDEOIL1!'] ||
+            DEFAULT_GLOBAL_STRATEGY_CONFIG.symbolOverrides['CRUDEOIL1!'];
+          const mergedSys = {
+            ...parsedSys,
+            trading_strategy_symbol_overrides: {
+              ...existingOverrides,
+              'CRUDEOIL1!': crudeRule,
+            },
+          };
+          db.prepare(
+            `UPDATE system_config SET strategy_config_json = ?, updated_at = ? WHERE id = 'global'`
+          ).run(JSON.stringify(mergedSys), nowIso);
+        }
+      } catch {
+        // Non-fatal if system_config table has not initialized yet
+      }
     } catch {
       // Non-fatal
     }
