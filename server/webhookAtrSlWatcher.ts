@@ -79,6 +79,12 @@ interface TrackedWebhookAtrPosition {
   currentSL: number;
   highestLTP: number;
   lowestLTP: number;
+  highestFavorablePrice: number;
+  lowestFavorablePrice: number;
+  initialSlDistance: number;
+  currentProfitPoints: number;
+  entryTimestamp: number;
+  tslStage: number;
   breakevenApplied: boolean;
   partialExitApplied: boolean;
   partialExitOrderId: string | null;
@@ -92,6 +98,18 @@ interface TrackedWebhookAtrPosition {
 const INDICATOR_CACHE_TTL_MS = 60_000;
 const TSL_POLL_INTERVAL_MS = 10_000;
 const TSL_MODIFY_COOLDOWN_MS = 8_000;
+const TSL_MIN_MODIFY_DELTA_POINTS = 0.25;
+const TSL_BREAKEVEN_TRIGGER_R = 0.5;
+const TSL_BREAKEVEN_BUFFER_PCT = 0.002;
+const TSL_FALLBACK_FIXED_BE_POINTS = 5;
+const TSL_LOCK_STAGE2_TRIGGER_R = 1.0;
+const TSL_LOCK_STAGE2_LOCK_R = 0.35;
+const TSL_LOCK_STAGE3_TRIGGER_R = 1.5;
+const TSL_LOCK_STAGE3_LOCK_R = 0.8;
+const TSL_DYNAMIC_STAGE4_TRIGGER_R = 2.0;
+const TSL_DYNAMIC_STAGE4_TRAIL_PCT = 0.45; // 40%–50% behind peak favorable move (uncapped upside)
+const TSL_MODIFY_MAX_RETRIES = 2;
+export const MAX_STAGNATION_MINUTES = 20;
 const MAX_POSITION_WATCH_AGE_MS = 24 * 60 * 60 * 1000;
 
 const indicatorCache = new Map<
@@ -141,6 +159,12 @@ function ensureTslTableSchema(): void {
         partial_exit_applied INTEGER NOT NULL DEFAULT 0,
         partial_exit_order_id TEXT,
         tsl_step INTEGER NOT NULL DEFAULT 0,
+        tsl_stage INTEGER NOT NULL DEFAULT 0,
+        initial_sl_distance REAL NOT NULL DEFAULT 0,
+        highest_favorable_price REAL NOT NULL DEFAULT 0,
+        lowest_favorable_price REAL NOT NULL DEFAULT 0,
+        current_profit_points REAL NOT NULL DEFAULT 0,
+        entry_timestamp INTEGER NOT NULL DEFAULT 0,
         tick_size REAL NOT NULL DEFAULT 0.05,
         last_modify_at_ms INTEGER NOT NULL,
         registered_at_ms INTEGER NOT NULL,
@@ -151,10 +175,21 @@ function ensureTslTableSchema(): void {
       );
       CREATE INDEX IF NOT EXISTS idx_webhook_tsl_status ON webhook_tsl_positions(status);
     `);
-    try {
-      db.exec(`ALTER TABLE webhook_tsl_positions ADD COLUMN tsl_step INTEGER NOT NULL DEFAULT 0;`);
-    } catch {
-      // Column already exists on migrated DB
+    const migrations = [
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN tsl_step INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN tsl_stage INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN initial_sl_distance REAL NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN highest_favorable_price REAL NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN lowest_favorable_price REAL NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN current_profit_points REAL NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN entry_timestamp INTEGER NOT NULL DEFAULT 0;`,
+    ];
+    for (const sql of migrations) {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column already exists on migrated DB
+      }
     }
     schemaReady = true;
   } catch (err: any) {
@@ -179,6 +214,8 @@ function persistPositionToSqlite(
         entry_price, initial_sl, sl_price, trailing_sl, highest_price, lowest_price,
         risk_distance, atr, ema9, atr_multiplier, sl_source,
         breakeven_applied, partial_exit_applied, partial_exit_order_id, tsl_step,
+        tsl_stage, initial_sl_distance, highest_favorable_price, lowest_favorable_price,
+        current_profit_points, entry_timestamp,
         tick_size, last_modify_at_ms, registered_at_ms,
         status, exit_order_id, closed_reason, updated_at
       ) VALUES (
@@ -188,6 +225,8 @@ function persistPositionToSqlite(
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?
       )
@@ -205,6 +244,12 @@ function persistPositionToSqlite(
         partial_exit_applied = excluded.partial_exit_applied,
         partial_exit_order_id = excluded.partial_exit_order_id,
         tsl_step = excluded.tsl_step,
+        tsl_stage = excluded.tsl_stage,
+        initial_sl_distance = excluded.initial_sl_distance,
+        highest_favorable_price = excluded.highest_favorable_price,
+        lowest_favorable_price = excluded.lowest_favorable_price,
+        current_profit_points = excluded.current_profit_points,
+        entry_timestamp = excluded.entry_timestamp,
         last_modify_at_ms = excluded.last_modify_at_ms,
         status = excluded.status,
         exit_order_id = COALESCE(excluded.exit_order_id, webhook_tsl_positions.exit_order_id),
@@ -242,6 +287,12 @@ function persistPositionToSqlite(
       pos.partialExitApplied ? 1 : 0,
       pos.partialExitOrderId,
       Math.max(0, Math.floor(pos.tslStep || 0)),
+      Math.max(0, Math.min(4, Math.floor(pos.tslStage || 0))),
+      Number((pos.initialSlDistance || pos.riskDistance || 0).toFixed(4)),
+      Number((pos.highestFavorablePrice || pos.highestLTP || pos.entryPrice).toFixed(2)),
+      Number((pos.lowestFavorablePrice || pos.lowestLTP || pos.entryPrice).toFixed(2)),
+      Number((pos.currentProfitPoints || 0).toFixed(2)),
+      Math.max(0, Math.floor(pos.entryTimestamp || pos.registeredAtMs)),
       pos.tickSize,
       pos.lastModifyAtMs,
       pos.registeredAtMs,
@@ -329,6 +380,22 @@ export function hydrateWebhookAtrTslWatcherOnBoot(): number {
         currentSL: Number(row.trailing_sl || row.sl_price || row.initial_sl || 0),
         highestLTP: Number(row.highest_price || row.entry_price || 0),
         lowestLTP: Number(row.lowest_price || row.entry_price || 0),
+        highestFavorablePrice: Number(
+          row.highest_favorable_price || row.highest_price || row.entry_price || 0
+        ),
+        lowestFavorablePrice: Number(
+          row.lowest_favorable_price || row.lowest_price || row.entry_price || 0
+        ),
+        initialSlDistance: Number(
+          row.initial_sl_distance > 0
+            ? row.initial_sl_distance
+            : Math.abs(
+                Number(row.entry_price || 0) - Number(row.initial_sl || row.sl_price || 0)
+              ) || Number(row.risk_distance || 0.05)
+        ),
+        currentProfitPoints: Number(row.current_profit_points || 0),
+        entryTimestamp: Number(row.entry_timestamp || registeredAtMs || Date.now()),
+        tslStage: Math.max(0, Math.min(4, Math.floor(Number(row.tsl_stage || 0)))),
         riskDistance: Math.max(0.05, Number(row.risk_distance || 0.05)),
         atr: Number(row.atr || 0),
         ema9: row.ema9 != null && Number.isFinite(Number(row.ema9)) ? Number(row.ema9) : null,
@@ -529,6 +596,12 @@ export function getWebhookAtrSlWatcherStatus(): {
     currentSL: number;
     highestLTP: number;
     lowestLTP: number;
+    highestFavorablePrice: number;
+    lowestFavorablePrice: number;
+    initialSlDistance: number;
+    currentProfitPoints: number;
+    entryTimestamp: number;
+    tslStage: number;
     breakevenApplied: boolean;
     partialExitApplied: boolean;
     tslStep: number;
@@ -551,6 +624,12 @@ export function getWebhookAtrSlWatcherStatus(): {
       currentSL: p.currentSL,
       highestLTP: p.highestLTP,
       lowestLTP: p.lowestLTP,
+      highestFavorablePrice: p.highestFavorablePrice,
+      lowestFavorablePrice: p.lowestFavorablePrice,
+      initialSlDistance: p.initialSlDistance,
+      currentProfitPoints: p.currentProfitPoints,
+      entryTimestamp: p.entryTimestamp,
+      tslStage: p.tslStage,
       breakevenApplied: p.breakevenApplied,
       partialExitApplied: p.partialExitApplied,
       tslStep: p.tslStep,
@@ -677,13 +756,286 @@ async function triggerBreachExit(
   }
 }
 
+export interface TslLadderDecision {
+  stage: number;
+  candidateSL: number;
+  beBuffer: number;
+  peakFavorableMovePoints: number;
+  currentProfitPoints: number;
+  rMultiple: number;
+  isStrictlyBetter: boolean;
+  reason: string;
+}
+
 /**
- * Periodic rate-limited trade management & trailing stop-loss loop driven directly
- * by unified `admin_config/trading_strategy` (`global_strategy`):
- * 1. Immediate breach detection & protective exit order across NSE, NFO, BFO, MCX.
- * 2. Auto Breakeven at configured R:R (default 1:1 R:R).
- * 3. Partial Profit Exit (default 50% qty at 1:2 R:R), letting runner trail uncapped.
- * 4. Strict upward-only (BUY) / downward-only (SELL) Trailing SL persisted to SQLite on every ratchet.
+ * Pure monotonic Profit-Lock Ladder evaluator (uncapped upside):
+ * - Stage 1 (>= 0.5R, or fixed points if no 1R): Break-Even Lock (entry ± brokerage/charges buffer)
+ * - Stage 2 (>= 1.0R): Lock +0.35R profit
+ * - Stage 3 (>= 1.5R): Lock +0.8R profit
+ * - Stage 4 (>= 2.0R): Dynamic trail 45% behind peak favorable move (never loosens SL)
+ */
+export function evaluateTslLadderCandidate(params: {
+  side: 'BUY' | 'SELL';
+  entryPrice: number;
+  initialSlDistance: number;
+  currentSL: number;
+  liveLtp: number;
+  highestFavorablePrice: number;
+  lowestFavorablePrice: number;
+  currentStage: number;
+  tickSize: number;
+}): TslLadderDecision {
+  const tick = Number.isFinite(params.tickSize) && params.tickSize >= 0.01 ? params.tickSize : 0.05;
+  const oneR =
+    Number.isFinite(params.initialSlDistance) && params.initialSlDistance > 0
+      ? params.initialSlDistance
+      : 0;
+  const beBuffer = roundToOptionTick(
+    Math.max(tick * 2, params.entryPrice * TSL_BREAKEVEN_BUFFER_PCT),
+    tick
+  );
+
+  const peakFavorablePrice =
+    params.side === 'BUY'
+      ? Math.max(params.highestFavorablePrice || params.entryPrice, params.liveLtp, params.entryPrice)
+      : Math.min(
+          params.lowestFavorablePrice > 0 ? params.lowestFavorablePrice : params.entryPrice,
+          params.liveLtp,
+          params.entryPrice
+        );
+  const peakFavorableMovePoints =
+    params.side === 'BUY'
+      ? Math.max(0, Number((peakFavorablePrice - params.entryPrice).toFixed(4)))
+      : Math.max(0, Number((params.entryPrice - peakFavorablePrice).toFixed(4)));
+  const currentProfitPoints =
+    params.side === 'BUY'
+      ? Number((params.liveLtp - params.entryPrice).toFixed(2))
+      : Number((params.entryPrice - params.liveLtp).toFixed(2));
+  const rMultiple = oneR > 0 ? Number((peakFavorableMovePoints / oneR).toFixed(4)) : 0;
+
+  const isStage1Met =
+    oneR > 0
+      ? peakFavorableMovePoints >= oneR * TSL_BREAKEVEN_TRIGGER_R
+      : peakFavorableMovePoints >= TSL_FALLBACK_FIXED_BE_POINTS;
+
+  let desiredStage = Math.max(0, Math.min(4, Math.floor(params.currentStage || 0)));
+  let rawTargetSL = params.currentSL;
+  let reason = 'HOLD';
+
+  const applyMonotonic = (target: number, stageNum: number, label: string) => {
+    const rounded = roundToOptionTick(target, tick);
+    if (params.side === 'BUY') {
+      if (rounded > rawTargetSL) {
+        rawTargetSL = rounded;
+        reason = label;
+      }
+    } else if (rounded < rawTargetSL) {
+      rawTargetSL = rounded;
+      reason = label;
+    }
+    if (stageNum > desiredStage) desiredStage = stageNum;
+  };
+
+  if (isStage1Met) {
+    const beSL =
+      params.side === 'BUY'
+        ? params.entryPrice + beBuffer
+        : Math.max(tick, params.entryPrice - beBuffer);
+    applyMonotonic(beSL, 1, 'STAGE_1_BREAKEVEN_LOCK');
+  }
+
+  if (oneR > 0 && peakFavorableMovePoints >= oneR * TSL_LOCK_STAGE2_TRIGGER_R) {
+    const lock2 =
+      params.side === 'BUY'
+        ? params.entryPrice + oneR * TSL_LOCK_STAGE2_LOCK_R
+        : Math.max(tick, params.entryPrice - oneR * TSL_LOCK_STAGE2_LOCK_R);
+    applyMonotonic(lock2, 2, 'STAGE_2_LOCK_0.35R');
+  }
+
+  if (oneR > 0 && peakFavorableMovePoints >= oneR * TSL_LOCK_STAGE3_TRIGGER_R) {
+    const lock3 =
+      params.side === 'BUY'
+        ? params.entryPrice + oneR * TSL_LOCK_STAGE3_LOCK_R
+        : Math.max(tick, params.entryPrice - oneR * TSL_LOCK_STAGE3_LOCK_R);
+    applyMonotonic(lock3, 3, 'STAGE_3_LOCK_0.80R');
+  }
+
+  if (oneR > 0 && peakFavorableMovePoints >= oneR * TSL_DYNAMIC_STAGE4_TRIGGER_R) {
+    const trail4 =
+      params.side === 'BUY'
+        ? peakFavorablePrice - peakFavorableMovePoints * TSL_DYNAMIC_STAGE4_TRAIL_PCT
+        : peakFavorablePrice + peakFavorableMovePoints * TSL_DYNAMIC_STAGE4_TRAIL_PCT;
+    applyMonotonic(Math.max(tick, trail4), 4, 'STAGE_4_DYNAMIC_TRAIL_45PCT');
+  }
+
+  // Clamp strictly inside live LTP so Angel One modifyOrder never rejects trigger price
+  let candidateSL = rawTargetSL;
+  let isStrictlyBetter = false;
+  if (params.side === 'BUY') {
+    const maxSafeTrigger = roundToOptionTick(params.liveLtp - tick, tick);
+    if (candidateSL > maxSafeTrigger) {
+      candidateSL = maxSafeTrigger;
+    }
+    candidateSL = Math.max(params.currentSL, candidateSL);
+    isStrictlyBetter = candidateSL > params.currentSL + 0.009 && candidateSL <= maxSafeTrigger;
+  } else {
+    const minSafeTrigger = roundToOptionTick(params.liveLtp + tick, tick);
+    if (candidateSL < minSafeTrigger) {
+      candidateSL = minSafeTrigger;
+    }
+    candidateSL = Math.min(params.currentSL, candidateSL);
+    isStrictlyBetter = candidateSL < params.currentSL - 0.009 && candidateSL >= minSafeTrigger;
+  }
+
+  // Only promote stage when the resulting SL actually meets the stage threshold (never widen/fake lock)
+  const effectiveSL = isStrictlyBetter ? candidateSL : params.currentSL;
+  let confirmedStage = Math.max(0, Math.min(4, Math.floor(params.currentStage || 0)));
+  if (desiredStage >= 1) {
+    const lockedAtBe =
+      params.side === 'BUY'
+        ? effectiveSL >= params.entryPrice - 0.009
+        : effectiveSL <= params.entryPrice + 0.009;
+    if (lockedAtBe) {
+      confirmedStage = Math.max(confirmedStage, desiredStage);
+    }
+  }
+
+  return {
+    stage: confirmedStage,
+    candidateSL,
+    beBuffer,
+    peakFavorableMovePoints,
+    currentProfitPoints,
+    rMultiple,
+    isStrictlyBetter,
+    reason,
+  };
+}
+
+/**
+ * Time-Based Stagnation Exit (Anti-Theta Decay):
+ * Closes an open position cleanly if open > MAX_STAGNATION_MINUTES and still at tslStage === 0.
+ * Always verifies/cancels the pending broker SL first via atomic exit lock to avoid double exits.
+ */
+async function triggerStagnationExit(
+  pos: TrackedWebhookAtrPosition,
+  liveLtp: number,
+  openMinutes: number,
+  istDateStr: string
+): Promise<void> {
+  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+  const pnl =
+    pos.side === 'BUY'
+      ? (liveLtp - pos.entryPrice) * pos.quantity
+      : (pos.entryPrice - liveLtp) * pos.quantity;
+
+  let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
+  try {
+    lockRes = await acquireExitLockAndCancelBrokerSl(
+      {
+        tradeId: pos.tradeId,
+        engine: 'TRADINGVIEW_WEBHOOK',
+        tradingsymbol: pos.tradingsymbol,
+        slOrderId: pos.slOrderId,
+        reason: `TIME_STAGNATION_${openMinutes.toFixed(1)}M_STAGE_0`,
+        executionMode: pos.executionMode,
+      },
+      pos.ctx
+    );
+  } catch (cancelErr: any) {
+    console.error(
+      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=CANCEL_SL reason=${cancelErr?.message || String(cancelErr)}`
+    );
+    return;
+  }
+
+  if (lockRes.alreadyExecutedByBrokerSl) {
+    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+    console.log(
+      `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitId} note=BROKER_SL_ALREADY_FILLED`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'SL_HIT',
+      brokerSLStatus: 'SL_HIT',
+      exitOrderId: exitId,
+      exitPrice: lockRes.averagePrice || liveLtp,
+      exitReason: 'BROKER_SL_FILLED',
+    });
+    persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
+    adminTradingStrategyStore.recordTradeOutcome(istDateStr, pnl > 0 ? 'WIN' : 'SL');
+    trackedWebhookPositions.delete(pos.tradeId);
+    return;
+  }
+
+  if (!lockRes.acquired) {
+    return;
+  }
+
+  let exitOrderId: string | null = null;
+  let exitErr: string | null = null;
+  try {
+    const exitRes = await angelBrokerService.placeOrderLive(
+      {
+        symbol: pos.tradingsymbol,
+        symboltoken: pos.symboltoken,
+        side: exitSide,
+        quantity: pos.quantity,
+        lots: pos.lots,
+        exchange: pos.exchange,
+        variety: 'NORMAL',
+        producttype: pos.producttype,
+        duration: 'DAY',
+        ordertype: 'MARKET',
+        orderPurpose: 'SQUARE_OFF',
+        idempotencyKey: `STAG-EXIT-${pos.tradeId}`,
+      },
+      pos.ctx
+    );
+    if (exitRes.success && exitRes.orderId) {
+      exitOrderId = exitRes.orderId;
+    } else {
+      exitErr = exitRes.message || exitRes.errorCode || 'Stagnation exit rejected by broker';
+    }
+  } catch (err: any) {
+    exitErr = err?.message || String(err);
+  }
+
+  if (exitOrderId) {
+    console.log(
+      `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitOrderId}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'CLOSED',
+      brokerSLStatus: 'CLOSED',
+      exitOrderId,
+      exitPrice: liveLtp,
+      exitReason: `Time stagnation exit after ${openMinutes.toFixed(1)}m (tslStage=0, pnl=₹${pnl.toFixed(2)})`,
+    });
+    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TIME_STAGNATION_EXIT');
+    adminTradingStrategyStore.recordTradeOutcome(
+      istDateStr,
+      Math.abs(liveLtp - pos.entryPrice) <= pos.tickSize * 2 ? 'BREAKEVEN' : pnl > 0 ? 'WIN' : 'SL'
+    );
+    trackedWebhookPositions.delete(pos.tradeId);
+  } else {
+    console.error(
+      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=STAGNATION_EXIT openMinutes=${openMinutes.toFixed(1)} reason=${exitErr || 'UNKNOWN'}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'OPEN',
+      lastSlError: exitErr || 'Time stagnation exit failed; will retry on next poll',
+    });
+  }
+}
+
+/**
+ * Periodic rate-limited trade management & profit-lock trailing loop:
+ * 0. Immediate SL / TSL breach detection & protective exit across NSE, NFO, BFO, MCX.
+ * 1. Time-Based Stagnation Exit (anti-theta decay): closes if open > MAX_STAGNATION_MINUTES at tslStage === 0.
+ * 2. Optional Partial Profit Exit (default 50% qty at 1:2 R:R for lots >= 2), runner trails uncapped.
+ * 3. Step-Based Profit Lock Ladder (Stage 1 BE @ 0.5R, Stage 2 +0.35R @ 1.0R, Stage 3 +0.8R @ 1.5R,
+ *    Stage 4 dynamic 45% trail behind peak favorable move @ >= 2.0R — uncapped upside, monotonic).
+ * 4. Debounced, Order-Book-verified, retry-safe Angel One modifyOrder persisted to SQLite on every ratchet.
  */
 async function tickWebhookAtrTsl(): Promise<void> {
   if (watcherTickInFlight || trackedWebhookPositions.size === 0) return;
@@ -711,16 +1063,30 @@ async function tickWebhookAtrTsl(): Promise<void> {
           continue;
         }
 
-        let extremaChanged = false;
+        const currentProfitPoints =
+          pos.side === 'BUY'
+            ? Number((liveLtp - pos.entryPrice).toFixed(2))
+            : Number((pos.entryPrice - liveLtp).toFixed(2));
+        let stateChanged = Math.abs(currentProfitPoints - pos.currentProfitPoints) >= 0.05;
+        pos.currentProfitPoints = currentProfitPoints;
+
         if (liveLtp > pos.highestLTP) {
           pos.highestLTP = Number(liveLtp.toFixed(2));
-          extremaChanged = true;
+          stateChanged = true;
         }
         if (pos.lowestLTP <= 0 || liveLtp < pos.lowestLTP) {
           pos.lowestLTP = Number(liveLtp.toFixed(2));
-          extremaChanged = true;
+          stateChanged = true;
         }
-        if (extremaChanged) {
+        if (liveLtp > pos.highestFavorablePrice) {
+          pos.highestFavorablePrice = Number(liveLtp.toFixed(2));
+          stateChanged = true;
+        }
+        if (pos.lowestFavorablePrice <= 0 || liveLtp < pos.lowestFavorablePrice) {
+          pos.lowestFavorablePrice = Number(liveLtp.toFixed(2));
+          stateChanged = true;
+        }
+        if (stateChanged) {
           persistPositionToSqlite(pos, 'OPEN');
         }
 
@@ -732,20 +1098,14 @@ async function tickWebhookAtrTsl(): Promise<void> {
           continue;
         }
 
-        // Refresh 5m ATR(14) & EMA(9) smoothly via 60s cache
-        const ind = await fetchSymbolAtrAndEma9(
-          {
-            exchange: pos.exchange,
-            symboltoken: pos.symboltoken,
-            tradingsymbol: pos.tradingsymbol,
-          },
-          pos.ctx
-        );
-        const activeAtr = ind.atr && ind.atr > 0 ? ind.atr : pos.atr;
-        if (ind.atr && ind.atr > 0) pos.atr = ind.atr;
-        if (ind.ema9 && ind.ema9 > 0) pos.ema9 = ind.ema9;
+        // 1. TIME-BASED STAGNATION EXIT (Anti-Theta Decay: open > 20m AND still at tslStage === 0)
+        const openMinutes = Math.max(0, (nowMs - (pos.entryTimestamp || pos.registeredAtMs)) / 60_000);
+        if (openMinutes > MAX_STAGNATION_MINUTES && pos.tslStage === 0) {
+          await triggerStagnationExit(pos, liveLtp, openMinutes, istDateStr);
+          continue;
+        }
 
-        // 1. PARTIAL PROFIT EXIT (default: book 50% qty at 1:2 R:R; runner trails uncapped)
+        // 2. OPTIONAL PARTIAL PROFIT EXIT (default: book 50% qty at 1:2 R:R; runner trails uncapped)
         const partialTriggerPrice =
           pos.side === 'BUY'
             ? pos.entryPrice + pos.riskDistance * globalCfg.partialExitTriggerRr
@@ -794,155 +1154,198 @@ async function tickWebhookAtrTsl(): Promise<void> {
           }
         }
 
-        // 2. COMPUTE MONOTONIC CANDIDATE SL (Upward-only for BUY, Downward-only for SELL)
-        let candidateSL = pos.currentSL;
-        let isStrictlyBetter = false;
+        // 3. STEP-BASED PROFIT LOCK LADDER (Stage 1 BE -> Stage 2 +0.35R -> Stage 3 +0.8R -> Stage 4 45% trail)
+        const prevStage = Math.max(0, Math.min(4, Math.floor(pos.tslStage || 0)));
+        const ladder = evaluateTslLadderCandidate({
+          side: pos.side,
+          entryPrice: pos.entryPrice,
+          initialSlDistance: pos.initialSlDistance || pos.riskDistance,
+          currentSL: pos.currentSL,
+          liveLtp,
+          highestFavorablePrice: pos.highestFavorablePrice || pos.highestLTP,
+          lowestFavorablePrice: pos.lowestFavorablePrice || pos.lowestLTP,
+          currentStage: prevStage,
+          tickSize: pos.tickSize,
+        });
 
-        if (pos.side === 'BUY') {
-          const maxSafeTrigger = roundToOptionTick(liveLtp - pos.tickSize, pos.tickSize);
-          const beTriggerPrice = pos.entryPrice + pos.riskDistance * globalCfg.breakevenTriggerRr;
-          if (
-            globalCfg.autoBreakevenEnabled &&
-            !pos.breakevenApplied &&
-            pos.highestLTP >= beTriggerPrice
-          ) {
-            const beFloor = roundToOptionTick(pos.entryPrice + pos.tickSize, pos.tickSize);
-            if (beFloor > candidateSL && beFloor < maxSafeTrigger) {
-              candidateSL = beFloor;
-            }
-          }
-
-          const atrTrail = roundToOptionTick(
-            pos.highestLTP - globalCfg.trailingAtrMultiplier * activeAtr,
-            pos.tickSize
-          );
-          const ema9Trail =
-            pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
-          let modeTrail = atrTrail;
-          if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
-            modeTrail = ema9Trail;
-          } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
-            modeTrail = Math.max(atrTrail, ema9Trail);
-          }
-
-          if (modeTrail > candidateSL && modeTrail < maxSafeTrigger) {
-            candidateSL = modeTrail;
-          }
-          isStrictlyBetter = candidateSL > pos.currentSL + 0.009 && candidateSL < maxSafeTrigger;
-        } else {
-          const minSafeTrigger = roundToOptionTick(liveLtp + pos.tickSize, pos.tickSize);
-          const beTriggerPrice = pos.entryPrice - pos.riskDistance * globalCfg.breakevenTriggerRr;
-          if (
-            globalCfg.autoBreakevenEnabled &&
-            !pos.breakevenApplied &&
-            pos.lowestLTP <= beTriggerPrice
-          ) {
-            const beCeil = roundToOptionTick(
-              Math.max(pos.tickSize, pos.entryPrice - pos.tickSize),
-              pos.tickSize
-            );
-            if (beCeil < candidateSL && beCeil > minSafeTrigger) {
-              candidateSL = beCeil;
-            }
-          }
-
-          const atrTrail = roundToOptionTick(
-            pos.lowestLTP + globalCfg.trailingAtrMultiplier * activeAtr,
-            pos.tickSize
-          );
-          const ema9Trail =
-            pos.ema9 && pos.ema9 > 0 ? roundToOptionTick(pos.ema9, pos.tickSize) : null;
-          let modeTrail = atrTrail;
-          if (globalCfg.trailingSlMode === 'EMA9' && ema9Trail) {
-            modeTrail = ema9Trail;
-          } else if (globalCfg.trailingSlMode === 'ATR_OR_EMA9' && ema9Trail) {
-            modeTrail = Math.min(atrTrail, ema9Trail);
-          }
-
-          if (modeTrail < candidateSL && modeTrail > minSafeTrigger) {
-            candidateSL = modeTrail;
-          }
-          isStrictlyBetter = candidateSL < pos.currentSL - 0.009 && candidateSL > minSafeTrigger;
-        }
-
-        if (!isStrictlyBetter) {
+        if (!ladder.isStrictlyBetter) {
           continue;
         }
-        if (nowMs - pos.lastModifyAtMs < TSL_MODIFY_COOLDOWN_MS) {
-          continue;
+
+        const priceDelta = Math.abs(ladder.candidateSL - pos.currentSL);
+        const isStageUpgrade = ladder.stage > prevStage;
+        const minDelta = Math.max(pos.tickSize, TSL_MIN_MODIFY_DELTA_POINTS);
+
+        // Rate-limit debounce & minimum price-change threshold (never delay a stage lock upgrade)
+        if (!isStageUpgrade) {
+          if (priceDelta < minDelta) {
+            continue;
+          }
+          if (nowMs - pos.lastModifyAtMs < TSL_MODIFY_COOLDOWN_MS) {
+            continue;
+          }
         }
 
         const oldSL = pos.currentSL;
         pos.lastModifyAtMs = nowMs;
+        let brokerModifyOk = true;
 
-        // Modify live broker SL order if we hold a broker slOrderId; otherwise ratchet tracked local SL
+        // 4. VERIFY BROKER SL ORDER IS STILL OPEN & MODIFY WITH RETRY-SAFE TRY/CATCH
         if (pos.slOrderId && pos.executionMode === 'BROKER_LIVE') {
-          const trailRes = await trailBrokerSlUpwardOnly(
-            {
-              tradeId: pos.tradeId,
-              engine: 'TRADINGVIEW_WEBHOOK',
-              subscriberId: pos.subscriberId,
-              subscriberEmail: pos.subscriberEmail,
-              clientCode: pos.clientCode,
-              exchange: pos.exchange === 'NSE' ? 'NFO' : pos.exchange,
-              tradingsymbol: pos.tradingsymbol,
-              symboltoken: pos.symboltoken,
-              side: pos.side,
-              quantity: pos.quantity,
-              lots: pos.lots,
-              producttype: pos.producttype,
-              executionMode: pos.executionMode,
-              existingOrderId: pos.slOrderId,
-              currentActiveSL: oldSL,
-              newSL: candidateSL,
-              targetPrice: 0,
-              entryPrice: pos.entryPrice,
-            },
-            pos.ctx
-          );
-
-          if (trailRes.alreadyExecutedOnBroker) {
-            console.log(
-              `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${trailRes.slOrderId || pos.slOrderId}`
+          let skipModifyDueToClosedOrder = false;
+          try {
+            const obCheck = await angelBrokerService.verifyOrderInOrderBook(pos.slOrderId, pos.ctx);
+            if (obCheck.status === 'COMPLETE') {
+              console.log(
+                `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${pos.slOrderId}`
+              );
+              await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+                status: 'SL_HIT',
+                brokerSLStatus: 'SL_HIT',
+                exitOrderId: pos.slOrderId,
+                exitPrice: obCheck.averagePrice || liveLtp,
+                exitReason: 'BROKER_SL_FILLED',
+              });
+              persistPositionToSqlite(pos, 'CLOSED', pos.slOrderId, 'BROKER_SL_FILLED');
+              const isWin =
+                pos.side === 'BUY'
+                  ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+                  : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+              const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+              adminTradingStrategyStore.recordTradeOutcome(
+                istDateStr,
+                isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
+              );
+              trackedWebhookPositions.delete(tradeId);
+              continue;
+            }
+            if (obCheck.status === 'CANCELLED' || obCheck.status === 'REJECTED') {
+              console.warn(
+                `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} targetSl=${ladder.candidateSL.toFixed(2)} slOrderId=${pos.slOrderId} reason=BROKER_ORDER_${obCheck.status}_SWITCHING_LOCAL`
+              );
+              pos.slOrderId = null;
+              skipModifyDueToClosedOrder = true;
+            }
+          } catch (obErr: any) {
+            console.warn(
+              `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} targetSl=${ladder.candidateSL.toFixed(2)} slOrderId=${pos.slOrderId} reason=ORDERBOOK_CHECK_ERROR:${obErr?.message || String(obErr)}`
             );
-            persistPositionToSqlite(pos, 'CLOSED', trailRes.slOrderId || pos.slOrderId, 'BROKER_SL_FILLED');
-            const isWin =
-              pos.side === 'BUY'
-                ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
-                : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
-            const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
-            adminTradingStrategyStore.recordTradeOutcome(
-              istDateStr,
-              isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
-            );
-            trackedWebhookPositions.delete(tradeId);
-            continue;
           }
 
-          if (trailRes.applied) {
-            pos.currentSL = trailRes.activeSL;
-            if (trailRes.slOrderId) {
-              pos.slOrderId = trailRes.slOrderId;
+          if (!skipModifyDueToClosedOrder && pos.slOrderId) {
+            let appliedOnBroker = false;
+            for (let attempt = 1; attempt <= TSL_MODIFY_MAX_RETRIES; attempt++) {
+              try {
+                const trailRes = await trailBrokerSlUpwardOnly(
+                  {
+                    tradeId: pos.tradeId,
+                    engine: 'TRADINGVIEW_WEBHOOK',
+                    subscriberId: pos.subscriberId,
+                    subscriberEmail: pos.subscriberEmail,
+                    clientCode: pos.clientCode,
+                    exchange: pos.exchange === 'NSE' ? 'NFO' : pos.exchange,
+                    tradingsymbol: pos.tradingsymbol,
+                    symboltoken: pos.symboltoken,
+                    side: pos.side,
+                    quantity: pos.quantity,
+                    lots: pos.lots,
+                    producttype: pos.producttype,
+                    executionMode: pos.executionMode,
+                    existingOrderId: pos.slOrderId,
+                    currentActiveSL: oldSL,
+                    newSL: ladder.candidateSL,
+                    targetPrice: 0,
+                    entryPrice: pos.entryPrice,
+                  },
+                  pos.ctx
+                );
+
+                if (trailRes.alreadyExecutedOnBroker) {
+                  console.log(
+                    `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${trailRes.slOrderId || pos.slOrderId}`
+                  );
+                  persistPositionToSqlite(
+                    pos,
+                    'CLOSED',
+                    trailRes.slOrderId || pos.slOrderId,
+                    'BROKER_SL_FILLED'
+                  );
+                  const isWin =
+                    pos.side === 'BUY'
+                      ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+                      : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+                  const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+                  adminTradingStrategyStore.recordTradeOutcome(
+                    istDateStr,
+                    isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
+                  );
+                  trackedWebhookPositions.delete(tradeId);
+                  appliedOnBroker = true;
+                  skipModifyDueToClosedOrder = true;
+                  break;
+                }
+
+                if (trailRes.applied) {
+                  pos.currentSL = trailRes.activeSL;
+                  if (trailRes.slOrderId) {
+                    pos.slOrderId = trailRes.slOrderId;
+                  }
+                  appliedOnBroker = true;
+                  console.log(
+                    `[TSL_UPDATE_OK] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)} slOrderId=${pos.slOrderId || 'LOCAL'} ltp=${liveLtp.toFixed(2)} rMultiple=${ladder.rMultiple.toFixed(2)} reason=${ladder.reason} attempt=${attempt}`
+                  );
+                  break;
+                }
+
+                console.warn(
+                  `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} targetSl=${ladder.candidateSL.toFixed(2)} slOrderId=${pos.slOrderId} attempt=${attempt}/${TSL_MODIFY_MAX_RETRIES} reason=${trailRes.message}`
+                );
+              } catch (modErr: any) {
+                console.error(
+                  `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} targetSl=${ladder.candidateSL.toFixed(2)} slOrderId=${pos.slOrderId} attempt=${attempt}/${TSL_MODIFY_MAX_RETRIES} reason=${modErr?.message || String(modErr)}`
+                );
+              }
+              if (attempt < TSL_MODIFY_MAX_RETRIES) {
+                await new Promise((r) => setTimeout(r, 500));
+              }
+            }
+
+            if (skipModifyDueToClosedOrder && !trackedWebhookPositions.has(tradeId)) {
+              continue;
+            }
+            if (!appliedOnBroker) {
+              brokerModifyOk = false;
+              // Keep monotonic local SL active so immediate breach exit still protects capital
+              pos.currentSL = ladder.candidateSL;
             }
           } else {
-            // Keep monotonic tracked local SL so breach protection still fires immediately on reversal
-            pos.currentSL = candidateSL;
+            pos.currentSL = ladder.candidateSL;
           }
         } else {
-          pos.currentSL = candidateSL;
+          pos.currentSL = ladder.candidateSL;
+          console.log(
+            `[TSL_UPDATE_OK] symbol=${pos.tradingsymbol} stage=${ladder.stage} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)} slOrderId=LOCAL ltp=${liveLtp.toFixed(2)} rMultiple=${ladder.rMultiple.toFixed(2)} reason=${ladder.reason}`
+          );
         }
 
+        // Strict monotonic stage & breakeven tracking
+        pos.tslStage = Math.max(prevStage, ladder.stage);
         if (
-          (pos.side === 'BUY' && pos.currentSL >= pos.entryPrice) ||
-          (pos.side === 'SELL' && pos.currentSL <= pos.entryPrice)
+          (pos.side === 'BUY' && pos.currentSL >= pos.entryPrice - 0.009) ||
+          (pos.side === 'SELL' && pos.currentSL <= pos.entryPrice + 0.009)
         ) {
           pos.breakevenApplied = true;
+        }
+        if (prevStage === 0 && pos.tslStage >= 1) {
+          console.log(
+            `[TSL_BREAKEVEN_LOCK] symbol=${pos.tradingsymbol} newSl=${pos.currentSL.toFixed(2)} entry=${pos.entryPrice.toFixed(2)} buffer=${ladder.beBuffer.toFixed(2)} rMultiple=${ladder.rMultiple.toFixed(2)}`
+          );
         }
 
         pos.tslStep = Math.max(0, Math.floor(pos.tslStep || 0)) + 1;
         persistPositionToSqlite(pos, 'OPEN');
         console.log(
-          `[TV_WEBHOOK][TSL_UPDATE] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)} tslStep=${pos.tslStep} slOrderId=${pos.slOrderId || 'LOCAL'}`
+          `[TV_WEBHOOK][TSL_UPDATE] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)} tslStep=${pos.tslStep} tslStage=${pos.tslStage} slOrderId=${pos.slOrderId || 'LOCAL'} brokerSynced=${brokerModifyOk}`
         );
         console.log(
           `[TSL_MONITOR][RATCHET] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} oldSl=${oldSL.toFixed(2)} newSl=${pos.currentSL.toFixed(2)}`
@@ -1166,6 +1569,11 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       };
 
     const activeSL = finalSlGuardRes.activeSL || initialSL;
+    const entryTimestamp = Date.now();
+    const initialSlDistance = Math.max(
+      tickSize,
+      Number(Math.abs(entryPrice - activeSL).toFixed(2)) || riskDistance
+    );
     const basePos: TrackedWebhookAtrPosition = {
       tradeId: params.tradeId,
       subscriberId: params.subscriberId,
@@ -1193,13 +1601,19 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       currentSL: activeSL,
       highestLTP: entryPrice,
       lowestLTP: entryPrice,
+      highestFavorablePrice: entryPrice,
+      lowestFavorablePrice: entryPrice,
+      initialSlDistance,
+      currentProfitPoints: 0,
+      entryTimestamp,
+      tslStage: 0,
       breakevenApplied: false,
       partialExitApplied: false,
       partialExitOrderId: null,
       tslStep: 0,
       tickSize,
-      lastModifyAtMs: Date.now(),
-      registeredAtMs: Date.now(),
+      lastModifyAtMs: entryTimestamp,
+      registeredAtMs: entryTimestamp,
       ctx,
     };
 
