@@ -61,6 +61,10 @@ export interface ActiveTradeSlRecord {
   exitPrice: number | null;
   exitReason: string | null;
   status: 'OPEN' | 'CLOSED' | 'EMERGENCY_EXITED' | 'SL_HIT';
+  peakProfit?: number;
+  floorProfit?: number | null;
+  profitLockActive?: boolean;
+  profitLockClosing?: boolean;
   createdAtIso: string;
   updatedAtIso: string;
 }
@@ -398,6 +402,10 @@ export async function placeInitialBrokerSlWithFailClosed(
     exitPrice: null,
     exitReason: null,
     status: 'OPEN',
+    peakProfit: 0,
+    floorProfit: null,
+    profitLockActive: false,
+    profitLockClosing: false,
     createdAtIso: nowIso,
     updatedAtIso: nowIso,
   };
@@ -1050,6 +1058,53 @@ export async function releaseExitLockAndFinalizeTrade(
       );
   } catch {
     // non-fatal
+  }
+}
+
+export async function updateTradeProfitLockFields(
+  tradeId: string,
+  patch: {
+    peakProfit?: number;
+    floorProfit?: number | null;
+    profitLockActive?: boolean;
+    profitLockClosing?: boolean;
+  }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const existing = activeTradesMirror.get(tradeId);
+  if (existing) {
+    mirrorUpsertTrade({
+      ...existing,
+      ...(patch.peakProfit !== undefined ? { peakProfit: patch.peakProfit } : {}),
+      ...(patch.floorProfit !== undefined ? { floorProfit: patch.floorProfit } : {}),
+      ...(patch.profitLockActive !== undefined ? { profitLockActive: patch.profitLockActive } : {}),
+      ...(patch.profitLockClosing !== undefined ? { profitLockClosing: patch.profitLockClosing } : {}),
+      updatedAtIso: nowIso,
+    });
+  }
+
+  const db = safeGetDb();
+  if (!db) return;
+  try {
+    await db
+      .collection(ACTIVE_TRADES_COLLECTION)
+      .doc(sanitizeFirestoreTradeId(tradeId))
+      .set(
+        {
+          tradeId,
+          ...(patch.peakProfit !== undefined ? { peakProfit: patch.peakProfit } : {}),
+          ...(patch.floorProfit !== undefined ? { floorProfit: patch.floorProfit } : {}),
+          ...(patch.profitLockActive !== undefined ? { profitLockActive: patch.profitLockActive } : {}),
+          ...(patch.profitLockClosing !== undefined ? { profitLockClosing: patch.profitLockClosing } : {}),
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+  } catch (err: any) {
+    console.warn(
+      `[PROFIT_LOCK_DB_WARN] tradeId=${tradeId} reason=${err?.message || String(err)}`
+    );
   }
 }
 

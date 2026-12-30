@@ -1,10 +1,14 @@
 import { angelBrokerService, type AngelBrokerSessionContext } from './angelBrokerService';
 import {
+  ACTIVE_TRADES_COLLECTION,
   acquireExitLockAndCancelBrokerSl,
   placeInitialBrokerSlWithFailClosed,
   releaseExitLockAndFinalizeTrade,
   trailBrokerSlUpwardOnly,
+  updateTradeProfitLockFields,
+  type ActiveTradeSlRecord,
 } from './brokerStopLossGuard';
+import { getAdminFirestore } from './firebaseAdminFirestore';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import { getIstClockParts } from './globalRiskProtectionService';
 import { getDb } from './db';
@@ -89,10 +93,49 @@ interface TrackedWebhookAtrPosition {
   partialExitApplied: boolean;
   partialExitOrderId: string | null;
   tslStep: number;
+  peakProfit: number;
+  floorProfit: number | null;
+  profitLockActive: boolean;
+  profitLockClosing: boolean;
   tickSize: number;
   lastModifyAtMs: number;
   registeredAtMs: number;
   ctx?: AngelBrokerSessionContext;
+}
+
+/**
+ * Central ₹-based Profit-Floor Ratchet (One-Way Trailing Profit Lock) thresholds.
+ * Edit these values in one place to tune per-trade MTM profit protection.
+ */
+export const PROFIT_FLOOR_RATCHET_CONFIG = {
+  breakevenTriggerInr: 1000, // Tier 1: peakProfit >= ₹1,000 -> lock ₹150 break-even+ buffer
+  breakevenFloorInr: 150,
+  tier2TriggerInr: 2000, // Tier 2: ₹2,000–₹3,499 -> lock 50% of peakProfit
+  tier2LockPct: 0.5,
+  tier3TriggerInr: 3500, // Tier 3: ₹3,500–₹4,999 -> lock 60% of peakProfit
+  tier3LockPct: 0.6,
+  tier4TriggerInr: 5000, // Tier 4: >= ₹5,000 -> trail (peakProfit - ₹1,200), uncapped upside
+  tier4TrailBufferInr: 1200,
+} as const;
+
+/**
+ * Pure one-way ₹ Profit-Floor calculation from peak unrealized profit.
+ * Returns null below Tier 1 so initial SL remains in control.
+ */
+export function calculateProfitFloor(peakProfit: number): number | null {
+  if (!Number.isFinite(peakProfit) || peakProfit < PROFIT_FLOOR_RATCHET_CONFIG.breakevenTriggerInr) {
+    return null;
+  }
+  if (peakProfit < PROFIT_FLOOR_RATCHET_CONFIG.tier2TriggerInr) {
+    return PROFIT_FLOOR_RATCHET_CONFIG.breakevenFloorInr;
+  }
+  if (peakProfit < PROFIT_FLOOR_RATCHET_CONFIG.tier3TriggerInr) {
+    return Math.floor(peakProfit * PROFIT_FLOOR_RATCHET_CONFIG.tier2LockPct);
+  }
+  if (peakProfit < PROFIT_FLOOR_RATCHET_CONFIG.tier4TriggerInr) {
+    return Math.floor(peakProfit * PROFIT_FLOOR_RATCHET_CONFIG.tier3LockPct);
+  }
+  return Math.floor(peakProfit - PROFIT_FLOOR_RATCHET_CONFIG.tier4TrailBufferInr);
 }
 
 const INDICATOR_CACHE_TTL_MS = 60_000;
@@ -111,12 +154,34 @@ const TSL_DYNAMIC_STAGE4_TRAIL_PCT = 0.45; // 40%–50% behind peak favorable mo
 const TSL_MODIFY_MAX_RETRIES = 2;
 export const MAX_STAGNATION_MINUTES = 20;
 const MAX_POSITION_WATCH_AGE_MS = 24 * 60 * 60 * 1000;
+const STATIC_IP_EXIT_RETRY_COOLDOWN_MS = 5 * 60_000;
 
 const indicatorCache = new Map<
   string,
   { atr: number | null; ema9: number | null; cachedAtMs: number }
 >();
 const trackedWebhookPositions = new Map<string, TrackedWebhookAtrPosition>();
+const exitRetryBlockedUntilMs = new Map<string, number>();
+
+function isStaticIpGateError(msg: string | null | undefined): boolean {
+  return /STATIC IP VERIFICATION FAILED|IP_MISMATCH/i.test(String(msg || ''));
+}
+
+function isExitRetryCoolingDown(tradeId: string): boolean {
+  const blockedUntil = exitRetryBlockedUntilMs.get(tradeId);
+  if (!blockedUntil) return false;
+  if (Date.now() >= blockedUntil) {
+    exitRetryBlockedUntilMs.delete(tradeId);
+    return false;
+  }
+  return true;
+}
+
+function maybeBackoffStaticIpExit(tradeId: string, errMsg: string | null | undefined): void {
+  if (isStaticIpGateError(errMsg)) {
+    exitRetryBlockedUntilMs.set(tradeId, Date.now() + STATIC_IP_EXIT_RETRY_COOLDOWN_MS);
+  }
+}
 
 let schemaReady = false;
 let watcherTimer: ReturnType<typeof setInterval> | null = null;
@@ -165,6 +230,10 @@ function ensureTslTableSchema(): void {
         lowest_favorable_price REAL NOT NULL DEFAULT 0,
         current_profit_points REAL NOT NULL DEFAULT 0,
         entry_timestamp INTEGER NOT NULL DEFAULT 0,
+        peak_profit REAL NOT NULL DEFAULT 0,
+        floor_profit REAL,
+        profit_lock_active INTEGER NOT NULL DEFAULT 0,
+        profit_lock_closing INTEGER NOT NULL DEFAULT 0,
         tick_size REAL NOT NULL DEFAULT 0.05,
         last_modify_at_ms INTEGER NOT NULL,
         registered_at_ms INTEGER NOT NULL,
@@ -183,6 +252,10 @@ function ensureTslTableSchema(): void {
       `ALTER TABLE webhook_tsl_positions ADD COLUMN lowest_favorable_price REAL NOT NULL DEFAULT 0;`,
       `ALTER TABLE webhook_tsl_positions ADD COLUMN current_profit_points REAL NOT NULL DEFAULT 0;`,
       `ALTER TABLE webhook_tsl_positions ADD COLUMN entry_timestamp INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN peak_profit REAL NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN floor_profit REAL;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN profit_lock_active INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE webhook_tsl_positions ADD COLUMN profit_lock_closing INTEGER NOT NULL DEFAULT 0;`,
     ];
     for (const sql of migrations) {
       try {
@@ -216,6 +289,7 @@ function persistPositionToSqlite(
         breakeven_applied, partial_exit_applied, partial_exit_order_id, tsl_step,
         tsl_stage, initial_sl_distance, highest_favorable_price, lowest_favorable_price,
         current_profit_points, entry_timestamp,
+        peak_profit, floor_profit, profit_lock_active, profit_lock_closing,
         tick_size, last_modify_at_ms, registered_at_ms,
         status, exit_order_id, closed_reason, updated_at
       ) VALUES (
@@ -227,6 +301,7 @@ function persistPositionToSqlite(
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?
       )
@@ -250,6 +325,10 @@ function persistPositionToSqlite(
         lowest_favorable_price = excluded.lowest_favorable_price,
         current_profit_points = excluded.current_profit_points,
         entry_timestamp = excluded.entry_timestamp,
+        peak_profit = excluded.peak_profit,
+        floor_profit = excluded.floor_profit,
+        profit_lock_active = excluded.profit_lock_active,
+        profit_lock_closing = excluded.profit_lock_closing,
         last_modify_at_ms = excluded.last_modify_at_ms,
         status = excluded.status,
         exit_order_id = COALESCE(excluded.exit_order_id, webhook_tsl_positions.exit_order_id),
@@ -293,6 +372,10 @@ function persistPositionToSqlite(
       Number((pos.lowestFavorablePrice || pos.lowestLTP || pos.entryPrice).toFixed(2)),
       Number((pos.currentProfitPoints || 0).toFixed(2)),
       Math.max(0, Math.floor(pos.entryTimestamp || pos.registeredAtMs)),
+      Number((pos.peakProfit || 0).toFixed(2)),
+      pos.floorProfit !== null && Number.isFinite(pos.floorProfit) ? pos.floorProfit : null,
+      pos.profitLockActive ? 1 : 0,
+      pos.profitLockClosing ? 1 : 0,
       pos.tickSize,
       pos.lastModifyAtMs,
       pos.registeredAtMs,
@@ -405,6 +488,13 @@ export function hydrateWebhookAtrTslWatcherOnBoot(): number {
         partialExitApplied: Number(row.partial_exit_applied || 0) === 1,
         partialExitOrderId: row.partial_exit_order_id ? String(row.partial_exit_order_id) : null,
         tslStep: Math.max(0, Math.floor(Number(row.tsl_step || 0))),
+        peakProfit: Number.isFinite(Number(row.peak_profit)) ? Math.max(0, Number(row.peak_profit)) : 0,
+        floorProfit:
+          row.floor_profit !== null && row.floor_profit !== undefined && Number.isFinite(Number(row.floor_profit))
+            ? Number(row.floor_profit)
+            : null,
+        profitLockActive: Number(row.profit_lock_active || 0) === 1,
+        profitLockClosing: Number(row.profit_lock_closing || 0) === 1,
         tickSize: Math.max(0.01, Number(row.tick_size || 0.05)),
         lastModifyAtMs: Number(row.last_modify_at_ms || 0),
         registeredAtMs,
@@ -419,10 +509,136 @@ export function hydrateWebhookAtrTslWatcherOnBoot(): number {
       ensureWatcherLoopRunning();
       console.log(`[TSL_MONITOR][HYDRATED] openPositions=${hydrated} pollMs=${TSL_POLL_INTERVAL_MS}`);
     }
+
+    // Also rehydrate locked peakProfit / floorProfit from Firestore on startup so a restart never loses floors
+    void rehydrateProfitFloorsFromFirestoreOnBoot();
   } catch (err: any) {
     console.error(`[TSL_MONITOR][HYDRATE_ERROR] reason=${err?.message || String(err)}`);
   }
   return hydrated;
+}
+
+/**
+ * Merges persisted peakProfit / floorProfit / profitLockActive / profitLockClosing from Firestore
+ * `active_trades` (bounded query) into active tracked positions on container startup.
+ */
+export async function rehydrateProfitFloorsFromFirestoreOnBoot(): Promise<number> {
+  let restored = 0;
+  try {
+    const db = getAdminFirestore();
+    const snap = await db
+      .collection(ACTIVE_TRADES_COLLECTION)
+      .where('status', '==', 'OPEN')
+      .limit(100)
+      .get();
+
+    for (const docSnap of snap.docs) {
+      const d = docSnap.data() as ActiveTradeSlRecord;
+      if (!d || !d.tradeId) continue;
+      const fsPeak = Number.isFinite(Number(d.peakProfit)) ? Math.max(0, Number(d.peakProfit)) : 0;
+      const fsFloor =
+        d.floorProfit !== null && d.floorProfit !== undefined && Number.isFinite(Number(d.floorProfit))
+          ? Number(d.floorProfit)
+          : null;
+      const fsActive = Boolean(d.profitLockActive) && fsFloor !== null;
+      const fsClosing = Boolean(d.profitLockClosing);
+
+      const existing = trackedWebhookPositions.get(d.tradeId);
+      if (existing) {
+        let updated = false;
+        if (fsPeak > existing.peakProfit) {
+          existing.peakProfit = fsPeak;
+          updated = true;
+        }
+        if (fsFloor !== null && (existing.floorProfit === null || fsFloor > existing.floorProfit)) {
+          existing.floorProfit = fsFloor;
+          existing.profitLockActive = true;
+          updated = true;
+        } else if (fsActive && existing.floorProfit !== null && !existing.profitLockActive) {
+          existing.profitLockActive = true;
+          updated = true;
+        }
+        if (fsClosing && !existing.profitLockClosing) {
+          existing.profitLockClosing = true;
+          updated = true;
+        }
+        if (updated) {
+          persistPositionToSqlite(existing, 'OPEN');
+          restored += 1;
+        }
+        continue;
+      }
+
+      // If SQLite was ephemeral (e.g. fresh Cloud Run container) and this trade belongs to the webhook watcher, rehydrate it
+      if (
+        d.engine === 'TRADINGVIEW_WEBHOOK' &&
+        d.entryPrice > 0 &&
+        d.quantity > 0 &&
+        d.tradingsymbol &&
+        d.symboltoken
+      ) {
+        const createdMs = Date.parse(d.createdAtIso || '') || Date.now();
+        if (Date.now() - createdMs > MAX_POSITION_WATCH_AGE_MS) continue;
+        const pos: TrackedWebhookAtrPosition = {
+          tradeId: d.tradeId,
+          subscriberId: d.subscriberId || 'ADMIN',
+          subscriberEmail: d.subscriberEmail || '',
+          clientCode: d.clientCode || null,
+          exchange: d.exchange === 'MCX' ? 'MCX' : d.exchange === 'BFO' ? 'BFO' : 'NFO',
+          tradingsymbol: d.tradingsymbol,
+          symboltoken: d.symboltoken,
+          underlyingSymbol: d.tradingsymbol,
+          side: d.side === 'SELL' ? 'SELL' : 'BUY',
+          quantity: Math.max(1, d.quantity),
+          lots: Math.max(1, d.lots || 1),
+          lotSize: Math.max(1, Math.round(d.quantity / Math.max(1, d.lots || 1))),
+          producttype: d.producttype === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY',
+          executionMode: d.executionMode === 'PAPER_TRADING' ? 'PAPER_TRADING' : 'BROKER_LIVE',
+          entryOrderId: d.entryOrderId || d.tradeId,
+          slOrderId: d.slOrderId || null,
+          entryPrice: d.entryPrice,
+          riskDistance: Math.max(0.05, Math.abs(d.entryPrice - d.initialSL) || 0.05),
+          atr: 0,
+          ema9: null,
+          atrMultiplier: 1.5,
+          slSource: 'default',
+          initialSL: d.initialSL,
+          currentSL: d.activeSL || d.initialSL,
+          highestLTP: d.entryPrice,
+          lowestLTP: d.entryPrice,
+          highestFavorablePrice: d.entryPrice,
+          lowestFavorablePrice: d.entryPrice,
+          initialSlDistance: Math.max(0.05, Math.abs(d.entryPrice - d.initialSL) || 0.05),
+          currentProfitPoints: 0,
+          entryTimestamp: createdMs,
+          tslStage: fsActive ? 1 : 0,
+          breakevenApplied: fsActive,
+          partialExitApplied: false,
+          partialExitOrderId: null,
+          tslStep: 0,
+          peakProfit: fsPeak,
+          floorProfit: fsFloor,
+          profitLockActive: fsActive,
+          profitLockClosing: fsClosing,
+          tickSize: 0.05,
+          lastModifyAtMs: Date.now(),
+          registeredAtMs: createdMs,
+          ctx: buildBrokerCtx(d.subscriberId || 'ADMIN', d.subscriberEmail || ''),
+        };
+        trackedWebhookPositions.set(pos.tradeId, pos);
+        persistPositionToSqlite(pos, 'OPEN');
+        restored += 1;
+      }
+    }
+
+    if (restored > 0) {
+      ensureWatcherLoopRunning();
+      console.log(`[PROFIT_LOCK_REHYDRATED] count=${restored}`);
+    }
+  } catch (err: any) {
+    console.warn(`[PROFIT_LOCK_REHYDRATE_WARN] reason=${err?.message || String(err)}`);
+  }
+  return restored;
 }
 
 export function roundToOptionTick(value: number, tick = 0.05): number {
@@ -605,6 +821,10 @@ export function getWebhookAtrSlWatcherStatus(): {
     breakevenApplied: boolean;
     partialExitApplied: boolean;
     tslStep: number;
+    peakProfit: number;
+    floorProfit: number | null;
+    profitLockActive: boolean;
+    profitLockClosing: boolean;
     atrSource: string;
   }>;
 } {
@@ -633,6 +853,10 @@ export function getWebhookAtrSlWatcherStatus(): {
       breakevenApplied: p.breakevenApplied,
       partialExitApplied: p.partialExitApplied,
       tslStep: p.tslStep,
+      peakProfit: p.peakProfit,
+      floorProfit: p.floorProfit,
+      profitLockActive: p.profitLockActive,
+      profitLockClosing: p.profitLockClosing,
       atrSource: p.slSource,
     })),
   };
@@ -657,6 +881,9 @@ async function triggerBreachExit(
   liveLtp: number,
   istDateStr: string
 ): Promise<void> {
+  if (isExitRetryCoolingDown(pos.tradeId)) {
+    return;
+  }
   const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
   const lockRes = await acquireExitLockAndCancelBrokerSl(
     {
@@ -689,6 +916,7 @@ async function triggerBreachExit(
         : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
     const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
     adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
     trackedWebhookPositions.delete(pos.tradeId);
     return;
   }
@@ -699,31 +927,35 @@ async function triggerBreachExit(
 
   let exitOrderId: string | null = null;
   let exitErr: string | null = null;
-  try {
-    const exitRes = await angelBrokerService.placeOrderLive(
-      {
-        symbol: pos.tradingsymbol,
-        symboltoken: pos.symboltoken,
-        side: exitSide,
-        quantity: pos.quantity,
-        lots: pos.lots,
-        exchange: pos.exchange,
-        variety: 'NORMAL',
-        producttype: pos.producttype,
-        duration: 'DAY',
-        ordertype: 'MARKET',
-        orderPurpose: 'SL_EXIT',
-        idempotencyKey: `TSL-EXIT-${pos.tradeId}`,
-      },
-      pos.ctx
-    );
-    if (exitRes.success && exitRes.orderId) {
-      exitOrderId = exitRes.orderId;
-    } else {
-      exitErr = exitRes.message || exitRes.errorCode || 'TSL exit rejected by broker';
+  if (pos.executionMode !== 'BROKER_LIVE') {
+    exitOrderId = `PAPER-TSL-EXIT-${Date.now()}`;
+  } else {
+    try {
+      const exitRes = await angelBrokerService.placeOrderLive(
+        {
+          symbol: pos.tradingsymbol,
+          symboltoken: pos.symboltoken,
+          side: exitSide,
+          quantity: pos.quantity,
+          lots: pos.lots,
+          exchange: pos.exchange,
+          variety: 'NORMAL',
+          producttype: pos.producttype,
+          duration: 'DAY',
+          ordertype: 'MARKET',
+          orderPurpose: 'SL_EXIT',
+          idempotencyKey: `TSL-EXIT-${pos.tradeId}`,
+        },
+        pos.ctx
+      );
+      if (exitRes.success && exitRes.orderId) {
+        exitOrderId = exitRes.orderId;
+      } else {
+        exitErr = exitRes.message || exitRes.errorCode || 'TSL exit rejected by broker';
+      }
+    } catch (err: any) {
+      exitErr = err?.message || String(err);
     }
-  } catch (err: any) {
-    exitErr = err?.message || String(err);
   }
 
   if (exitOrderId) {
@@ -744,8 +976,10 @@ async function triggerBreachExit(
         : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
     const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
     adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
     trackedWebhookPositions.delete(pos.tradeId);
   } else {
+    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
     console.error(
       `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=FAILED reason=${exitErr || 'UNKNOWN'}`
     );
@@ -923,6 +1157,9 @@ async function triggerStagnationExit(
   openMinutes: number,
   istDateStr: string
 ): Promise<void> {
+  if (isExitRetryCoolingDown(pos.tradeId)) {
+    return;
+  }
   const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
   const pnl =
     pos.side === 'BUY'
@@ -943,8 +1180,10 @@ async function triggerStagnationExit(
       pos.ctx
     );
   } catch (cancelErr: any) {
+    const cancelMsg = cancelErr?.message || String(cancelErr);
+    maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
     console.error(
-      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=CANCEL_SL reason=${cancelErr?.message || String(cancelErr)}`
+      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=CANCEL_SL reason=${cancelMsg}`
     );
     return;
   }
@@ -963,6 +1202,7 @@ async function triggerStagnationExit(
     });
     persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
     adminTradingStrategyStore.recordTradeOutcome(istDateStr, pnl > 0 ? 'WIN' : 'SL');
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
     trackedWebhookPositions.delete(pos.tradeId);
     return;
   }
@@ -973,31 +1213,35 @@ async function triggerStagnationExit(
 
   let exitOrderId: string | null = null;
   let exitErr: string | null = null;
-  try {
-    const exitRes = await angelBrokerService.placeOrderLive(
-      {
-        symbol: pos.tradingsymbol,
-        symboltoken: pos.symboltoken,
-        side: exitSide,
-        quantity: pos.quantity,
-        lots: pos.lots,
-        exchange: pos.exchange,
-        variety: 'NORMAL',
-        producttype: pos.producttype,
-        duration: 'DAY',
-        ordertype: 'MARKET',
-        orderPurpose: 'SQUARE_OFF',
-        idempotencyKey: `STAG-EXIT-${pos.tradeId}`,
-      },
-      pos.ctx
-    );
-    if (exitRes.success && exitRes.orderId) {
-      exitOrderId = exitRes.orderId;
-    } else {
-      exitErr = exitRes.message || exitRes.errorCode || 'Stagnation exit rejected by broker';
+  if (pos.executionMode !== 'BROKER_LIVE') {
+    exitOrderId = `PAPER-STAG-EXIT-${Date.now()}`;
+  } else {
+    try {
+      const exitRes = await angelBrokerService.placeOrderLive(
+        {
+          symbol: pos.tradingsymbol,
+          symboltoken: pos.symboltoken,
+          side: exitSide,
+          quantity: pos.quantity,
+          lots: pos.lots,
+          exchange: pos.exchange,
+          variety: 'NORMAL',
+          producttype: pos.producttype,
+          duration: 'DAY',
+          ordertype: 'MARKET',
+          orderPurpose: 'SQUARE_OFF',
+          idempotencyKey: `STAG-EXIT-${pos.tradeId}`,
+        },
+        pos.ctx
+      );
+      if (exitRes.success && exitRes.orderId) {
+        exitOrderId = exitRes.orderId;
+      } else {
+        exitErr = exitRes.message || exitRes.errorCode || 'Stagnation exit rejected by broker';
+      }
+    } catch (err: any) {
+      exitErr = err?.message || String(err);
     }
-  } catch (err: any) {
-    exitErr = err?.message || String(err);
   }
 
   if (exitOrderId) {
@@ -1016,14 +1260,153 @@ async function triggerStagnationExit(
       istDateStr,
       Math.abs(liveLtp - pos.entryPrice) <= pos.tickSize * 2 ? 'BREAKEVEN' : pnl > 0 ? 'WIN' : 'SL'
     );
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
     trackedWebhookPositions.delete(pos.tradeId);
   } else {
+    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
     console.error(
       `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=STAGNATION_EXIT openMinutes=${openMinutes.toFixed(1)} reason=${exitErr || 'UNKNOWN'}`
     );
     await releaseExitLockAndFinalizeTrade(pos.tradeId, {
       status: 'OPEN',
       lastSlError: exitErr || 'Time stagnation exit failed; will retry on next poll',
+    });
+  }
+}
+
+/**
+ * Hard ₹ Profit-Floor Exit:
+ * Triggered immediately when live MTM profit drops to or below the locked-in one-way floorProfit.
+ * Cancels any pending broker SL order first via atomic exit lock, exits at market, and marks "PROFIT_FLOOR_HIT".
+ */
+async function triggerProfitFloorExit(
+  pos: TrackedWebhookAtrPosition,
+  liveLtp: number,
+  currentProfitInr: number,
+  istDateStr: string
+): Promise<void> {
+  if (isExitRetryCoolingDown(pos.tradeId)) {
+    pos.profitLockClosing = false;
+    return;
+  }
+  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+
+  let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
+  try {
+    lockRes = await acquireExitLockAndCancelBrokerSl(
+      {
+        tradeId: pos.tradeId,
+        engine: 'TRADINGVIEW_WEBHOOK',
+        tradingsymbol: pos.tradingsymbol,
+        slOrderId: pos.slOrderId,
+        reason: 'PROFIT_FLOOR_HIT',
+        executionMode: pos.executionMode,
+      },
+      pos.ctx
+    );
+  } catch (cancelErr: any) {
+    const cancelMsg = cancelErr?.message || String(cancelErr);
+    maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
+    pos.profitLockClosing = false;
+    persistPositionToSqlite(pos, 'OPEN');
+    await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
+    console.error(
+      `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} reason=${cancelMsg}`
+    );
+    return;
+  }
+
+  if (lockRes.alreadyExecutedByBrokerSl) {
+    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'SL_HIT',
+      brokerSLStatus: 'SL_HIT',
+      exitOrderId: exitId,
+      exitPrice: lockRes.averagePrice || liveLtp,
+      exitReason: 'PROFIT_FLOOR_HIT',
+    });
+    persistPositionToSqlite(pos, 'CLOSED', exitId, 'PROFIT_FLOOR_HIT');
+    adminTradingStrategyStore.recordTradeOutcome(
+      istDateStr,
+      currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
+    );
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
+    trackedWebhookPositions.delete(pos.tradeId);
+    return;
+  }
+
+  if (!lockRes.acquired) {
+    pos.profitLockClosing = false;
+    persistPositionToSqlite(pos, 'OPEN');
+    return;
+  }
+
+  let exitOrderId: string | null = null;
+  let exitErr: string | null = null;
+  if (pos.executionMode !== 'BROKER_LIVE') {
+    exitOrderId = `PAPER-PFLOOR-EXIT-${Date.now()}`;
+  } else {
+    try {
+      const exitRes = await angelBrokerService.placeOrderLive(
+        {
+          symbol: pos.tradingsymbol,
+          symboltoken: pos.symboltoken,
+          side: exitSide,
+          quantity: pos.quantity,
+          lots: pos.lots,
+          exchange: pos.exchange,
+          variety: 'NORMAL',
+          producttype: pos.producttype,
+          duration: 'DAY',
+          ordertype: 'MARKET',
+          orderPurpose: 'SQUARE_OFF',
+          idempotencyKey: `PFLOOR-EXIT-${pos.tradeId}`,
+        },
+        pos.ctx
+      );
+      if (exitRes.success && exitRes.orderId) {
+        exitOrderId = exitRes.orderId;
+      } else {
+        exitErr = exitRes.message || exitRes.errorCode || 'Profit-floor exit rejected by broker';
+      }
+    } catch (err: any) {
+      exitErr = err?.message || String(err);
+    }
+  }
+
+  if (exitOrderId) {
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'CLOSED',
+      brokerSLStatus: 'CLOSED',
+      exitOrderId,
+      exitPrice: liveLtp,
+      exitReason: 'PROFIT_FLOOR_HIT',
+    });
+    await updateTradeProfitLockFields(pos.tradeId, {
+      peakProfit: pos.peakProfit,
+      floorProfit: pos.floorProfit,
+      profitLockActive: true,
+      profitLockClosing: false,
+    });
+    pos.profitLockClosing = false;
+    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'PROFIT_FLOOR_HIT');
+    adminTradingStrategyStore.recordTradeOutcome(
+      istDateStr,
+      currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
+    );
+    exitRetryBlockedUntilMs.delete(pos.tradeId);
+    trackedWebhookPositions.delete(pos.tradeId);
+  } else {
+    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
+    pos.profitLockClosing = false;
+    persistPositionToSqlite(pos, 'OPEN');
+    await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
+    console.error(
+      `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} floorProfit=${pos.floorProfit} currentProfit=${currentProfitInr.toFixed(2)} reason=${exitErr || 'UNKNOWN'}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'OPEN',
+      lastSlError: exitErr || 'Profit-floor exit failed; will retry on next poll',
     });
   }
 }
@@ -1048,7 +1431,12 @@ async function tickWebhookAtrTsl(): Promise<void> {
     for (const [tradeId, pos] of Array.from(trackedWebhookPositions.entries())) {
       if (nowMs - pos.registeredAtMs > MAX_POSITION_WATCH_AGE_MS) {
         persistPositionToSqlite(pos, 'CLOSED', null, 'EXPIRED_MAX_AGE');
+        exitRetryBlockedUntilMs.delete(tradeId);
         trackedWebhookPositions.delete(tradeId);
+        continue;
+      }
+
+      if (pos.profitLockClosing) {
         continue;
       }
 
@@ -1067,9 +1455,17 @@ async function tickWebhookAtrTsl(): Promise<void> {
           pos.side === 'BUY'
             ? Number((liveLtp - pos.entryPrice).toFixed(2))
             : Number((pos.entryPrice - liveLtp).toFixed(2));
+        const currentProfitInr =
+          pos.side === 'BUY'
+            ? Number(((liveLtp - pos.entryPrice) * pos.quantity).toFixed(2))
+            : Number(((pos.entryPrice - liveLtp) * pos.quantity).toFixed(2));
         let stateChanged = Math.abs(currentProfitPoints - pos.currentProfitPoints) >= 0.05;
         pos.currentProfitPoints = currentProfitPoints;
 
+        if (currentProfitInr > pos.peakProfit) {
+          pos.peakProfit = currentProfitInr;
+          stateChanged = true;
+        }
         if (liveLtp > pos.highestLTP) {
           pos.highestLTP = Number(liveLtp.toFixed(2));
           stateChanged = true;
@@ -1086,21 +1482,60 @@ async function tickWebhookAtrTsl(): Promise<void> {
           pos.lowestFavorablePrice = Number(liveLtp.toFixed(2));
           stateChanged = true;
         }
+
+        // ₹ Profit-Floor Ratchet (One-Way Trailing Profit Lock)
+        const nextFloor = calculateProfitFloor(pos.peakProfit);
+        if (nextFloor !== null && (pos.floorProfit === null || nextFloor > pos.floorProfit)) {
+          pos.floorProfit = nextFloor;
+          pos.profitLockActive = true;
+          stateChanged = true;
+          console.log(
+            `[PROFIT_LOCK_UPDATE] symbol=${pos.tradingsymbol} currentProfit=${currentProfitInr.toFixed(2)} peakProfit=${pos.peakProfit.toFixed(2)} newFloorProfit=${pos.floorProfit}`
+          );
+          await updateTradeProfitLockFields(pos.tradeId, {
+            peakProfit: pos.peakProfit,
+            floorProfit: pos.floorProfit,
+            profitLockActive: true,
+          });
+        }
+
         if (stateChanged) {
           persistPositionToSqlite(pos, 'OPEN');
         }
 
-        // 0. IMMEDIATE SL / TSL BREACH CHECK (handles gaps, fast moves, or rejected/local SL)
+        // 0A. HARD ₹ PROFIT-FLOOR EXIT TRIGGER
+        if (
+          pos.profitLockActive &&
+          pos.floorProfit !== null &&
+          currentProfitInr <= pos.floorProfit &&
+          !isExitRetryCoolingDown(pos.tradeId)
+        ) {
+          pos.profitLockClosing = true;
+          persistPositionToSqlite(pos, 'OPEN');
+          await updateTradeProfitLockFields(pos.tradeId, {
+            peakProfit: pos.peakProfit,
+            floorProfit: pos.floorProfit,
+            profitLockActive: true,
+            profitLockClosing: true,
+          });
+          console.log(
+            `[PROFIT_LOCK_EXIT] symbol=${pos.tradingsymbol} currentProfit=${currentProfitInr.toFixed(2)} floorProfit=${pos.floorProfit} peakProfit=${pos.peakProfit.toFixed(2)}`
+          );
+          await triggerProfitFloorExit(pos, liveLtp, currentProfitInr, istDateStr);
+          continue;
+        }
+
+        // 0B. IMMEDIATE SL / TSL BREACH CHECK (handles gaps, fast moves, or rejected/local SL)
         const isBreached =
           pos.side === 'BUY' ? liveLtp <= pos.currentSL : liveLtp >= pos.currentSL;
-        if (isBreached) {
+        if (isBreached && !isExitRetryCoolingDown(pos.tradeId)) {
           await triggerBreachExit(pos, liveLtp, istDateStr);
           continue;
         }
 
         // 1. TIME-BASED STAGNATION EXIT (Anti-Theta Decay: open > 20m AND still at tslStage === 0)
         const openMinutes = Math.max(0, (nowMs - (pos.entryTimestamp || pos.registeredAtMs)) / 60_000);
-        if (openMinutes > MAX_STAGNATION_MINUTES && pos.tslStage === 0) {
+        if (openMinutes > MAX_STAGNATION_MINUTES && pos.tslStage === 0 && !isExitRetryCoolingDown(pos.tradeId)) {
           await triggerStagnationExit(pos, liveLtp, openMinutes, istDateStr);
           continue;
         }
@@ -1116,7 +1551,8 @@ async function tickWebhookAtrTsl(): Promise<void> {
           globalCfg.partialExitEnabled &&
           !pos.partialExitApplied &&
           pos.lots >= 2 &&
-          hitPartialTrigger
+          hitPartialTrigger &&
+          !isExitRetryCoolingDown(pos.tradeId)
         ) {
           const exitLots = Math.max(
             1,
@@ -1124,31 +1560,44 @@ async function tickWebhookAtrTsl(): Promise<void> {
           );
           const exitQty = Math.max(1, exitLots * pos.lotSize);
           if (exitQty > 0 && exitQty < pos.quantity) {
-            const partialRes = await angelBrokerService.placeOrderLive(
-              {
-                symbol: pos.tradingsymbol,
-                symboltoken: pos.symboltoken,
-                side: pos.side === 'BUY' ? 'SELL' : 'BUY',
-                quantity: exitQty,
-                lots: exitLots,
-                exchange: pos.exchange,
-                variety: 'NORMAL',
-                producttype: pos.producttype,
-                duration: 'DAY',
-                ordertype: 'MARKET',
-                orderPurpose: 'TARGET_EXIT',
-              },
-              pos.ctx
-            );
-            if (partialRes.success && partialRes.orderId) {
+            let partialOrderId: string | null = null;
+            if (pos.executionMode !== 'BROKER_LIVE') {
+              partialOrderId = `PAPER-PARTIAL-EXIT-${Date.now()}`;
+            } else {
+              const partialRes = await angelBrokerService.placeOrderLive(
+                {
+                  symbol: pos.tradingsymbol,
+                  symboltoken: pos.symboltoken,
+                  side: pos.side === 'BUY' ? 'SELL' : 'BUY',
+                  quantity: exitQty,
+                  lots: exitLots,
+                  exchange: pos.exchange,
+                  variety: 'NORMAL',
+                  producttype: pos.producttype,
+                  duration: 'DAY',
+                  ordertype: 'MARKET',
+                  orderPurpose: 'TARGET_EXIT',
+                },
+                pos.ctx
+              );
+              if (partialRes.success && partialRes.orderId) {
+                partialOrderId = partialRes.orderId;
+              } else {
+                maybeBackoffStaticIpExit(
+                  pos.tradeId,
+                  partialRes.message || partialRes.errorCode
+                );
+              }
+            }
+            if (partialOrderId) {
               pos.partialExitApplied = true;
-              pos.partialExitOrderId = partialRes.orderId;
+              pos.partialExitOrderId = partialOrderId;
               pos.lots = Math.max(1, pos.lots - exitLots);
               pos.quantity = Math.max(pos.lotSize, pos.quantity - exitQty);
               persistPositionToSqlite(pos, 'OPEN');
               adminTradingStrategyStore.recordTradeOutcome(istDateStr, 'WIN');
               console.log(
-                `[WEBHOOK_PARTIAL_EXIT][BOOKED] symbol=${pos.tradingsymbol} exitLots=${exitLots} exitQty=${exitQty} runnerQty=${pos.quantity} ltp=${liveLtp.toFixed(2)} orderId=${partialRes.orderId} rr=1:${globalCfg.partialExitTriggerRr}`
+                `[WEBHOOK_PARTIAL_EXIT][BOOKED] symbol=${pos.tradingsymbol} exitLots=${exitLots} exitQty=${exitQty} runnerQty=${pos.quantity} ltp=${liveLtp.toFixed(2)} orderId=${partialOrderId} rr=1:${globalCfg.partialExitTriggerRr}`
               );
             }
           }
@@ -1216,6 +1665,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
                 istDateStr,
                 isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL'
               );
+              exitRetryBlockedUntilMs.delete(tradeId);
               trackedWebhookPositions.delete(tradeId);
               continue;
             }
@@ -1611,6 +2061,10 @@ export async function attachWebhookAtrSlAndRegisterTsl(
       partialExitApplied: false,
       partialExitOrderId: null,
       tslStep: 0,
+      peakProfit: 0,
+      floorProfit: null,
+      profitLockActive: false,
+      profitLockClosing: false,
       tickSize,
       lastModifyAtMs: entryTimestamp,
       registeredAtMs: entryTimestamp,
