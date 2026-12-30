@@ -156,12 +156,34 @@ export const MAX_STAGNATION_MINUTES = 20;
 const MAX_POSITION_WATCH_AGE_MS = 24 * 60 * 60 * 1000;
 const STATIC_IP_EXIT_RETRY_COOLDOWN_MS = 5 * 60_000;
 
+const MAX_INDICATOR_CACHE_SIZE = 200;
+
 const indicatorCache = new Map<
   string,
   { atr: number | null; ema9: number | null; cachedAtMs: number }
 >();
 const trackedWebhookPositions = new Map<string, TrackedWebhookAtrPosition>();
 const exitRetryBlockedUntilMs = new Map<string, number>();
+// Unified in-flight exit lock across SL/TSL breach, stagnation, and profit-floor exits
+const activeExitInFlight = new Set<string>();
+
+function pruneWatcherCaches(nowMs: number = Date.now()): void {
+  for (const [key, entry] of indicatorCache.entries()) {
+    if (!entry || nowMs - entry.cachedAtMs >= INDICATOR_CACHE_TTL_MS) {
+      indicatorCache.delete(key);
+    }
+  }
+  while (indicatorCache.size > MAX_INDICATOR_CACHE_SIZE) {
+    const oldestKey = indicatorCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    indicatorCache.delete(oldestKey);
+  }
+  for (const [tradeId, blockedUntil] of exitRetryBlockedUntilMs.entries()) {
+    if (!Number.isFinite(blockedUntil) || nowMs >= blockedUntil) {
+      exitRetryBlockedUntilMs.delete(tradeId);
+    }
+  }
+}
 
 function isStaticIpGateError(msg: string | null | undefined): boolean {
   return /STATIC IP VERIFICATION FAILED|IP_MISMATCH/i.test(String(msg || ''));
@@ -750,6 +772,15 @@ export async function fetchSymbolAtrAndEma9(
     const atr = calculateAtr14(candles, 14);
     const ema9 = calculateEma(candles, 9);
     if ((atr && atr > 0) || (ema9 && ema9 > 0)) {
+      pruneWatcherCaches(nowMs);
+      if (indicatorCache.has(cacheKey)) {
+        indicatorCache.delete(cacheKey);
+      }
+      while (indicatorCache.size >= MAX_INDICATOR_CACHE_SIZE) {
+        const oldestKey = indicatorCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        indicatorCache.delete(oldestKey);
+      }
       indicatorCache.set(cacheKey, { atr, ema9, cachedAtMs: nowMs });
       return { atr, ema9 };
     }
@@ -881,112 +912,119 @@ async function triggerBreachExit(
   liveLtp: number,
   istDateStr: string
 ): Promise<void> {
-  if (isExitRetryCoolingDown(pos.tradeId)) {
+  if (isExitRetryCoolingDown(pos.tradeId) || activeExitInFlight.has(pos.tradeId)) {
     return;
   }
-  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-  const lockRes = await acquireExitLockAndCancelBrokerSl(
-    {
-      tradeId: pos.tradeId,
-      engine: 'TRADINGVIEW_WEBHOOK',
-      tradingsymbol: pos.tradingsymbol,
-      slOrderId: pos.slOrderId,
-      reason: `TSL_BREACH_LTP_${liveLtp.toFixed(2)}_SL_${pos.currentSL.toFixed(2)}`,
-      executionMode: pos.executionMode,
-    },
-    pos.ctx
-  );
-
-  if (lockRes.alreadyExecutedByBrokerSl) {
-    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
-    console.log(
-      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitId}`
+  activeExitInFlight.add(pos.tradeId);
+  try {
+    const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+    const lockRes = await acquireExitLockAndCancelBrokerSl(
+      {
+        tradeId: pos.tradeId,
+        engine: 'TRADINGVIEW_WEBHOOK',
+        tradingsymbol: pos.tradingsymbol,
+        slOrderId: pos.slOrderId,
+        reason: `TSL_BREACH_LTP_${liveLtp.toFixed(2)}_SL_${pos.currentSL.toFixed(2)}`,
+        executionMode: pos.executionMode,
+      },
+      pos.ctx
     );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'SL_HIT',
-      brokerSLStatus: 'SL_HIT',
-      exitOrderId: exitId,
-      exitPrice: lockRes.averagePrice || liveLtp,
-      exitReason: 'BROKER_SL_FILLED',
-    });
-    persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
-    const isWin =
-      pos.side === 'BUY'
-        ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
-        : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
-    const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
-    adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-    return;
-  }
 
-  if (!lockRes.acquired) {
-    return;
-  }
-
-  let exitOrderId: string | null = null;
-  let exitErr: string | null = null;
-  if (pos.executionMode !== 'BROKER_LIVE') {
-    exitOrderId = `PAPER-TSL-EXIT-${Date.now()}`;
-  } else {
-    try {
-      const exitRes = await angelBrokerService.placeOrderLive(
-        {
-          symbol: pos.tradingsymbol,
-          symboltoken: pos.symboltoken,
-          side: exitSide,
-          quantity: pos.quantity,
-          lots: pos.lots,
-          exchange: pos.exchange,
-          variety: 'NORMAL',
-          producttype: pos.producttype,
-          duration: 'DAY',
-          ordertype: 'MARKET',
-          orderPurpose: 'SL_EXIT',
-          idempotencyKey: `TSL-EXIT-${pos.tradeId}`,
-        },
-        pos.ctx
+    if (lockRes.alreadyExecutedByBrokerSl) {
+      const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+      console.log(
+        `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitId}`
       );
-      if (exitRes.success && exitRes.orderId) {
-        exitOrderId = exitRes.orderId;
-      } else {
-        exitErr = exitRes.message || exitRes.errorCode || 'TSL exit rejected by broker';
-      }
-    } catch (err: any) {
-      exitErr = err?.message || String(err);
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'SL_HIT',
+        brokerSLStatus: 'SL_HIT',
+        exitOrderId: exitId,
+        exitPrice: lockRes.averagePrice || liveLtp,
+        exitReason: 'BROKER_SL_FILLED',
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
+      const isWin =
+        pos.side === 'BUY'
+          ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+          : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+      const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+      adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+      return;
     }
-  }
 
-  if (exitOrderId) {
-    console.log(
-      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitOrderId}`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'SL_HIT',
-      brokerSLStatus: 'SL_HIT',
-      exitOrderId,
-      exitPrice: liveLtp,
-      exitReason: `TSL breach at LTP ${liveLtp.toFixed(2)} (SL ${pos.currentSL.toFixed(2)})`,
-    });
-    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TSL_BREACH_EXIT_PLACED');
-    const isWin =
-      pos.side === 'BUY'
-        ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
-        : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
-    const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
-    adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-  } else {
-    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
-    console.error(
-      `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=FAILED reason=${exitErr || 'UNKNOWN'}`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'OPEN',
-      lastSlError: exitErr || 'TSL breach exit failed; will retry on next poll',
-    });
+    if (!lockRes.acquired) {
+      return;
+    }
+
+    let exitOrderId: string | null = null;
+    let exitErr: string | null = null;
+    if (pos.executionMode !== 'BROKER_LIVE') {
+      exitOrderId = `PAPER-TSL-EXIT-${Date.now()}`;
+    } else {
+      try {
+        const exitRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: exitSide,
+            quantity: pos.quantity,
+            lots: pos.lots,
+            exchange: pos.exchange,
+            variety: 'NORMAL',
+            producttype: pos.producttype,
+            duration: 'DAY',
+            ordertype: 'MARKET',
+            orderPurpose: 'SL_EXIT',
+            idempotencyKey: `TSL-EXIT-${pos.tradeId}`,
+          },
+          pos.ctx
+        );
+        if (exitRes.success && exitRes.orderId) {
+          exitOrderId = exitRes.orderId;
+        } else {
+          exitErr = exitRes.message || exitRes.errorCode || 'TSL exit rejected by broker';
+        }
+      } catch (err: any) {
+        exitErr = err?.message || String(err);
+      }
+    }
+
+    if (exitOrderId) {
+      console.log(
+        `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=${exitOrderId}`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'SL_HIT',
+        brokerSLStatus: 'SL_HIT',
+        exitOrderId,
+        exitPrice: liveLtp,
+        exitReason: `TSL breach at LTP ${liveLtp.toFixed(2)} (SL ${pos.currentSL.toFixed(2)})`,
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TSL_BREACH_EXIT_PLACED');
+      const isWin =
+        pos.side === 'BUY'
+          ? pos.currentSL > pos.entryPrice + pos.tickSize * 2
+          : pos.currentSL < pos.entryPrice - pos.tickSize * 2;
+      const isBe = Math.abs(pos.currentSL - pos.entryPrice) <= pos.tickSize * 2;
+      adminTradingStrategyStore.recordTradeOutcome(istDateStr, isWin ? 'WIN' : isBe ? 'BREAKEVEN' : 'SL');
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+    } else {
+      maybeBackoffStaticIpExit(pos.tradeId, exitErr);
+      console.error(
+        `[TSL_MONITOR][TRIGGERED] symbol=${pos.tradingsymbol} ltp=${liveLtp.toFixed(2)} slPrice=${pos.currentSL.toFixed(2)} exitOrderId=FAILED reason=${exitErr || 'UNKNOWN'}`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'OPEN',
+        lastSlError: exitErr || 'TSL breach exit failed; will retry on next poll',
+      });
+    }
+  } finally {
+    activeExitInFlight.delete(pos.tradeId);
   }
 }
 
@@ -1157,120 +1195,127 @@ async function triggerStagnationExit(
   openMinutes: number,
   istDateStr: string
 ): Promise<void> {
-  if (isExitRetryCoolingDown(pos.tradeId)) {
+  if (isExitRetryCoolingDown(pos.tradeId) || activeExitInFlight.has(pos.tradeId)) {
     return;
   }
-  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-  const pnl =
-    pos.side === 'BUY'
-      ? (liveLtp - pos.entryPrice) * pos.quantity
-      : (pos.entryPrice - liveLtp) * pos.quantity;
-
-  let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
+  activeExitInFlight.add(pos.tradeId);
   try {
-    lockRes = await acquireExitLockAndCancelBrokerSl(
-      {
-        tradeId: pos.tradeId,
-        engine: 'TRADINGVIEW_WEBHOOK',
-        tradingsymbol: pos.tradingsymbol,
-        slOrderId: pos.slOrderId,
-        reason: `TIME_STAGNATION_${openMinutes.toFixed(1)}M_STAGE_0`,
-        executionMode: pos.executionMode,
-      },
-      pos.ctx
-    );
-  } catch (cancelErr: any) {
-    const cancelMsg = cancelErr?.message || String(cancelErr);
-    maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
-    console.error(
-      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=CANCEL_SL reason=${cancelMsg}`
-    );
-    return;
-  }
+    const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+    const pnl =
+      pos.side === 'BUY'
+        ? (liveLtp - pos.entryPrice) * pos.quantity
+        : (pos.entryPrice - liveLtp) * pos.quantity;
 
-  if (lockRes.alreadyExecutedByBrokerSl) {
-    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
-    console.log(
-      `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitId} note=BROKER_SL_ALREADY_FILLED`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'SL_HIT',
-      brokerSLStatus: 'SL_HIT',
-      exitOrderId: exitId,
-      exitPrice: lockRes.averagePrice || liveLtp,
-      exitReason: 'BROKER_SL_FILLED',
-    });
-    persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
-    adminTradingStrategyStore.recordTradeOutcome(istDateStr, pnl > 0 ? 'WIN' : 'SL');
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-    return;
-  }
-
-  if (!lockRes.acquired) {
-    return;
-  }
-
-  let exitOrderId: string | null = null;
-  let exitErr: string | null = null;
-  if (pos.executionMode !== 'BROKER_LIVE') {
-    exitOrderId = `PAPER-STAG-EXIT-${Date.now()}`;
-  } else {
+    let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
     try {
-      const exitRes = await angelBrokerService.placeOrderLive(
+      lockRes = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: pos.tradingsymbol,
-          symboltoken: pos.symboltoken,
-          side: exitSide,
-          quantity: pos.quantity,
-          lots: pos.lots,
-          exchange: pos.exchange,
-          variety: 'NORMAL',
-          producttype: pos.producttype,
-          duration: 'DAY',
-          ordertype: 'MARKET',
-          orderPurpose: 'SQUARE_OFF',
-          idempotencyKey: `STAG-EXIT-${pos.tradeId}`,
+          tradeId: pos.tradeId,
+          engine: 'TRADINGVIEW_WEBHOOK',
+          tradingsymbol: pos.tradingsymbol,
+          slOrderId: pos.slOrderId,
+          reason: `TIME_STAGNATION_${openMinutes.toFixed(1)}M_STAGE_0`,
+          executionMode: pos.executionMode,
         },
         pos.ctx
       );
-      if (exitRes.success && exitRes.orderId) {
-        exitOrderId = exitRes.orderId;
-      } else {
-        exitErr = exitRes.message || exitRes.errorCode || 'Stagnation exit rejected by broker';
-      }
-    } catch (err: any) {
-      exitErr = err?.message || String(err);
+    } catch (cancelErr: any) {
+      const cancelMsg = cancelErr?.message || String(cancelErr);
+      maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
+      console.error(
+        `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=CANCEL_SL reason=${cancelMsg}`
+      );
+      return;
     }
-  }
 
-  if (exitOrderId) {
-    console.log(
-      `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitOrderId}`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'CLOSED',
-      brokerSLStatus: 'CLOSED',
-      exitOrderId,
-      exitPrice: liveLtp,
-      exitReason: `Time stagnation exit after ${openMinutes.toFixed(1)}m (tslStage=0, pnl=₹${pnl.toFixed(2)})`,
-    });
-    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TIME_STAGNATION_EXIT');
-    adminTradingStrategyStore.recordTradeOutcome(
-      istDateStr,
-      Math.abs(liveLtp - pos.entryPrice) <= pos.tickSize * 2 ? 'BREAKEVEN' : pnl > 0 ? 'WIN' : 'SL'
-    );
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-  } else {
-    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
-    console.error(
-      `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=STAGNATION_EXIT openMinutes=${openMinutes.toFixed(1)} reason=${exitErr || 'UNKNOWN'}`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'OPEN',
-      lastSlError: exitErr || 'Time stagnation exit failed; will retry on next poll',
-    });
+    if (lockRes.alreadyExecutedByBrokerSl) {
+      const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+      console.log(
+        `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitId} note=BROKER_SL_ALREADY_FILLED`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'SL_HIT',
+        brokerSLStatus: 'SL_HIT',
+        exitOrderId: exitId,
+        exitPrice: lockRes.averagePrice || liveLtp,
+        exitReason: 'BROKER_SL_FILLED',
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitId, 'BROKER_SL_FILLED');
+      adminTradingStrategyStore.recordTradeOutcome(istDateStr, pnl > 0 ? 'WIN' : 'SL');
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+      return;
+    }
+
+    if (!lockRes.acquired) {
+      return;
+    }
+
+    let exitOrderId: string | null = null;
+    let exitErr: string | null = null;
+    if (pos.executionMode !== 'BROKER_LIVE') {
+      exitOrderId = `PAPER-STAG-EXIT-${Date.now()}`;
+    } else {
+      try {
+        const exitRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: exitSide,
+            quantity: pos.quantity,
+            lots: pos.lots,
+            exchange: pos.exchange,
+            variety: 'NORMAL',
+            producttype: pos.producttype,
+            duration: 'DAY',
+            ordertype: 'MARKET',
+            orderPurpose: 'SQUARE_OFF',
+            idempotencyKey: `STAG-EXIT-${pos.tradeId}`,
+          },
+          pos.ctx
+        );
+        if (exitRes.success && exitRes.orderId) {
+          exitOrderId = exitRes.orderId;
+        } else {
+          exitErr = exitRes.message || exitRes.errorCode || 'Stagnation exit rejected by broker';
+        }
+      } catch (err: any) {
+        exitErr = err?.message || String(err);
+      }
+    }
+
+    if (exitOrderId) {
+      console.log(
+        `[TIME_STAGNATION_EXIT] symbol=${pos.tradingsymbol} openMinutes=${openMinutes.toFixed(1)} pnl=${pnl.toFixed(2)} exitOrderId=${exitOrderId}`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'CLOSED',
+        brokerSLStatus: 'CLOSED',
+        exitOrderId,
+        exitPrice: liveLtp,
+        exitReason: `Time stagnation exit after ${openMinutes.toFixed(1)}m (tslStage=0, pnl=₹${pnl.toFixed(2)})`,
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'TIME_STAGNATION_EXIT');
+      adminTradingStrategyStore.recordTradeOutcome(
+        istDateStr,
+        Math.abs(liveLtp - pos.entryPrice) <= pos.tickSize * 2 ? 'BREAKEVEN' : pnl > 0 ? 'WIN' : 'SL'
+      );
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+    } else {
+      maybeBackoffStaticIpExit(pos.tradeId, exitErr);
+      console.error(
+        `[TSL_UPDATE_FAIL] symbol=${pos.tradingsymbol} stage=${pos.tslStage} action=STAGNATION_EXIT openMinutes=${openMinutes.toFixed(1)} reason=${exitErr || 'UNKNOWN'}`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'OPEN',
+        lastSlError: exitErr || 'Time stagnation exit failed; will retry on next poll',
+      });
+    }
+  } finally {
+    activeExitInFlight.delete(pos.tradeId);
   }
 }
 
@@ -1285,129 +1330,136 @@ async function triggerProfitFloorExit(
   currentProfitInr: number,
   istDateStr: string
 ): Promise<void> {
-  if (isExitRetryCoolingDown(pos.tradeId)) {
+  if (isExitRetryCoolingDown(pos.tradeId) || activeExitInFlight.has(pos.tradeId)) {
     pos.profitLockClosing = false;
     return;
   }
-  const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-
-  let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
+  activeExitInFlight.add(pos.tradeId);
   try {
-    lockRes = await acquireExitLockAndCancelBrokerSl(
-      {
-        tradeId: pos.tradeId,
-        engine: 'TRADINGVIEW_WEBHOOK',
-        tradingsymbol: pos.tradingsymbol,
-        slOrderId: pos.slOrderId,
-        reason: 'PROFIT_FLOOR_HIT',
-        executionMode: pos.executionMode,
-      },
-      pos.ctx
-    );
-  } catch (cancelErr: any) {
-    const cancelMsg = cancelErr?.message || String(cancelErr);
-    maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
-    pos.profitLockClosing = false;
-    persistPositionToSqlite(pos, 'OPEN');
-    await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
-    console.error(
-      `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} reason=${cancelMsg}`
-    );
-    return;
-  }
+    const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
 
-  if (lockRes.alreadyExecutedByBrokerSl) {
-    const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'SL_HIT',
-      brokerSLStatus: 'SL_HIT',
-      exitOrderId: exitId,
-      exitPrice: lockRes.averagePrice || liveLtp,
-      exitReason: 'PROFIT_FLOOR_HIT',
-    });
-    persistPositionToSqlite(pos, 'CLOSED', exitId, 'PROFIT_FLOOR_HIT');
-    adminTradingStrategyStore.recordTradeOutcome(
-      istDateStr,
-      currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
-    );
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-    return;
-  }
-
-  if (!lockRes.acquired) {
-    pos.profitLockClosing = false;
-    persistPositionToSqlite(pos, 'OPEN');
-    return;
-  }
-
-  let exitOrderId: string | null = null;
-  let exitErr: string | null = null;
-  if (pos.executionMode !== 'BROKER_LIVE') {
-    exitOrderId = `PAPER-PFLOOR-EXIT-${Date.now()}`;
-  } else {
+    let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
     try {
-      const exitRes = await angelBrokerService.placeOrderLive(
+      lockRes = await acquireExitLockAndCancelBrokerSl(
         {
-          symbol: pos.tradingsymbol,
-          symboltoken: pos.symboltoken,
-          side: exitSide,
-          quantity: pos.quantity,
-          lots: pos.lots,
-          exchange: pos.exchange,
-          variety: 'NORMAL',
-          producttype: pos.producttype,
-          duration: 'DAY',
-          ordertype: 'MARKET',
-          orderPurpose: 'SQUARE_OFF',
-          idempotencyKey: `PFLOOR-EXIT-${pos.tradeId}`,
+          tradeId: pos.tradeId,
+          engine: 'TRADINGVIEW_WEBHOOK',
+          tradingsymbol: pos.tradingsymbol,
+          slOrderId: pos.slOrderId,
+          reason: 'PROFIT_FLOOR_HIT',
+          executionMode: pos.executionMode,
         },
         pos.ctx
       );
-      if (exitRes.success && exitRes.orderId) {
-        exitOrderId = exitRes.orderId;
-      } else {
-        exitErr = exitRes.message || exitRes.errorCode || 'Profit-floor exit rejected by broker';
-      }
-    } catch (err: any) {
-      exitErr = err?.message || String(err);
+    } catch (cancelErr: any) {
+      const cancelMsg = cancelErr?.message || String(cancelErr);
+      maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
+      pos.profitLockClosing = false;
+      persistPositionToSqlite(pos, 'OPEN');
+      await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
+      console.error(
+        `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} reason=${cancelMsg}`
+      );
+      return;
     }
-  }
 
-  if (exitOrderId) {
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'CLOSED',
-      brokerSLStatus: 'CLOSED',
-      exitOrderId,
-      exitPrice: liveLtp,
-      exitReason: 'PROFIT_FLOOR_HIT',
-    });
-    await updateTradeProfitLockFields(pos.tradeId, {
-      peakProfit: pos.peakProfit,
-      floorProfit: pos.floorProfit,
-      profitLockActive: true,
-      profitLockClosing: false,
-    });
-    pos.profitLockClosing = false;
-    persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'PROFIT_FLOOR_HIT');
-    adminTradingStrategyStore.recordTradeOutcome(
-      istDateStr,
-      currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
-    );
-    exitRetryBlockedUntilMs.delete(pos.tradeId);
-    trackedWebhookPositions.delete(pos.tradeId);
-  } else {
-    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
-    pos.profitLockClosing = false;
-    persistPositionToSqlite(pos, 'OPEN');
-    await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
-    console.error(
-      `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} floorProfit=${pos.floorProfit} currentProfit=${currentProfitInr.toFixed(2)} reason=${exitErr || 'UNKNOWN'}`
-    );
-    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
-      status: 'OPEN',
-      lastSlError: exitErr || 'Profit-floor exit failed; will retry on next poll',
-    });
+    if (lockRes.alreadyExecutedByBrokerSl) {
+      const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'SL_HIT',
+        brokerSLStatus: 'SL_HIT',
+        exitOrderId: exitId,
+        exitPrice: lockRes.averagePrice || liveLtp,
+        exitReason: 'PROFIT_FLOOR_HIT',
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitId, 'PROFIT_FLOOR_HIT');
+      adminTradingStrategyStore.recordTradeOutcome(
+        istDateStr,
+        currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
+      );
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+      return;
+    }
+
+    if (!lockRes.acquired) {
+      pos.profitLockClosing = false;
+      persistPositionToSqlite(pos, 'OPEN');
+      return;
+    }
+
+    let exitOrderId: string | null = null;
+    let exitErr: string | null = null;
+    if (pos.executionMode !== 'BROKER_LIVE') {
+      exitOrderId = `PAPER-PFLOOR-EXIT-${Date.now()}`;
+    } else {
+      try {
+        const exitRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: exitSide,
+            quantity: pos.quantity,
+            lots: pos.lots,
+            exchange: pos.exchange,
+            variety: 'NORMAL',
+            producttype: pos.producttype,
+            duration: 'DAY',
+            ordertype: 'MARKET',
+            orderPurpose: 'SQUARE_OFF',
+            idempotencyKey: `PFLOOR-EXIT-${pos.tradeId}`,
+          },
+          pos.ctx
+        );
+        if (exitRes.success && exitRes.orderId) {
+          exitOrderId = exitRes.orderId;
+        } else {
+          exitErr = exitRes.message || exitRes.errorCode || 'Profit-floor exit rejected by broker';
+        }
+      } catch (err: any) {
+        exitErr = err?.message || String(err);
+      }
+    }
+
+    if (exitOrderId) {
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'CLOSED',
+        brokerSLStatus: 'CLOSED',
+        exitOrderId,
+        exitPrice: liveLtp,
+        exitReason: 'PROFIT_FLOOR_HIT',
+      });
+      await updateTradeProfitLockFields(pos.tradeId, {
+        peakProfit: pos.peakProfit,
+        floorProfit: pos.floorProfit,
+        profitLockActive: true,
+        profitLockClosing: false,
+      });
+      pos.profitLockClosing = false;
+      persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'PROFIT_FLOOR_HIT');
+      adminTradingStrategyStore.recordTradeOutcome(
+        istDateStr,
+        currentProfitInr > 0 ? 'WIN' : currentProfitInr === 0 ? 'BREAKEVEN' : 'SL'
+      );
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+    } else {
+      maybeBackoffStaticIpExit(pos.tradeId, exitErr);
+      pos.profitLockClosing = false;
+      persistPositionToSqlite(pos, 'OPEN');
+      await updateTradeProfitLockFields(pos.tradeId, { profitLockClosing: false });
+      console.error(
+        `[PROFIT_LOCK_EXIT_FAIL] symbol=${pos.tradingsymbol} floorProfit=${pos.floorProfit} currentProfit=${currentProfitInr.toFixed(2)} reason=${exitErr || 'UNKNOWN'}`
+      );
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'OPEN',
+        lastSlError: exitErr || 'Profit-floor exit failed; will retry on next poll',
+      });
+    }
+  } finally {
+    activeExitInFlight.delete(pos.tradeId);
   }
 }
 
@@ -1425,6 +1477,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
   watcherTickInFlight = true;
   try {
     const nowMs = Date.now();
+    pruneWatcherCaches(nowMs);
     const globalCfg = adminTradingStrategyStore.getGlobalStrategy();
     const istDateStr = getIstClockParts(new Date(nowMs)).dateStr;
 
@@ -1433,10 +1486,11 @@ async function tickWebhookAtrTsl(): Promise<void> {
         persistPositionToSqlite(pos, 'CLOSED', null, 'EXPIRED_MAX_AGE');
         exitRetryBlockedUntilMs.delete(tradeId);
         trackedWebhookPositions.delete(tradeId);
+        stopWatcherLoopIfIdle();
         continue;
       }
 
-      if (pos.profitLockClosing) {
+      if (pos.profitLockClosing || activeExitInFlight.has(tradeId)) {
         continue;
       }
 
@@ -1667,6 +1721,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
               );
               exitRetryBlockedUntilMs.delete(tradeId);
               trackedWebhookPositions.delete(tradeId);
+              stopWatcherLoopIfIdle();
               continue;
             }
             if (obCheck.status === 'CANCELLED' || obCheck.status === 'REJECTED') {
@@ -1753,6 +1808,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
                   );
                   exitRetryBlockedUntilMs.delete(tradeId);
                   trackedWebhookPositions.delete(tradeId);
+                  stopWatcherLoopIfIdle();
                   appliedOnBroker = true;
                   skipModifyDueToClosedOrder = true;
                   break;

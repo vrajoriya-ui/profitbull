@@ -151,11 +151,17 @@ export const AdminTradeHistoryTab: React.FC = () => {
         <div className="px-5 py-3.5">
           <div className="text-[11px] font-medium text-slate-400">Winning Trades</div>
           <div className="mt-1 text-lg font-bold font-mono text-emerald-400 tabular-nums">
-            {summary.winningTrades}
+            {Number.isFinite(Number(summary.winningTrades)) ? Number(summary.winningTrades) : 0}
           </div>
           <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-            {summary.totalTrades > 0
-              ? `${((summary.winningTrades / summary.totalTrades) * 100).toFixed(1)}% hit ratio`
+            {Number(summary.totalTrades) > 0 && Number.isFinite(Number(summary.totalTrades))
+              ? `${(
+                  ((Number.isFinite(Number(summary.winningTrades))
+                    ? Number(summary.winningTrades)
+                    : 0) /
+                    Number(summary.totalTrades)) *
+                  100
+                ).toFixed(1)}% hit ratio`
               : 'No trades in view'}
           </div>
         </div>
@@ -163,7 +169,7 @@ export const AdminTradeHistoryTab: React.FC = () => {
         <div className="px-5 py-3.5">
           <div className="text-[11px] font-medium text-slate-400">Losing Trades</div>
           <div className="mt-1 text-lg font-bold font-mono text-rose-400 tabular-nums">
-            {summary.losingTrades}
+            {Number.isFinite(Number(summary.losingTrades)) ? Number(summary.losingTrades) : 0}
           </div>
           <div className="text-[11px] font-mono text-slate-500 tabular-nums">
             {subscribers.length} subscriber{subscribers.length === 1 ? '' : 's'} recorded
@@ -429,38 +435,55 @@ export const AdminTradeHistoryTab: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-2.5 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                      {tradeVol >= 100000
-                        ? `${(tradeVol / 100000).toFixed(1)}L`
-                        : Math.round(tradeVol).toLocaleString('en-IN')}
+                      {(() => {
+                        const safeVol = Number.isFinite(Number(tradeVol)) ? Number(tradeVol) : 0;
+                        return safeVol >= 100000
+                          ? `${(safeVol / 100000).toFixed(1)}L`
+                          : Math.round(safeVol).toLocaleString('en-IN');
+                      })()}
                     </td>
 
                     <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                       <div className="text-emerald-300">
-                        {targetPrice !== null ? `T ₹${targetPrice.toFixed(1)}` : '—'}
+                        {targetPrice !== null && Number.isFinite(Number(targetPrice))
+                          ? `T ₹${Number(targetPrice).toFixed(1)}`
+                          : '—'}
                       </div>
                       <div className="text-[10px] text-rose-300">
-                        {slPrice !== null ? `SL ₹${slPrice.toFixed(1)}` : ''}
+                        {slPrice !== null && Number.isFinite(Number(slPrice))
+                          ? `SL ₹${Number(slPrice).toFixed(1)}`
+                          : ''}
                       </div>
                     </td>
 
                     <td
                       className={`py-3 px-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
-                        trade.pnl === 0
+                        !Number.isFinite(Number(trade.pnl)) || Number(trade.pnl) === 0
                           ? 'text-slate-300'
                           : isProfit
                           ? 'text-emerald-400'
                           : 'text-rose-400'
                       }`}
                     >
-                      {trade.pnl > 0 ? '+' : ''}₹
-                      {trade.pnl.toLocaleString('en-IN', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
-                      <span className="block text-[10px] font-normal text-slate-400">
-                        {trade.pnlPercent > 0 ? '+' : ''}
-                        {trade.pnlPercent.toFixed(2)}%
-                      </span>
+                      {(() => {
+                        const safePnl = Number.isFinite(Number(trade.pnl)) ? Number(trade.pnl) : 0;
+                        const safePnlPct = Number.isFinite(Number(trade.pnlPercent))
+                          ? Number(trade.pnlPercent)
+                          : 0;
+                        return (
+                          <>
+                            {safePnl > 0 ? '+' : ''}₹
+                            {safePnl.toLocaleString('en-IN', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                            <span className="block text-[10px] font-normal text-slate-400">
+                              {safePnlPct > 0 ? '+' : ''}
+                              {safePnlPct.toFixed(2)}%
+                            </span>
+                          </>
+                        );
+                      })()}
                     </td>
 
                     <td className="py-3 px-2.5 font-mono text-slate-300 tabular-nums whitespace-nowrap">

@@ -3246,6 +3246,15 @@ function claimWebhookQueueDedupKey(symbol: string, side: string, nowMs = Date.no
     console.warn(`[TV_WEBHOOK][DEDUP_DB_WARN] dedupKey=${dedupKey} reason=${err?.message || String(err)}`);
   }
 
+  if (recentQueueDedupKeys.size >= 500 && !recentQueueDedupKeys.has(dedupKey)) {
+    const excess = recentQueueDedupKeys.size - 499;
+    let removed = 0;
+    for (const k of recentQueueDedupKeys.keys()) {
+      recentQueueDedupKeys.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
   recentQueueDedupKeys.set(dedupKey, nowMs);
   return { claimed: true, dedupKey };
 }

@@ -3568,12 +3568,19 @@ export class AngelBrokerService {
       );
     };
 
-    const maxAttempts =
-      typeof options.maxAttempts === 'number' && options.maxAttempts >= 1
-        ? Math.floor(options.maxAttempts)
-        : isAngelHost
-        ? 3
-        : 2;
+    // CRITICAL: Never blindly retry non-idempotent order mutation calls (placeOrder/modifyOrder/cancelOrder)
+    // on socket/timeout errors — caller must check Order Book / positions first to prevent duplicate orders.
+    const isOrderMutationEndpoint =
+      isAngelHost &&
+      /\/order\/v1\/(placeOrder|modifyOrder|cancelOrder)\b/i.test(targetUrl.pathname);
+
+    const maxAttempts = isOrderMutationEndpoint
+      ? 1
+      : typeof options.maxAttempts === 'number' && options.maxAttempts >= 1
+      ? Math.floor(options.maxAttempts)
+      : isAngelHost
+      ? 3
+      : 2;
 
     // Route priority for apiconnect.angelone.in:
     // 1) PROXY first whenever a static proxy is configured (ANGEL_PROXY_URL / STATIC_IP_PROXY_URL / vault)
@@ -6503,6 +6510,10 @@ export class AngelBrokerService {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const res = await step.fn();
         if (res.ltp !== null && res.ltp > 0) {
+          if (this.ltpCache.size >= 200 && !this.ltpCache.has(cacheKey)) {
+            const oldestKey = this.ltpCache.keys().next().value;
+            if (oldestKey !== undefined) this.ltpCache.delete(oldestKey);
+          }
           this.ltpCache.set(cacheKey, { ltp: res.ltp, fetchedAt: Date.now() });
           return { ltp: res.ltp, source: step.source, error: null };
         }

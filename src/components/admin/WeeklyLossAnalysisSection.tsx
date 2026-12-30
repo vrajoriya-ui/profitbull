@@ -439,33 +439,53 @@ export const WeeklyLossAnalysisSection: React.FC<WeeklyLossAnalysisSectionProps>
                   <div className="rounded-lg bg-[#0B0F19] border border-[#1E293B] px-3.5 py-3">
                     <div className="text-[11px] text-slate-400">Total Trades</div>
                     <div className="mt-1 font-mono text-lg font-bold text-white tabular-nums">
-                      {latestProposal.totalTrades}
+                      {Number.isFinite(Number(latestProposal?.totalTrades))
+                        ? Number(latestProposal.totalTrades)
+                        : 0}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0B0F19] border border-[#1E293B] px-3.5 py-3">
                     <div className="text-[11px] text-slate-400">Win Rate %</div>
                     <div
                       className={`mt-1 font-mono text-lg font-bold tabular-nums ${
-                        latestProposal.winRate >= 50 ? 'text-emerald-400' : 'text-amber-400'
+                        (Number.isFinite(Number(latestProposal?.winRate))
+                          ? Number(latestProposal.winRate)
+                          : 0) >= 50
+                          ? 'text-emerald-400'
+                          : 'text-amber-400'
                       }`}
                     >
-                      {latestProposal.winRate.toFixed(1)}%
+                      {(Number.isFinite(Number(latestProposal?.winRate))
+                        ? Number(latestProposal.winRate)
+                        : 0
+                      ).toFixed(1)}
+                      %
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0B0F19] border border-[#1E293B] px-3.5 py-3">
                     <div className="text-[11px] text-slate-400">Losing Trades</div>
                     <div className="mt-1 font-mono text-lg font-bold text-rose-400 tabular-nums">
-                      {latestProposal.totalLosses}
+                      {Number.isFinite(Number(latestProposal?.totalLosses))
+                        ? Number(latestProposal.totalLosses)
+                        : 0}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0B0F19] border border-[#1E293B] px-3.5 py-3">
                     <div className="text-[11px] text-slate-400">7-Day Net PnL</div>
                     <div
                       className={`mt-1 font-mono text-lg font-bold tabular-nums ${
-                        latestProposal.netPnL >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        (Number.isFinite(Number(latestProposal?.netPnL))
+                          ? Number(latestProposal.netPnL)
+                          : 0) >= 0
+                          ? 'text-emerald-400'
+                          : 'text-rose-400'
                       }`}
                     >
-                      {formatInr(latestProposal.netPnL)}
+                      {formatInr(
+                        Number.isFinite(Number(latestProposal?.netPnL))
+                          ? Number(latestProposal.netPnL)
+                          : 0
+                      )}
                     </div>
                   </div>
                 </div>

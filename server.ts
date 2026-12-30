@@ -8762,17 +8762,21 @@ async function startServer() {
     if (res.headersSent) return;
     if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
       res.status(400).json({
+        ok: false,
         success: false,
         errorCode: 'INVALID_JSON',
         error: 'Malformed JSON request payload.',
       });
       return;
     }
-    console.error('[ExpressError]', err?.message || err);
+    console.error('[ExpressError]', err?.stack || err?.message || err);
     res.status(err?.statusCode || 500).json({
+      ok: false,
       success: false,
       errorCode: 'INTERNAL_SERVER_ERROR',
-      error: 'An unexpected server error occurred. Please try again.',
+      error: err?.statusCode && err.statusCode < 500 && err?.message
+        ? String(err.message)
+        : 'An unexpected server error occurred. Please try again.',
     });
   });
 
@@ -9008,7 +9012,11 @@ async function startServer() {
     adminTradingStrategyStore.startFirestoreLiveSync();
     // Pre-warm Angel One Scrip Master (including MCX OPTFUT/OPTCOM & FUTCOM) once on boot and refresh daily
     void angelBrokerService.ensureScripMasterLoaded(false).catch(() => {});
-    const dailyScripRefreshTimer = setInterval(() => {
+    if (dailyScripRefreshTimer) {
+      clearInterval(dailyScripRefreshTimer);
+      dailyScripRefreshTimer = null;
+    }
+    dailyScripRefreshTimer = setInterval(() => {
       void angelBrokerService.ensureScripMasterLoaded(true).catch(() => {});
     }, 24 * 60 * 60 * 1000);
     dailyScripRefreshTimer.unref?.();
@@ -9018,19 +9026,27 @@ async function startServer() {
   httpServer.headersTimeout = 66_000;
 
   httpServer.on('error', (err: any) => {
-    console.error('[Server] HTTP listen error:', err?.message || err);
+    console.error('[FATAL_GUARD] HTTP listen error:', err?.stack || err?.message || err);
     if (err?.code === 'EADDRINUSE') {
       process.exit(1);
     }
   });
 }
 
+let dailyScripRefreshTimer: ReturnType<typeof setInterval> | null = null;
+
 process.on('unhandledRejection', (reason: any) => {
-  console.error('[Process] Unhandled promise rejection:', reason?.message || reason);
+  console.error(
+    `[FATAL_GUARD] Unhandled promise rejection: ${reason?.message || String(reason)}`,
+    reason?.stack || ''
+  );
 });
 
 process.on('uncaughtException', (err: any) => {
-  console.error('[Process] Uncaught exception:', err?.message || err);
+  console.error(
+    `[FATAL_GUARD] Uncaught exception: ${err?.message || String(err)}`,
+    err?.stack || ''
+  );
   if (err?.code === 'EADDRINUSE') {
     process.exit(1);
   }

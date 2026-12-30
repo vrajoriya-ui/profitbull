@@ -18,7 +18,8 @@ export interface ConfirmDialogState {
 }
 
 export function formatInr(val: number, signed = false): string {
-  const num = Number(val || 0);
+  const raw = Number(val);
+  const num = Number.isFinite(raw) ? raw : 0;
   const abs = Math.abs(num).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -32,7 +33,8 @@ export function formatInr(val: number, signed = false): string {
 }
 
 export function formatInrCompact(val: number): string {
-  const num = Number(val || 0);
+  const raw = Number(val);
+  const num = Number.isFinite(raw) ? raw : 0;
   return `₹${num.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
 }
 
