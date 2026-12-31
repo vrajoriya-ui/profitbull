@@ -12,6 +12,10 @@ import { getAdminFirestore } from './firebaseAdminFirestore';
 import { adminTradingStrategyStore } from './adminTradingStrategyStore';
 import { getIstClockParts } from './globalRiskProtectionService';
 import { getDb } from './db';
+import {
+  getIstDayBoundsMs,
+  readClosedTradesFromFirestore,
+} from './tradeHistoryFirestoreStore';
 
 export interface OhlcvCandle {
   timestamp: string;
@@ -136,6 +140,1001 @@ export function calculateProfitFloor(peakProfit: number): number | null {
     return Math.floor(peakProfit * PROFIT_FLOOR_RATCHET_CONFIG.tier3LockPct);
   }
   return Math.floor(peakProfit - PROFIT_FLOOR_RATCHET_CONFIG.tier4TrailBufferInr);
+}
+
+// ============================================================================
+// DAILY COMBINED MTM PROFIT LOCK (PER USER, PER IST DAY)
+// Persists in Firestore `daily_profit_lock/{uid}_{YYYY-MM-DD}` + SQLite mirror
+// ============================================================================
+
+export const DAILY_PROFIT_LOCK_COLLECTION = 'daily_profit_lock';
+const DAILY_PROFIT_LOCK_REALIZED_CACHE_TTL_MS = 15_000;
+const DAILY_PROFIT_LOCK_LOG_THROTTLE_MS = 30_000;
+const DAILY_PROFIT_LOCK_CACHE_MAX = 200;
+
+export interface DailyProfitLockState {
+  docId: string;
+  uid: string;
+  dateIST: string;
+  peakDailyMtm: number;
+  floorDailyMtm: number;
+  profitLockTriggered: boolean;
+  tradingHaltedForDay: boolean;
+  lastDailyMtm: number;
+  realizedPnlToday: number;
+  openUnrealizedPnl: number;
+  exitDailyMtm: number | null;
+  triggeredAt: string | null;
+  lastUpdatedAt: string;
+}
+
+const dailyProfitLockCache = new Map<string, DailyProfitLockState>();
+const dailyProfitLockClosing = new Set<string>();
+const dailyRealizedPnlCache = new Map<
+  string,
+  { realizedPnlToday: number; cachedAtMs: number; source: 'firestore' | 'sqlite' }
+>();
+const dailyBrokerPositionsCache = new Map<
+  string,
+  {
+    verified: boolean;
+    positions: Array<{
+      tradingsymbol: string;
+      exchange: string;
+      producttype: string;
+      netqty: number;
+      pnl: number;
+      ltp: number;
+    }>;
+    cachedAtMs: number;
+  }
+>();
+const dailyProfitLockLastLogAtMs = new Map<string, number>();
+
+export function normalizeDailyProfitLockUid(rawUid: string | null | undefined): string {
+  const clean = String(rawUid || 'admin')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return (clean || 'admin').slice(0, 80);
+}
+
+export function buildDailyProfitLockDocId(
+  rawUid: string | null | undefined,
+  dateIST: string
+): string {
+  return `${normalizeDailyProfitLockUid(rawUid)}_${dateIST}`;
+}
+
+/**
+ * Pure one-way Daily Combined MTM Profit-Floor calculation:
+ * - < ₹1,000 -> ₹0 (no lock active)
+ * - >= ₹1,000 -> ₹150
+ * - >= ₹2,000 -> 50% of peakDailyMtm
+ * - >= ₹3,500 -> 60% of peakDailyMtm
+ * - >= ₹5,000 -> peakDailyMtm - ₹1,200 (e.g., ₹6,400 peak -> ₹5,200 floor)
+ */
+export function calculateDailyMtmFloor(peakDailyMtm: number): number {
+  const floor = calculateProfitFloor(peakDailyMtm);
+  return floor !== null && Number.isFinite(floor) && floor > 0 ? Math.floor(floor) : 0;
+}
+
+function pruneBoundedMap<T>(map: Map<string, T>, maxSize = DAILY_PROFIT_LOCK_CACHE_MAX): void {
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function defaultDailyProfitLockState(
+  rawUid: string,
+  dateIST: string
+): DailyProfitLockState {
+  const uid = normalizeDailyProfitLockUid(rawUid);
+  return {
+    docId: `${uid}_${dateIST}`,
+    uid,
+    dateIST,
+    peakDailyMtm: 0,
+    floorDailyMtm: 0,
+    profitLockTriggered: false,
+    tradingHaltedForDay: false,
+    lastDailyMtm: 0,
+    realizedPnlToday: 0,
+    openUnrealizedPnl: 0,
+    exitDailyMtm: null,
+    triggeredAt: null,
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
+
+function mergeDailyProfitLockMonotonic(
+  base: DailyProfitLockState,
+  incoming: Partial<DailyProfitLockState>
+): DailyProfitLockState {
+  const incomingPeak = Number(incoming.peakDailyMtm);
+  const peakDailyMtm = Number.isFinite(incomingPeak)
+    ? Math.max(base.peakDailyMtm, incomingPeak)
+    : base.peakDailyMtm;
+  const incomingFloor = Number(incoming.floorDailyMtm);
+  const candidateFromPeak = calculateDailyMtmFloor(peakDailyMtm);
+  const floorDailyMtm = Math.max(
+    base.floorDailyMtm,
+    Number.isFinite(incomingFloor) && incomingFloor > 0 ? incomingFloor : 0,
+    candidateFromPeak
+  );
+  const profitLockTriggered = Boolean(base.profitLockTriggered || incoming.profitLockTriggered);
+  const tradingHaltedForDay = Boolean(
+    base.tradingHaltedForDay || incoming.tradingHaltedForDay || profitLockTriggered
+  );
+  return {
+    docId: base.docId,
+    uid: base.uid,
+    dateIST: base.dateIST,
+    peakDailyMtm: Number(peakDailyMtm.toFixed(2)),
+    floorDailyMtm: Math.floor(floorDailyMtm),
+    profitLockTriggered,
+    tradingHaltedForDay,
+    lastDailyMtm: Number.isFinite(Number(incoming.lastDailyMtm))
+      ? Number(Number(incoming.lastDailyMtm).toFixed(2))
+      : base.lastDailyMtm,
+    realizedPnlToday: Number.isFinite(Number(incoming.realizedPnlToday))
+      ? Number(Number(incoming.realizedPnlToday).toFixed(2))
+      : base.realizedPnlToday,
+    openUnrealizedPnl: Number.isFinite(Number(incoming.openUnrealizedPnl))
+      ? Number(Number(incoming.openUnrealizedPnl).toFixed(2))
+      : base.openUnrealizedPnl,
+    exitDailyMtm:
+      base.exitDailyMtm !== null
+        ? base.exitDailyMtm
+        : incoming.exitDailyMtm !== undefined && incoming.exitDailyMtm !== null && Number.isFinite(Number(incoming.exitDailyMtm))
+        ? Number(Number(incoming.exitDailyMtm).toFixed(2))
+        : null,
+    triggeredAt: base.triggeredAt || (typeof incoming.triggeredAt === 'string' ? incoming.triggeredAt : null),
+    lastUpdatedAt:
+      typeof incoming.lastUpdatedAt === 'string' && incoming.lastUpdatedAt
+        ? incoming.lastUpdatedAt
+        : base.lastUpdatedAt,
+  };
+}
+
+function readDailyProfitLockFromSqlite(docId: string): DailyProfitLockState | null {
+  try {
+    ensureTslTableSchema();
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM daily_profit_lock WHERE doc_id = ? LIMIT 1`)
+      .get(docId) as Record<string, any> | undefined;
+    if (!row) return null;
+    return {
+      docId: String(row.doc_id),
+      uid: String(row.uid || 'admin'),
+      dateIST: String(row.date_ist || ''),
+      peakDailyMtm: Number.isFinite(Number(row.peak_daily_mtm)) ? Number(row.peak_daily_mtm) : 0,
+      floorDailyMtm: Number.isFinite(Number(row.floor_daily_mtm))
+        ? Math.max(0, Math.floor(Number(row.floor_daily_mtm)))
+        : 0,
+      profitLockTriggered: Number(row.profit_lock_triggered || 0) === 1,
+      tradingHaltedForDay: Number(row.trading_halted_for_day || 0) === 1,
+      lastDailyMtm: Number.isFinite(Number(row.last_daily_mtm)) ? Number(row.last_daily_mtm) : 0,
+      realizedPnlToday: Number.isFinite(Number(row.realized_pnl_today))
+        ? Number(row.realized_pnl_today)
+        : 0,
+      openUnrealizedPnl: Number.isFinite(Number(row.open_unrealized_pnl))
+        ? Number(row.open_unrealized_pnl)
+        : 0,
+      exitDailyMtm:
+        row.exit_daily_mtm !== null &&
+        row.exit_daily_mtm !== undefined &&
+        Number.isFinite(Number(row.exit_daily_mtm))
+          ? Number(row.exit_daily_mtm)
+          : null,
+      triggeredAt: row.triggered_at ? String(row.triggered_at) : null,
+      lastUpdatedAt: String(row.last_updated_at || new Date().toISOString()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistDailyProfitLockToSqlite(state: DailyProfitLockState): void {
+  try {
+    ensureTslTableSchema();
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO daily_profit_lock (
+        doc_id, uid, date_ist, peak_daily_mtm, floor_daily_mtm,
+        profit_lock_triggered, trading_halted_for_day,
+        last_daily_mtm, realized_pnl_today, open_unrealized_pnl,
+        exit_daily_mtm, triggered_at, last_updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(doc_id) DO UPDATE SET
+        peak_daily_mtm = MAX(daily_profit_lock.peak_daily_mtm, excluded.peak_daily_mtm),
+        floor_daily_mtm = MAX(daily_profit_lock.floor_daily_mtm, excluded.floor_daily_mtm),
+        profit_lock_triggered = MAX(daily_profit_lock.profit_lock_triggered, excluded.profit_lock_triggered),
+        trading_halted_for_day = MAX(daily_profit_lock.trading_halted_for_day, excluded.trading_halted_for_day),
+        last_daily_mtm = excluded.last_daily_mtm,
+        realized_pnl_today = excluded.realized_pnl_today,
+        open_unrealized_pnl = excluded.open_unrealized_pnl,
+        exit_daily_mtm = COALESCE(daily_profit_lock.exit_daily_mtm, excluded.exit_daily_mtm),
+        triggered_at = COALESCE(daily_profit_lock.triggered_at, excluded.triggered_at),
+        last_updated_at = excluded.last_updated_at
+    `).run(
+      state.docId,
+      state.uid,
+      state.dateIST,
+      state.peakDailyMtm,
+      state.floorDailyMtm,
+      state.profitLockTriggered ? 1 : 0,
+      state.tradingHaltedForDay ? 1 : 0,
+      state.lastDailyMtm,
+      state.realizedPnlToday,
+      state.openUnrealizedPnl,
+      state.exitDailyMtm,
+      state.triggeredAt,
+      state.lastUpdatedAt
+    );
+  } catch (err: any) {
+    console.warn(`[DAILY_PROFIT_LOCK][SQLITE_WARN] docId=${state.docId} reason=${err?.message || String(err)}`);
+  }
+}
+
+async function persistDailyProfitLockState(state: DailyProfitLockState): Promise<DailyProfitLockState> {
+  const existing = dailyProfitLockCache.get(state.docId) || readDailyProfitLockFromSqlite(state.docId);
+  const merged = existing ? mergeDailyProfitLockMonotonic(existing, state) : state;
+  merged.lastUpdatedAt = new Date().toISOString();
+  dailyProfitLockCache.set(merged.docId, merged);
+  pruneBoundedMap(dailyProfitLockCache);
+  persistDailyProfitLockToSqlite(merged);
+  try {
+    const db = getAdminFirestore();
+    await db
+      .collection(DAILY_PROFIT_LOCK_COLLECTION)
+      .doc(merged.docId)
+      .set(
+        {
+          uid: merged.uid,
+          dateIST: merged.dateIST,
+          peakDailyMtm: merged.peakDailyMtm,
+          floorDailyMtm: merged.floorDailyMtm,
+          profitLockTriggered: merged.profitLockTriggered,
+          tradingHaltedForDay: merged.tradingHaltedForDay,
+          lastDailyMtm: merged.lastDailyMtm,
+          realizedPnlToday: merged.realizedPnlToday,
+          openUnrealizedPnl: merged.openUnrealizedPnl,
+          exitDailyMtm: merged.exitDailyMtm,
+          triggeredAt: merged.triggeredAt,
+          lastUpdatedAt: merged.lastUpdatedAt,
+        },
+        { merge: true }
+      );
+  } catch (err: any) {
+    console.error(
+      `[DAILY_PROFIT_LOCK][FIRESTORE_WRITE_FAIL] docId=${merged.docId} reason=${err?.message || String(err)}`
+    );
+  }
+  return merged;
+}
+
+/**
+ * Loads `daily_profit_lock/{uid}_{YYYY-MM-DD}` monotonically from in-memory + SQLite + Firestore.
+ * Guarantees peakDailyMtm / floorDailyMtm can NEVER decrease and triggered/halted can NEVER reset.
+ */
+export async function loadDailyProfitLockState(
+  rawUid: string | null | undefined,
+  dateIST: string = getIstClockParts(new Date()).dateStr
+): Promise<DailyProfitLockState> {
+  const uid = normalizeDailyProfitLockUid(rawUid);
+  const docId = `${uid}_${dateIST}`;
+  let merged = dailyProfitLockCache.get(docId) || defaultDailyProfitLockState(uid, dateIST);
+
+  const sqliteRow = readDailyProfitLockFromSqlite(docId);
+  if (sqliteRow) {
+    merged = mergeDailyProfitLockMonotonic(merged, sqliteRow);
+  }
+
+  try {
+    const db = getAdminFirestore();
+    const snap = await db.collection(DAILY_PROFIT_LOCK_COLLECTION).doc(docId).get();
+    if (snap.exists) {
+      const data = (snap.data() || {}) as Record<string, any>;
+      merged = mergeDailyProfitLockMonotonic(merged, {
+        peakDailyMtm: data.peakDailyMtm,
+        floorDailyMtm: data.floorDailyMtm,
+        profitLockTriggered: Boolean(data.profitLockTriggered),
+        tradingHaltedForDay: Boolean(data.tradingHaltedForDay),
+        lastDailyMtm: data.lastDailyMtm,
+        realizedPnlToday: data.realizedPnlToday,
+        openUnrealizedPnl: data.openUnrealizedPnl,
+        exitDailyMtm: data.exitDailyMtm ?? null,
+        triggeredAt: typeof data.triggeredAt === 'string' ? data.triggeredAt : null,
+        lastUpdatedAt: typeof data.lastUpdatedAt === 'string' ? data.lastUpdatedAt : merged.lastUpdatedAt,
+      });
+    }
+  } catch (err: any) {
+    console.warn(
+      `[DAILY_PROFIT_LOCK][FIRESTORE_READ_WARN] docId=${docId} reason=${err?.message || String(err)}`
+    );
+  }
+
+  dailyProfitLockCache.set(docId, merged);
+  pruneBoundedMap(dailyProfitLockCache);
+  if (merged.peakDailyMtm > 0 || merged.floorDailyMtm > 0 || merged.profitLockTriggered) {
+    persistDailyProfitLockToSqlite(merged);
+  }
+  return merged;
+}
+
+/**
+ * Rehydrates all `daily_profit_lock` records for today's IST date on container startup.
+ */
+export async function rehydrateDailyProfitLocksFromFirestoreOnBoot(): Promise<number> {
+  let count = 0;
+  const dateIST = getIstClockParts(new Date()).dateStr;
+  try {
+    ensureTslTableSchema();
+    const dbSqlite = getDb();
+    const rows = dbSqlite
+      .prepare(`SELECT doc_id, uid FROM daily_profit_lock WHERE date_ist = ?`)
+      .all(dateIST) as Array<{ doc_id: string; uid: string }>;
+    for (const r of rows) {
+      const st = readDailyProfitLockFromSqlite(r.doc_id);
+      if (st) {
+        dailyProfitLockCache.set(st.docId, st);
+        count += 1;
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const db = getAdminFirestore();
+    const snap = await db
+      .collection(DAILY_PROFIT_LOCK_COLLECTION)
+      .where('dateIST', '==', dateIST)
+      .limit(100)
+      .get();
+    for (const docSnap of snap.docs) {
+      const d = (docSnap.data() || {}) as Record<string, any>;
+      const uid = normalizeDailyProfitLockUid(d.uid || docSnap.id.replace(`_${dateIST}`, ''));
+      const base =
+        dailyProfitLockCache.get(docSnap.id) || defaultDailyProfitLockState(uid, dateIST);
+      const merged = mergeDailyProfitLockMonotonic(base, {
+        peakDailyMtm: d.peakDailyMtm,
+        floorDailyMtm: d.floorDailyMtm,
+        profitLockTriggered: Boolean(d.profitLockTriggered),
+        tradingHaltedForDay: Boolean(d.tradingHaltedForDay),
+        lastDailyMtm: d.lastDailyMtm,
+        realizedPnlToday: d.realizedPnlToday,
+        openUnrealizedPnl: d.openUnrealizedPnl,
+        exitDailyMtm: d.exitDailyMtm ?? null,
+        triggeredAt: typeof d.triggeredAt === 'string' ? d.triggeredAt : null,
+        lastUpdatedAt: typeof d.lastUpdatedAt === 'string' ? d.lastUpdatedAt : base.lastUpdatedAt,
+      });
+      dailyProfitLockCache.set(merged.docId, merged);
+      persistDailyProfitLockToSqlite(merged);
+      count += 1;
+      console.log(
+        `[DAILY_PROFIT_LOCK][REHYDRATED] docId=${merged.docId} peakDailyMtm=${merged.peakDailyMtm.toFixed(2)} floorDailyMtm=${merged.floorDailyMtm} profitLockTriggered=${merged.profitLockTriggered} tradingHaltedForDay=${merged.tradingHaltedForDay}`
+      );
+    }
+  } catch (err: any) {
+    console.warn(`[DAILY_PROFIT_LOCK][REHYDRATE_WARN] reason=${err?.message || String(err)}`);
+  }
+  return count;
+}
+
+function isAdminIdentifier(rawEmailOrId: string | null | undefined): boolean {
+  const adminEmail = String(process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com')
+    .trim()
+    .toLowerCase();
+  const clean = String(rawEmailOrId || '').trim().toLowerCase();
+  return !clean || clean === 'admin' || clean === adminEmail;
+}
+
+/**
+ * Fetches today's accurate realized P&L for a specific user from canonical Firestore
+ * `trade_history` (+ legacy `active_trades`), falling back to SQLite closed trade tables
+ * if Firestore is unreachable. Results are cached briefly per user (15s).
+ */
+export async function fetchRealizedPnlTodayForUser(
+  rawUid: string | null | undefined,
+  dateIST: string = getIstClockParts(new Date()).dateStr,
+  options?: { forceRefresh?: boolean }
+): Promise<number> {
+  const uid = normalizeDailyProfitLockUid(rawUid);
+  const cacheKey = `${uid}_${dateIST}`;
+  const nowMs = Date.now();
+  const cached = dailyRealizedPnlCache.get(cacheKey);
+  if (
+    !options?.forceRefresh &&
+    cached &&
+    nowMs - cached.cachedAtMs < DAILY_PROFIT_LOCK_REALIZED_CACHE_TTL_MS
+  ) {
+    return cached.realizedPnlToday;
+  }
+
+  const rawLower = String(rawUid || '').trim().toLowerCase();
+  const treatAsAdmin = isAdminIdentifier(rawUid);
+
+  try {
+    const { startMs, endMs } = getIstDayBoundsMs(dateIST);
+    const res = await readClosedTradesFromFirestore({
+      startMs,
+      endMs,
+      limit: 500,
+      includeLegacyActiveTrades: true,
+    });
+    let sum = 0;
+    let matchedAny = false;
+    for (const t of res.trades) {
+      if (t.dateIST !== dateIST) continue;
+      const tEmail = String(t.subscriberEmail || '').trim().toLowerCase();
+      const tSubId = String(t.subscriberId || '').trim().toLowerCase();
+      const tAccId = String(t.accountId || '').trim().toLowerCase();
+      const tUidNorm = normalizeDailyProfitLockUid(tEmail || tSubId || tAccId);
+      const matchesUser =
+        (rawLower && (tEmail === rawLower || tSubId === rawLower || tAccId === rawLower)) ||
+        tUidNorm === uid ||
+        (treatAsAdmin &&
+          (tSubId === 'admin' ||
+            tAccId === 'admin' ||
+            tUidNorm === 'admin' ||
+            isAdminIdentifier(tEmail)));
+      if (!matchesUser) continue;
+      sum += Number.isFinite(Number(t.realizedPnl)) ? Number(t.realizedPnl) : 0;
+      matchedAny = true;
+    }
+    const total = Number(sum.toFixed(2));
+    if (matchedAny || res.rawCount > 0) {
+      dailyRealizedPnlCache.set(cacheKey, {
+        realizedPnlToday: total,
+        cachedAtMs: nowMs,
+        source: 'firestore',
+      });
+      pruneBoundedMap(dailyRealizedPnlCache);
+      return total;
+    }
+  } catch (err: any) {
+    console.warn(
+      `[DAILY_PROFIT_LOCK][REALIZED_FS_WARN] docId=${cacheKey} reason=${err?.message || String(err)}`
+    );
+  }
+
+  // SQLite fallback for closed trades today
+  let sqlSum = 0;
+  try {
+    const db = getDb();
+    if (treatAsAdmin) {
+      try {
+        const sRow = db
+          .prepare(
+            `SELECT COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN net_pnl ELSE 0 END), 0) AS closed_pnl
+               FROM Sensex_Options_Trades
+              WHERE subscriber_id = 'admin' AND trade_date = ?`
+          )
+          .get(dateIST) as { closed_pnl?: number } | undefined;
+        sqlSum += Number(sRow?.closed_pnl || 0);
+      } catch {
+        // Optional table
+      }
+    }
+    try {
+      const fRow = treatAsAdmin
+        ? (db
+            .prepare(
+              `SELECT COALESCE(SUM(CASE WHEN trade_status = 'CLOSED' THEN pnl ELSE 0 END), 0) AS closed_pnl
+                 FROM Subscriber_Trade_History
+                WHERE (LOWER(subscriber_id) = 'admin' OR LOWER(subscriber_id) = ? OR LOWER(subscriber_id) IN (SELECT LOWER(id) FROM Admin_Users WHERE is_active = 1))
+                  AND trade_date = ?
+                  AND is_archived_pre_reset = 0`
+            )
+            .get(rawLower || 'admin', dateIST) as { closed_pnl?: number } | undefined)
+        : (db
+            .prepare(
+              `SELECT COALESCE(SUM(CASE WHEN trade_status = 'CLOSED' THEN pnl ELSE 0 END), 0) AS closed_pnl
+                 FROM Subscriber_Trade_History
+                WHERE LOWER(subscriber_id) = ?
+                  AND trade_date = ?
+                  AND is_archived_pre_reset = 0`
+            )
+            .get(rawLower, dateIST) as { closed_pnl?: number } | undefined);
+      sqlSum += Number(fRow?.closed_pnl || 0);
+    } catch {
+      // Optional table
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  const total = Number(sqlSum.toFixed(2));
+  dailyRealizedPnlCache.set(cacheKey, {
+    realizedPnlToday: total,
+    cachedAtMs: nowMs,
+    source: 'sqlite',
+  });
+  pruneBoundedMap(dailyRealizedPnlCache);
+  return total;
+}
+
+/**
+ * Checks `daily_profit_lock/{uid}_{YYYY-MM-DD}` before any new webhook entry order.
+ * Also re-evaluates realized P&L today against the floor so cross-restart or external-exit
+ * profit locks cannot be bypassed. Fail-closed: if halted or triggered, returns `blocked: true`.
+ */
+export async function checkDailyProfitLockBlocked(
+  rawUid: string | null | undefined,
+  dateIST: string = getIstClockParts(new Date()).dateStr
+): Promise<{
+  blocked: boolean;
+  reason: string;
+  state: DailyProfitLockState;
+}> {
+  let state = await loadDailyProfitLockState(rawUid, dateIST);
+  if (state.tradingHaltedForDay || state.profitLockTriggered) {
+    return {
+      blocked: true,
+      reason: `Blocked: Daily profit lock already triggered for today (peak ₹${state.peakDailyMtm.toFixed(2)}, floor ₹${state.floorDailyMtm}, exit ₹${(state.exitDailyMtm ?? state.lastDailyMtm).toFixed(2)})`,
+      state,
+    };
+  }
+
+  // Also refresh realized P&L today in case trades closed outside the watcher loop
+  const realizedPnlToday = await fetchRealizedPnlTodayForUser(rawUid, dateIST, {
+    forceRefresh: true,
+  });
+  let openUnrealizedPnl = 0;
+  const targetUid = normalizeDailyProfitLockUid(rawUid);
+  for (const pos of trackedWebhookPositions.values()) {
+    const posUid = normalizeDailyProfitLockUid(pos.subscriberEmail || pos.subscriberId);
+    if (posUid !== targetUid) continue;
+    openUnrealizedPnl += Number(pos.currentProfitPoints || 0) * pos.quantity;
+  }
+  const dailyMtm = Number((realizedPnlToday + openUnrealizedPnl).toFixed(2));
+  let updated = false;
+  if (dailyMtm > state.peakDailyMtm) {
+    state.peakDailyMtm = dailyMtm;
+    const candidate = calculateDailyMtmFloor(state.peakDailyMtm);
+    if (candidate > state.floorDailyMtm) {
+      state.floorDailyMtm = candidate;
+    }
+    updated = true;
+  }
+  state.lastDailyMtm = dailyMtm;
+  state.realizedPnlToday = realizedPnlToday;
+  state.openUnrealizedPnl = Number(openUnrealizedPnl.toFixed(2));
+
+  if (state.floorDailyMtm > 0 && dailyMtm <= state.floorDailyMtm) {
+    state.profitLockTriggered = true;
+    state.tradingHaltedForDay = true;
+    state.exitDailyMtm = dailyMtm;
+    state.triggeredAt = new Date().toISOString();
+    state = await persistDailyProfitLockState(state);
+    console.log(
+      `[DAILY_PROFIT_LOCK][TRIGGERED] docId=${state.docId} uid=${state.uid} dateIST=${state.dateIST} peakDailyMtm=${state.peakDailyMtm.toFixed(2)} floorDailyMtm=${state.floorDailyMtm} exitDailyMtm=${dailyMtm.toFixed(2)} source=WEBHOOK_ENTRY_CHECK`
+    );
+    return {
+      blocked: true,
+      reason: `Blocked: Daily profit lock already triggered for today (peak ₹${state.peakDailyMtm.toFixed(2)}, floor ₹${state.floorDailyMtm}, dailyMtm ₹${dailyMtm.toFixed(2)})`,
+      state,
+    };
+  }
+
+  if (updated) {
+    state = await persistDailyProfitLockState(state);
+  }
+
+  return {
+    blocked: false,
+    reason: '',
+    state,
+  };
+}
+
+/**
+ * Updates daily realized P&L cache & ratchets peak/floor right after a trade closes,
+ * so even closing the final open position preserves the day's high-water mark immediately.
+ */
+function notifyDailyProfitLockAfterTradeClose(
+  pos: TrackedWebhookAtrPosition,
+  dateIST: string
+): void {
+  const rawUid = pos.subscriberEmail || pos.subscriberId || 'admin';
+  const uid = normalizeDailyProfitLockUid(rawUid);
+  dailyRealizedPnlCache.delete(`${uid}_${dateIST}`);
+  void (async () => {
+    try {
+      const realizedPnlToday = await fetchRealizedPnlTodayForUser(rawUid, dateIST, {
+        forceRefresh: true,
+      });
+      let openUnrealizedPnl = 0;
+      for (const other of trackedWebhookPositions.values()) {
+        if (normalizeDailyProfitLockUid(other.subscriberEmail || other.subscriberId) !== uid) {
+          continue;
+        }
+        openUnrealizedPnl += Number(other.currentProfitPoints || 0) * other.quantity;
+      }
+      const dailyMtm = Number((realizedPnlToday + openUnrealizedPnl).toFixed(2));
+      const state = await loadDailyProfitLockState(rawUid, dateIST);
+      const nextPeak = Math.max(state.peakDailyMtm, dailyMtm);
+      const nextFloor = Math.max(state.floorDailyMtm, calculateDailyMtmFloor(nextPeak));
+      const changed = nextPeak > state.peakDailyMtm || nextFloor > state.floorDailyMtm;
+      const breached = nextFloor > 0 && dailyMtm <= nextFloor && !state.profitLockTriggered;
+      if (changed || breached) {
+        const nextState: DailyProfitLockState = {
+          ...state,
+          peakDailyMtm: Number(nextPeak.toFixed(2)),
+          floorDailyMtm: nextFloor,
+          lastDailyMtm: dailyMtm,
+          realizedPnlToday,
+          openUnrealizedPnl: Number(openUnrealizedPnl.toFixed(2)),
+          profitLockTriggered: state.profitLockTriggered || breached,
+          tradingHaltedForDay: state.tradingHaltedForDay || breached,
+          exitDailyMtm: breached ? dailyMtm : state.exitDailyMtm,
+          triggeredAt: breached ? new Date().toISOString() : state.triggeredAt,
+        };
+        await persistDailyProfitLockState(nextState);
+        if (breached) {
+          console.log(
+            `[DAILY_PROFIT_LOCK][TRIGGERED] docId=${nextState.docId} uid=${nextState.uid} dateIST=${nextState.dateIST} peakDailyMtm=${nextState.peakDailyMtm.toFixed(2)} floorDailyMtm=${nextState.floorDailyMtm} exitDailyMtm=${dailyMtm.toFixed(2)} source=POST_TRADE_CLOSE`
+          );
+        }
+      }
+    } catch {
+      // Non-fatal background refresh
+    }
+  })();
+}
+
+/**
+ * Squares off a single tracked position as part of the Daily Combined MTM Profit Lock.
+ * Cancels pending broker SL via atomic exit lock first to prevent double exits.
+ */
+async function triggerDailyProfitLockSquareOff(
+  pos: TrackedWebhookAtrPosition,
+  liveLtp: number,
+  istDateStr: string,
+  reasonText: string
+): Promise<boolean> {
+  if (isExitRetryCoolingDown(pos.tradeId) || activeExitInFlight.has(pos.tradeId)) {
+    return false;
+  }
+  activeExitInFlight.add(pos.tradeId);
+  try {
+    const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+    let lockRes: Awaited<ReturnType<typeof acquireExitLockAndCancelBrokerSl>>;
+    try {
+      lockRes = await acquireExitLockAndCancelBrokerSl(
+        {
+          tradeId: pos.tradeId,
+          engine: 'TRADINGVIEW_WEBHOOK',
+          tradingsymbol: pos.tradingsymbol,
+          slOrderId: pos.slOrderId,
+          reason: 'DAILY_PROFIT_LOCK_HIT',
+          executionMode: pos.executionMode,
+        },
+        pos.ctx
+      );
+    } catch (cancelErr: any) {
+      const cancelMsg = cancelErr?.message || String(cancelErr);
+      maybeBackoffStaticIpExit(pos.tradeId, cancelMsg);
+      console.error(
+        `[DAILY_PROFIT_LOCK][CANCEL_SL_FAIL] symbol=${pos.tradingsymbol} reason=${cancelMsg}`
+      );
+      return false;
+    }
+
+    const exitPrice = liveLtp > 0 ? liveLtp : pos.entryPrice;
+    if (lockRes.alreadyExecutedByBrokerSl) {
+      const exitId = lockRes.slOrderId || pos.slOrderId || 'BROKER_SL_FILLED';
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'SL_HIT',
+        brokerSLStatus: 'SL_HIT',
+        exitOrderId: exitId,
+        exitPrice: lockRes.averagePrice || exitPrice,
+        exitReason: 'DAILY_PROFIT_LOCK_HIT',
+      });
+      persistPositionToSqlite(pos, 'CLOSED', exitId, 'DAILY_PROFIT_LOCK_HIT');
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+      return true;
+    }
+
+    if (!lockRes.acquired) {
+      return false;
+    }
+
+    let exitOrderId: string | null = null;
+    let exitErr: string | null = null;
+    if (pos.executionMode !== 'BROKER_LIVE') {
+      exitOrderId = `PAPER-DPL-EXIT-${Date.now()}`;
+    } else {
+      try {
+        const exitRes = await angelBrokerService.placeOrderLive(
+          {
+            symbol: pos.tradingsymbol,
+            symboltoken: pos.symboltoken,
+            side: exitSide,
+            quantity: pos.quantity,
+            lots: pos.lots,
+            exchange: pos.exchange,
+            variety: 'NORMAL',
+            producttype: pos.producttype,
+            duration: 'DAY',
+            ordertype: 'MARKET',
+            orderPurpose: 'SQUARE_OFF',
+            idempotencyKey: `DPL-EXIT-${pos.tradeId}`,
+          },
+          pos.ctx
+        );
+        if (exitRes.success && exitRes.orderId) {
+          exitOrderId = exitRes.orderId;
+        } else {
+          exitErr = exitRes.message || exitRes.errorCode || 'Daily profit lock exit rejected by broker';
+        }
+      } catch (err: any) {
+        exitErr = err?.message || String(err);
+      }
+    }
+
+    if (exitOrderId) {
+      await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+        status: 'CLOSED',
+        brokerSLStatus: 'CLOSED',
+        exitOrderId,
+        exitPrice,
+        exitReason: reasonText,
+      });
+      await updateTradeProfitLockFields(pos.tradeId, {
+        peakProfit: pos.peakProfit,
+        floorProfit: pos.floorProfit,
+        profitLockActive: true,
+        profitLockClosing: false,
+      });
+      pos.profitLockClosing = false;
+      persistPositionToSqlite(pos, 'CLOSED', exitOrderId, 'DAILY_PROFIT_LOCK_HIT');
+      const pnl =
+        pos.side === 'BUY'
+          ? (exitPrice - pos.entryPrice) * pos.quantity
+          : (pos.entryPrice - exitPrice) * pos.quantity;
+      adminTradingStrategyStore.recordTradeOutcome(
+        istDateStr,
+        pnl > 0 ? 'WIN' : pnl === 0 ? 'BREAKEVEN' : 'SL'
+      );
+      exitRetryBlockedUntilMs.delete(pos.tradeId);
+      trackedWebhookPositions.delete(pos.tradeId);
+      stopWatcherLoopIfIdle();
+      return true;
+    }
+
+    maybeBackoffStaticIpExit(pos.tradeId, exitErr);
+    pos.profitLockClosing = false;
+    persistPositionToSqlite(pos, 'OPEN');
+    console.error(
+      `[DAILY_PROFIT_LOCK][EXIT_FAIL] symbol=${pos.tradingsymbol} reason=${exitErr || 'UNKNOWN'}`
+    );
+    await releaseExitLockAndFinalizeTrade(pos.tradeId, {
+      status: 'OPEN',
+      lastSlError: exitErr || 'Daily profit lock exit failed; will retry on next poll',
+    });
+    return false;
+  } finally {
+    activeExitInFlight.delete(pos.tradeId);
+  }
+}
+
+/**
+ * Evaluates Combined Daily MTM (realized today + open unrealized across tracked & live broker positions)
+ * for a single user, ratchets the one-way floor, logs a throttled verification line, and squares off
+ * ALL open positions immediately when `floorDailyMtm > 0 && dailyMtm <= floorDailyMtm`.
+ */
+async function evaluateDailyMtmProfitLockForUser(params: {
+  rawUid: string;
+  userPositions: Array<{ pos: TrackedWebhookAtrPosition; liveLtp: number; unrealizedInr: number }>;
+  istDateStr: string;
+  nowMs: number;
+}): Promise<void> {
+  const uid = normalizeDailyProfitLockUid(params.rawUid);
+  const docId = `${uid}_${params.istDateStr}`;
+  const sampleCtx = params.userPositions[0]?.pos.ctx;
+  const hasLiveBrokerPos = params.userPositions.some(
+    (u) => u.pos.executionMode === 'BROKER_LIVE'
+  );
+
+  // 1. Load latest persisted state (Firestore + SQLite + memory, monotonic merge)
+  let state = await loadDailyProfitLockState(params.rawUid, params.istDateStr);
+
+  // 2. Realized P&L today (canonical Firestore trade_history + legacy active_trades + SQLite fallback)
+  const realizedPnlToday = await fetchRealizedPnlTodayForUser(params.rawUid, params.istDateStr);
+
+  // 3. Open unrealized P&L across tracked positions + any untracked live broker positions
+  const trackedSymbols = new Set(
+    params.userPositions.map((u) => u.pos.tradingsymbol.trim().toUpperCase())
+  );
+  let openUnrealizedPnl = params.userPositions.reduce((sum, u) => sum + u.unrealizedInr, 0);
+
+  let untrackedBrokerPositions: Array<{
+    tradingsymbol: string;
+    exchange: string;
+    producttype: string;
+    netqty: number;
+    pnl: number;
+    ltp: number;
+  }> = [];
+
+  if (hasLiveBrokerPos) {
+    const bpCache = dailyBrokerPositionsCache.get(docId);
+    if (bpCache && params.nowMs - bpCache.cachedAtMs < DAILY_PROFIT_LOCK_REALIZED_CACHE_TTL_MS) {
+      untrackedBrokerPositions = bpCache.positions.filter(
+        (p) => !trackedSymbols.has(p.tradingsymbol.trim().toUpperCase())
+      );
+    } else {
+      try {
+        const strict = await angelBrokerService.fetchBrokerPositionsStrict(sampleCtx);
+        if (strict.verified) {
+          const cleanList = strict.positions.map((p) => ({
+            tradingsymbol: String(p.tradingsymbol || ''),
+            exchange: String(p.exchange || 'NFO'),
+            producttype: String(p.producttype || 'INTRADAY'),
+            netqty: Number(p.netqty || 0),
+            pnl: Number(p.pnl || 0),
+            ltp: Number(p.ltp || 0),
+          }));
+          dailyBrokerPositionsCache.set(docId, {
+            verified: true,
+            positions: cleanList,
+            cachedAtMs: params.nowMs,
+          });
+          pruneBoundedMap(dailyBrokerPositionsCache);
+          untrackedBrokerPositions = cleanList.filter(
+            (p) => !trackedSymbols.has(p.tradingsymbol.trim().toUpperCase())
+          );
+        }
+      } catch {
+        // Keep tracked positions MTM if broker getPosition is transiently unavailable
+      }
+    }
+    for (const bp of untrackedBrokerPositions) {
+      if (Number.isFinite(bp.pnl)) {
+        openUnrealizedPnl += bp.pnl;
+      }
+    }
+  }
+
+  openUnrealizedPnl = Number(openUnrealizedPnl.toFixed(2));
+  const dailyMtm = Number((realizedPnlToday + openUnrealizedPnl).toFixed(2));
+
+  // 4. One-way ratchet update
+  const prevPeak = state.peakDailyMtm;
+  const prevFloor = state.floorDailyMtm;
+  if (dailyMtm > state.peakDailyMtm) {
+    state.peakDailyMtm = dailyMtm;
+  }
+  const candidateFloor = calculateDailyMtmFloor(state.peakDailyMtm);
+  state.floorDailyMtm = Math.max(state.floorDailyMtm, candidateFloor);
+  state.lastDailyMtm = dailyMtm;
+  state.realizedPnlToday = realizedPnlToday;
+  state.openUnrealizedPnl = openUnrealizedPnl;
+
+  const ratchetedUp = state.peakDailyMtm > prevPeak || state.floorDailyMtm > prevFloor;
+  if (ratchetedUp) {
+    state = await persistDailyProfitLockState(state);
+    console.log(
+      `[DAILY_PROFIT_LOCK][RATCHET] docId=${state.docId} uid=${state.uid} dateIST=${state.dateIST} dailyMtm=${dailyMtm.toFixed(2)} peakDailyMtm=${state.peakDailyMtm.toFixed(2)} floorDailyMtm=${state.floorDailyMtm} tradingHaltedForDay=${state.tradingHaltedForDay}`
+    );
+  }
+
+  // 5. Throttled verification log line on ticks
+  const lastLogAt = dailyProfitLockLastLogAtMs.get(docId) || 0;
+  if (ratchetedUp || params.nowMs - lastLogAt >= DAILY_PROFIT_LOCK_LOG_THROTTLE_MS) {
+    dailyProfitLockLastLogAtMs.set(docId, params.nowMs);
+    pruneBoundedMap(dailyProfitLockLastLogAtMs);
+    console.log(
+      `[DAILY_PROFIT_LOCK][TICK] uid=${state.uid} dateIST=${state.dateIST} dailyMtm=${dailyMtm.toFixed(2)} realizedPnlToday=${realizedPnlToday.toFixed(2)} openUnrealizedPnl=${openUnrealizedPnl.toFixed(2)} peakDailyMtm=${state.peakDailyMtm.toFixed(2)} floorDailyMtm=${state.floorDailyMtm} tradingHaltedForDay=${state.tradingHaltedForDay}`
+    );
+  }
+
+  // 6. Enforce square-off if floor breached OR if already halted for the day with remaining open positions
+  const floorBreached =
+    state.floorDailyMtm > 0 && dailyMtm <= state.floorDailyMtm && !dailyProfitLockClosing.has(docId);
+  const alreadyHaltedWithOpenPos =
+    (state.profitLockTriggered || state.tradingHaltedForDay) &&
+    params.userPositions.length > 0 &&
+    !dailyProfitLockClosing.has(docId);
+
+  if (!floorBreached && !alreadyHaltedWithOpenPos) {
+    return;
+  }
+
+  dailyProfitLockClosing.add(docId);
+  try {
+    // Persist halt flag FIRST (fail-closed) before sending broker exits
+    if (!state.profitLockTriggered || !state.tradingHaltedForDay) {
+      state = await persistDailyProfitLockState({
+        ...state,
+        profitLockTriggered: true,
+        tradingHaltedForDay: true,
+        exitDailyMtm: dailyMtm,
+        triggeredAt: state.triggeredAt || new Date().toISOString(),
+      });
+    }
+
+    const reasonText = `DAILY_PROFIT_LOCK_HIT (peak ₹${state.peakDailyMtm.toFixed(2)}, floor ₹${state.floorDailyMtm}, exit ₹${dailyMtm.toFixed(2)})`;
+    let closedCount = 0;
+
+    for (const item of params.userPositions) {
+      item.pos.profitLockClosing = true;
+      persistPositionToSqlite(item.pos, 'OPEN');
+      const ok = await triggerDailyProfitLockSquareOff(
+        item.pos,
+        item.liveLtp,
+        params.istDateStr,
+        reasonText
+      );
+      if (ok) closedCount += 1;
+    }
+
+    // Square off any untracked live open broker positions for the same account
+    for (const bp of untrackedBrokerPositions) {
+      if (!bp.tradingsymbol || !Number.isFinite(bp.netqty) || bp.netqty === 0) continue;
+      const exch: WebhookSlExchange =
+        bp.exchange === 'MCX' ? 'MCX' : bp.exchange === 'BFO' ? 'BFO' : bp.exchange === 'NSE' ? 'NSE' : 'NFO';
+      const prod: 'INTRADAY' | 'CARRYFORWARD' =
+        String(bp.producttype || 'INTRADAY').toUpperCase() === 'CARRYFORWARD'
+          ? 'CARRYFORWARD'
+          : 'INTRADAY';
+      try {
+        const resolved = await angelBrokerService.resolveContractToken(
+          bp.tradingsymbol,
+          exch,
+          undefined,
+          sampleCtx
+        );
+        if (resolved.resolved && resolved.symboltoken) {
+          const sqRes = await angelBrokerService.placeOrderLive(
+            {
+              symbol: resolved.tradingsymbol,
+              symboltoken: resolved.symboltoken,
+              side: bp.netqty > 0 ? 'SELL' : 'BUY',
+              quantity: Math.abs(bp.netqty),
+              lots: 1,
+              exchange: exch,
+              variety: 'NORMAL',
+              producttype: prod,
+              duration: 'DAY',
+              ordertype: 'MARKET',
+              orderPurpose: 'SQUARE_OFF',
+              idempotencyKey: `DPL-BP-${docId}-${bp.tradingsymbol}`,
+            },
+            sampleCtx
+          );
+          if (sqRes.success && sqRes.orderId) {
+            closedCount += 1;
+          } else {
+            console.error(
+              `[DAILY_PROFIT_LOCK][UNTRACKED_EXIT_FAIL] docId=${docId} symbol=${bp.tradingsymbol} reason=${sqRes.message || sqRes.errorCode || 'REJECTED'}`
+            );
+          }
+        }
+      } catch (bpErr: any) {
+        console.error(
+          `[DAILY_PROFIT_LOCK][UNTRACKED_EXIT_FAIL] docId=${docId} symbol=${bp.tradingsymbol} reason=${bpErr?.message || String(bpErr)}`
+        );
+      }
+    }
+
+    dailyRealizedPnlCache.delete(docId);
+    dailyBrokerPositionsCache.delete(docId);
+    console.log(
+      `[DAILY_PROFIT_LOCK][TRIGGERED] docId=${state.docId} uid=${state.uid} dateIST=${state.dateIST} peakDailyMtm=${state.peakDailyMtm.toFixed(2)} floorDailyMtm=${state.floorDailyMtm} exitDailyMtm=${dailyMtm.toFixed(2)} realizedPnlToday=${realizedPnlToday.toFixed(2)} openUnrealizedPnl=${openUnrealizedPnl.toFixed(2)} closedCount=${closedCount}`
+    );
+  } finally {
+    dailyProfitLockClosing.delete(docId);
+  }
 }
 
 const INDICATOR_CACHE_TTL_MS = 60_000;
@@ -265,6 +1264,21 @@ function ensureTslTableSchema(): void {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_webhook_tsl_status ON webhook_tsl_positions(status);
+      CREATE TABLE IF NOT EXISTS daily_profit_lock (
+        doc_id TEXT PRIMARY KEY,
+        uid TEXT NOT NULL,
+        date_ist TEXT NOT NULL,
+        peak_daily_mtm REAL NOT NULL DEFAULT 0,
+        floor_daily_mtm REAL NOT NULL DEFAULT 0,
+        profit_lock_triggered INTEGER NOT NULL DEFAULT 0,
+        trading_halted_for_day INTEGER NOT NULL DEFAULT 0,
+        last_daily_mtm REAL NOT NULL DEFAULT 0,
+        realized_pnl_today REAL NOT NULL DEFAULT 0,
+        open_unrealized_pnl REAL NOT NULL DEFAULT 0,
+        exit_daily_mtm REAL,
+        triggered_at TEXT,
+        last_updated_at TEXT NOT NULL
+      );
     `);
     const migrations = [
       `ALTER TABLE webhook_tsl_positions ADD COLUMN tsl_step INTEGER NOT NULL DEFAULT 0;`,
@@ -534,6 +1548,8 @@ export function hydrateWebhookAtrTslWatcherOnBoot(): number {
 
     // Also rehydrate locked peakProfit / floorProfit from Firestore on startup so a restart never loses floors
     void rehydrateProfitFloorsFromFirestoreOnBoot();
+    // Rehydrate per-user Daily Combined MTM Profit Lock state for today's IST date
+    void rehydrateDailyProfitLocksFromFirestoreOnBoot();
   } catch (err: any) {
     console.error(`[TSL_MONITOR][HYDRATE_ERROR] reason=${err?.message || String(err)}`);
   }
@@ -1480,6 +2496,13 @@ async function tickWebhookAtrTsl(): Promise<void> {
     pruneWatcherCaches(nowMs);
     const globalCfg = adminTradingStrategyStore.getGlobalStrategy();
     const istDateStr = getIstClockParts(new Date(nowMs)).dateStr;
+    const perUserOpenMtm = new Map<
+      string,
+      {
+        rawUid: string;
+        items: Array<{ pos: TrackedWebhookAtrPosition; liveLtp: number; unrealizedInr: number }>;
+      }
+    >();
 
     for (const [tradeId, pos] of Array.from(trackedWebhookPositions.entries())) {
       if (nowMs - pos.registeredAtMs > MAX_POSITION_WATCH_AGE_MS) {
@@ -1515,6 +2538,12 @@ async function tickWebhookAtrTsl(): Promise<void> {
             : Number(((pos.entryPrice - liveLtp) * pos.quantity).toFixed(2));
         let stateChanged = Math.abs(currentProfitPoints - pos.currentProfitPoints) >= 0.05;
         pos.currentProfitPoints = currentProfitPoints;
+
+        const posRawUid = pos.subscriberEmail || pos.subscriberId || 'admin';
+        const posUidKey = normalizeDailyProfitLockUid(posRawUid);
+        const bucket = perUserOpenMtm.get(posUidKey) || { rawUid: posRawUid, items: [] };
+        bucket.items.push({ pos, liveLtp, unrealizedInr: currentProfitInr });
+        perUserOpenMtm.set(posUidKey, bucket);
 
         if (currentProfitInr > pos.peakProfit) {
           pos.peakProfit = currentProfitInr;
@@ -1576,6 +2605,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
             `[PROFIT_LOCK_EXIT] symbol=${pos.tradingsymbol} currentProfit=${currentProfitInr.toFixed(2)} floorProfit=${pos.floorProfit} peakProfit=${pos.peakProfit.toFixed(2)}`
           );
           await triggerProfitFloorExit(pos, liveLtp, currentProfitInr, istDateStr);
+          notifyDailyProfitLockAfterTradeClose(pos, istDateStr);
           continue;
         }
 
@@ -1584,6 +2614,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
           pos.side === 'BUY' ? liveLtp <= pos.currentSL : liveLtp >= pos.currentSL;
         if (isBreached && !isExitRetryCoolingDown(pos.tradeId)) {
           await triggerBreachExit(pos, liveLtp, istDateStr);
+          notifyDailyProfitLockAfterTradeClose(pos, istDateStr);
           continue;
         }
 
@@ -1591,6 +2622,7 @@ async function tickWebhookAtrTsl(): Promise<void> {
         const openMinutes = Math.max(0, (nowMs - (pos.entryTimestamp || pos.registeredAtMs)) / 60_000);
         if (openMinutes > MAX_STAGNATION_MINUTES && pos.tslStage === 0 && !isExitRetryCoolingDown(pos.tradeId)) {
           await triggerStagnationExit(pos, liveLtp, openMinutes, istDateStr);
+          notifyDailyProfitLockAfterTradeClose(pos, istDateStr);
           continue;
         }
 
@@ -1886,6 +2918,23 @@ async function tickWebhookAtrTsl(): Promise<void> {
       }
 
       await new Promise((r) => setTimeout(r, 200));
+    }
+
+    // Evaluate Combined Daily MTM Profit Lock per user on every tick
+    for (const [, userBucket] of perUserOpenMtm.entries()) {
+      const stillOpen = userBucket.items.filter((it) => trackedWebhookPositions.has(it.pos.tradeId));
+      try {
+        await evaluateDailyMtmProfitLockForUser({
+          rawUid: userBucket.rawUid,
+          userPositions: stillOpen,
+          istDateStr,
+          nowMs,
+        });
+      } catch (dplErr: any) {
+        console.error(
+          `[DAILY_PROFIT_LOCK][EVAL_ERROR] uid=${normalizeDailyProfitLockUid(userBucket.rawUid)} reason=${dplErr?.message || String(dplErr)}`
+        );
+      }
     }
   } finally {
     watcherTickInFlight = false;

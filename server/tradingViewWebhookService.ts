@@ -29,7 +29,10 @@ import {
   getIstClockParts,
 } from './globalRiskProtectionService';
 import { isEnginePausedToPaper } from './enginePerformanceService';
-import { attachWebhookAtrSlAndRegisterTsl } from './webhookAtrSlWatcher';
+import {
+  attachWebhookAtrSlAndRegisterTsl,
+  checkDailyProfitLockBlocked,
+} from './webhookAtrSlWatcher';
 
 export const TRADINGVIEW_CHART_URL =
   'https://in.tradingview.com/chart/WbRppSW0/?symbol=BSE%3ASENSEX#order';
@@ -2695,6 +2698,23 @@ export async function handleIncomingTradingViewWebhook(params: {
     });
   }
 
+  // Persistent Daily Combined MTM Profit Lock check (Firestore `daily_profit_lock/{uid}_{YYYY-MM-DD}`)
+  const adminLockUid = String(process.env.ADMIN_EMAIL || 'vrajoriya@gmail.com')
+    .trim()
+    .toLowerCase();
+  const dailyProfitLockGate = await checkDailyProfitLockBlocked(adminLockUid, istParts.dateStr);
+  if (dailyProfitLockGate.blocked) {
+    console.warn(
+      `[TV_WEBHOOK][DAILY_PROFIT_LOCK_BLOCKED] logId=${logId} docId=${dailyProfitLockGate.state.docId} msg="Blocked: Daily profit lock already triggered for today" peakDailyMtm=${dailyProfitLockGate.state.peakDailyMtm.toFixed(2)} floorDailyMtm=${dailyProfitLockGate.state.floorDailyMtm}`
+    );
+    return await finalize(200, false, {
+      status: 'BLOCKED_RULE_DAILY_PROFIT_LOCK',
+      liveExecutionEnabled: true,
+      lots: effectiveSignalLots,
+      errorReason: 'Blocked: Daily profit lock already triggered for today',
+    });
+  }
+
   if (riskMetrics.openPositionsCount >= gateState.maxOpenPositions) {
     return await finalize(200, false, {
       status: 'BLOCKED_RULE_MAX_OPEN_POSITIONS',
@@ -2838,6 +2858,29 @@ export async function handleIncomingTradingViewWebhook(params: {
         ? getPinnedProxyExpectedIp(acct.clientCode, acct.subscriberEmail)
         : null;
     try {
+      // Fail-closed per-account Daily Profit Lock check immediately before placing any entry order
+      const acctLockUid = acct.subscriberEmail || acct.subscriberId || acct.account;
+      const acctLockCheck = await checkDailyProfitLockBlocked(acctLockUid, istParts.dateStr);
+      if (acctLockCheck.blocked) {
+        console.warn(
+          `[TV_WEBHOOK][DAILY_PROFIT_LOCK_BLOCKED] logId=${logId} account=${acct.account} docId=${acctLockCheck.state.docId} msg="Blocked: Daily profit lock already triggered for today"`
+        );
+        accountResults.push({
+          account: acct.account,
+          role: acct.role,
+          clientId: acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null),
+          proxyIpUsed: pinnedIp,
+          orderStatus: 'ORDER_FAILED',
+          status: 'ORDER_FAILED',
+          orderId: null,
+          tradingsymbol: resolvedContract.tradingsymbol,
+          quantity: resolvedContract.totalUnitsDisplay,
+          errorCode: 'DAILY_PROFIT_LOCK_HALTED',
+          message: 'Blocked: Daily profit lock already triggered for today',
+        });
+        continue;
+      }
+
       // Auto-heal expired/missing ADMIN SmartAPI session once via Vault (preserves syncVerifiedAdminSession)
       if (acct.role === 'ADMIN' && !angelBrokerService.hasVerifiedLiveSession()) {
         if (!adminAutoHealAttempted) {
