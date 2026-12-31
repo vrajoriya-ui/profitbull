@@ -552,7 +552,7 @@ class SystemTradingConfigService {
       account_capital_inr: capital,
       risk_per_trade_pct: riskPct,
       max_risk_per_trade_inr: maxRiskInr,
-      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 15, base.max_trades_per_day, true),
+      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 100, base.max_trades_per_day, true),
       max_open_positions: maxConcurrentTrades,
       max_concurrent_trades: maxConcurrentTrades,
       max_consecutive_losses: clampNum(

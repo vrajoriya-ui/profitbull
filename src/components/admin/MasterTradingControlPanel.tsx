@@ -3326,7 +3326,7 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                       <input
                         type="number"
                         min={1}
-                        max={50}
+                        max={100}
                         value={draft.max_trades_per_day}
                         onChange={(e) => updateField('max_trades_per_day', Number(e.target.value))}
                         className="w-full h-9 px-2.5 rounded-lg bg-[#0B1221] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"

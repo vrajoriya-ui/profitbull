@@ -1797,7 +1797,7 @@ class PrecisionTradingEngine {
         typeof patch.auto_trading_enabled === 'boolean'
           ? patch.auto_trading_enabled
           : cur.auto_trading_enabled,
-      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 15, cur.max_trades_per_day, true),
+      max_trades_per_day: clampNum(patch.max_trades_per_day, 1, 100, cur.max_trades_per_day, true),
       max_concurrent_trades: clampMaxConcurrentTrades(
         patch.max_concurrent_trades !== undefined
           ? patch.max_concurrent_trades

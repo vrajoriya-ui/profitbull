@@ -7451,10 +7451,10 @@ async function startServer() {
       }
       const rawLimit = Number(req.body?.dailyTradeLimit);
       const rawLots = Number(req.body?.tradeQuantityLots);
-      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
         return res.status(400).json({
           success: false,
-          error: 'Daily trade limit must be a whole number between 1 and 50.',
+          error: 'Daily trade limit must be a whole number between 1 and 100.',
         });
       }
       if (!Number.isInteger(rawLots) || rawLots < 1 || rawLots > 50) {
@@ -7479,7 +7479,7 @@ async function startServer() {
         admin.email
       );
       const currentSysCfg = systemTradingConfigService.getConfig();
-      const clampedGlobalMaxTrades = Math.max(1, Math.min(15, rawLimit));
+      const clampedGlobalMaxTrades = Math.max(1, Math.min(100, rawLimit));
       await writeGlobalAdminSettingsToFirestore(
         {
           ...currentSysCfg,
@@ -7622,10 +7622,10 @@ async function startServer() {
       }
       const rawLimit = Number(req.body?.dailyTradeLimit);
       const rawLots = Number(req.body?.tradeQuantityLots);
-      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
         return res.status(400).json({
           success: false,
-          error: 'Daily trade limit must be a whole number between 1 and 50.',
+          error: 'Daily trade limit must be a whole number between 1 and 100.',
         });
       }
       if (!Number.isInteger(rawLots) || rawLots < 1 || rawLots > 50) {
@@ -7650,7 +7650,7 @@ async function startServer() {
         admin.email
       );
       const currentSysCfg = systemTradingConfigService.getConfig();
-      const clampedGlobalMaxTrades = Math.max(1, Math.min(15, rawLimit));
+      const clampedGlobalMaxTrades = Math.max(1, Math.min(100, rawLimit));
       await writeGlobalAdminSettingsToFirestore(
         {
           ...currentSysCfg,

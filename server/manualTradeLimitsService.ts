@@ -40,7 +40,7 @@ class ManualTradeLimitsService {
 
     if (!existing) {
       const foCfg = foTradingEngine.getStrategyConfig('global');
-      const initialLimit = Math.max(1, Math.min(50, Math.floor(foCfg.maxNormalTrades || 2)));
+      const initialLimit = Math.max(1, Math.min(100, Math.floor(foCfg.maxNormalTrades || 2)));
       const initialLots = Math.max(1, Math.min(50, Math.floor(foCfg.fixedLots || 1)));
       const nowIso = new Date().toISOString();
       db.prepare(
@@ -98,7 +98,7 @@ class ManualTradeLimitsService {
    */
   public syncAllEngines(actorEmail = 'SYSTEM_BOOT'): ManualTradeLimitsConfig {
     const row = this.readRow();
-    const safeLimit = Math.max(1, Math.min(50, Math.floor(row.daily_trade_limit)));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(row.daily_trade_limit)));
     // Trade lots always come strictly from Target & Respective Lots Calculation
     const safeLots = adminTradingStrategyStore.getCalculatedLots();
 
@@ -160,8 +160,8 @@ class ManualTradeLimitsService {
     // Trade quantity lots are strictly governed by Target & Respective Lots Calculation
     const targetLots = adminTradingStrategyStore.getCalculatedLots();
 
-    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
-      const err: any = new Error('Daily trade limit must be a whole number between 1 and 50.');
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+      const err: any = new Error('Daily trade limit must be a whole number between 1 and 100.');
       err.statusCode = 400;
       throw err;
     }

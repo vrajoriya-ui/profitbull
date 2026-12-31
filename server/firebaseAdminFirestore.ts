@@ -561,7 +561,7 @@ function buildGlobalAdminSettingsFirestorePayload(
     account_capital_inr: clampNum(config.account_capital_inr, 10000, 100000000, 100000, true),
     risk_per_trade_pct: clampNum(config.risk_per_trade_pct, 0.25, 5.0, 1.0),
     max_risk_per_trade_inr: clampNum(config.max_risk_per_trade_inr, 200, 100000, 1000, true),
-    max_trades_per_day: clampNum(config.max_trades_per_day, 1, 15, 3, true),
+    max_trades_per_day: clampNum(config.max_trades_per_day, 1, 100, 3, true),
     max_open_positions: clampNum(
       config.max_concurrent_trades ?? config.max_open_positions,
       1,

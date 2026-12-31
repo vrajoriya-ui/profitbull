@@ -1056,9 +1056,9 @@ export const FODailyTradingPanel: React.FC<FODailyTradingPanelProps> = ({
               <input
                 type="number"
                 min="1"
-                max="10"
+                max="100"
                 value={cfgMaxTrades}
-                onChange={(e) => setCfgMaxTrades(Math.max(1, Math.min(10, Number(e.target.value) || 2)))}
+                onChange={(e) => setCfgMaxTrades(Math.max(1, Math.min(100, Number(e.target.value) || 2)))}
                 className="w-full h-9 px-2.5 rounded-lg bg-[#060b16] border border-slate-700 font-mono text-white"
               />
             </div>

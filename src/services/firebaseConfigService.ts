@@ -432,7 +432,7 @@ export async function fetchGlobalAdminSettingsFromFirestore(): Promise<Persisted
       account_capital_inr: clampNum(data.account_capital_inr, 10000, 100000000, 100000, true),
       risk_per_trade_pct: clampNum(data.risk_per_trade_pct, 0.25, 5.0, 1.0),
       max_risk_per_trade_inr: clampNum(data.max_risk_per_trade_inr, 200, 100000, 1000, true),
-      max_trades_per_day: clampNum(data.max_trades_per_day, 1, 15, 3, true),
+      max_trades_per_day: clampNum(data.max_trades_per_day, 1, 100, 3, true),
       max_open_positions: clampNum(data.max_open_positions, 1, 10, 2, true),
       max_concurrent_trades: clampNum(data.max_open_positions, 1, 10, 2, true),
       max_consecutive_losses: clampNum(data.max_consecutive_losses, 1, 5, 2, true),
@@ -645,7 +645,7 @@ export async function saveGlobalAdminSettingsToFirestore(
     account_capital_inr: clampNum(config.account_capital_inr, 10000, 100000000, 100000, true),
     risk_per_trade_pct: clampNum(config.risk_per_trade_pct, 0.25, 5.0, 1.0),
     max_risk_per_trade_inr: clampNum(config.max_risk_per_trade_inr, 200, 100000, 1000, true),
-    max_trades_per_day: clampNum(config.max_trades_per_day, 1, 15, 3, true),
+    max_trades_per_day: clampNum(config.max_trades_per_day, 1, 100, 3, true),
     max_open_positions: clampNum(
       config.max_concurrent_trades ?? config.max_open_positions,
       1,

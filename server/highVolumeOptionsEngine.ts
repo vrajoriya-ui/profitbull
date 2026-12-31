@@ -382,7 +382,7 @@ class HighVolumeOptionsEngine {
         typeof patch.maxDailyTrades === 'number' &&
         Number.isFinite(patch.maxDailyTrades) &&
         patch.maxDailyTrades >= 1 &&
-        patch.maxDailyTrades <= 30
+        patch.maxDailyTrades <= 100
           ? Math.round(patch.maxDailyTrades)
           : cur.maxDailyTrades,
       updatedBy: String(updatedBy || 'admin').trim().slice(0, 120),

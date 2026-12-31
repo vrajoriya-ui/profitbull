@@ -1320,7 +1320,7 @@ export class AlgoTradingEngine {
     dailyTradeLimit: number;
     tradeQuantityLots: number;
   }): void {
-    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limits.dailyTradeLimit) || 2)));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limits.dailyTradeLimit) || 2)));
     const safeLots = Math.max(1, Math.min(50, Math.floor(Number(limits.tradeQuantityLots) || 1)));
     this.dailyTradeLimit = safeLimit;
     this.tradeQuantityLots = safeLots;

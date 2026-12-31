@@ -491,7 +491,7 @@ service cloud.firestore {
       return data.account_capital_inr is number && data.account_capital_inr >= 10000 && data.account_capital_inr <= 100000000 &&
         data.risk_per_trade_pct is number && data.risk_per_trade_pct >= 0.25 && data.risk_per_trade_pct <= 5.0 &&
         data.max_risk_per_trade_inr is number && data.max_risk_per_trade_inr >= 200 && data.max_risk_per_trade_inr <= 100000 &&
-        data.max_trades_per_day is number && data.max_trades_per_day >= 1 && data.max_trades_per_day <= 15 &&
+        data.max_trades_per_day is number && data.max_trades_per_day >= 1 && data.max_trades_per_day <= 100 &&
         data.max_open_positions is number && data.max_open_positions >= 1 && data.max_open_positions <= 10 &&
         data.max_consecutive_losses is number && data.max_consecutive_losses >= 1 && data.max_consecutive_losses <= 5 &&
         data.cooldown_after_2_losses_min is number && data.cooldown_after_2_losses_min >= 5 && data.cooldown_after_2_losses_min <= 240 &&

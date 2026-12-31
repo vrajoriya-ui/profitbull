@@ -935,7 +935,7 @@ class FOTradingEngine {
         : current.dailyProfitTargetInr;
 
     const maxNormalTrades =
-      typeof updates.maxNormalTrades === 'number' && updates.maxNormalTrades >= 1 && updates.maxNormalTrades <= 10
+      typeof updates.maxNormalTrades === 'number' && updates.maxNormalTrades >= 1 && updates.maxNormalTrades <= 100
         ? Math.floor(updates.maxNormalTrades)
         : current.maxNormalTrades;
 
@@ -1117,7 +1117,7 @@ class FOTradingEngine {
     tradeQuantityLots: number;
     actorEmail: string;
   }): FOStrategyConfig {
-    const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(params.dailyTradeLimit) || 2)));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(params.dailyTradeLimit) || 2)));
     const safeLots = adminTradingStrategyStore.getCalculatedLots();
     const updated = this.updateStrategyConfig(
       {
