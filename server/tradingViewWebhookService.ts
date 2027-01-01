@@ -2917,6 +2917,77 @@ export async function handleIncomingTradingViewWebhook(params: {
         });
       }
 
+      // ENTRY EXECUTION GUARDS (BUY entries only; SELL/exit/SL orders remain immediate & untouched)
+      const entryGuards = angelBrokerService.getEntryExecutionGuards();
+      const depthQuote = await angelBrokerService.fetchEntryDepthQuote(
+        resolvedContract.exchange,
+        resolvedContract.symboltoken,
+        acct.ctx
+      );
+      if (!depthQuote.ok || depthQuote.ltp <= 0) {
+        const quoteErrMsg = 'SKIPPED: Failed to fetch live option quote';
+        console.warn(
+          `${quoteErrMsg} | logId=${logId} | symbol=${resolvedContract.tradingsymbol} | token=${resolvedContract.symboltoken} | reason=${depthQuote.reason || 'invalid quote'}`
+        );
+        accountResults.push({
+          account: acct.account,
+          role: acct.role,
+          clientId: acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null),
+          proxyIpUsed: pinnedIp,
+          orderStatus: 'ORDER_FAILED',
+          status: 'ORDER_FAILED',
+          orderId: null,
+          tradingsymbol: resolvedContract.tradingsymbol,
+          quantity: resolvedContract.totalUnitsDisplay,
+          errorCode: 'ENTRY_GUARD_QUOTE_FAILED',
+          message: quoteErrMsg,
+        });
+        continue;
+      }
+
+      const liveSpread = Number((depthQuote.bestAsk - depthQuote.bestBid).toFixed(2));
+      if (entryGuards.enableSpreadGuard) {
+        const maxAllowedSpread =
+          resolvedContract.exchange === 'MCX'
+            ? entryGuards.maxSpreadMcx
+            : entryGuards.maxSpreadIndex;
+        if (liveSpread > maxAllowedSpread) {
+          const spreadErrMsg = `SKIPPED: High bid-ask spread (spread=₹${liveSpread.toFixed(2)}, max=₹${maxAllowedSpread.toFixed(2)}, bid=₹${depthQuote.bestBid.toFixed(2)}, ask=₹${depthQuote.bestAsk.toFixed(2)})`;
+          console.warn(
+            `${spreadErrMsg} | logId=${logId} | symbol=${resolvedContract.tradingsymbol} | token=${resolvedContract.symboltoken}`
+          );
+          accountResults.push({
+            account: acct.account,
+            role: acct.role,
+            clientId: acct.clientCode || (acct.role === 'ADMIN' ? 'ADMIN' : null),
+            proxyIpUsed: pinnedIp,
+            orderStatus: 'ORDER_FAILED',
+            status: 'ORDER_FAILED',
+            orderId: null,
+            tradingsymbol: resolvedContract.tradingsymbol,
+            quantity: resolvedContract.totalUnitsDisplay,
+            errorCode: 'ENTRY_GUARD_HIGH_SPREAD',
+            message: spreadErrMsg,
+          });
+          continue;
+        }
+      }
+
+      const entryOrderType: 'LIMIT' | 'MARKET' = entryGuards.useLimitEntry
+        ? 'LIMIT'
+        : resolvedContract.limitPrice > 0
+        ? 'LIMIT'
+        : 'MARKET';
+      const entryLimitPrice = entryGuards.useLimitEntry
+        ? roundToTick(depthQuote.ltp + entryGuards.limitEntryBuffer, resolvedContract.tickSize || 0.05)
+        : resolvedContract.limitPrice;
+
+      if (entryGuards.useLimitEntry) {
+        console.log(
+          `[ENTRY_GUARD] Placing LIMIT BUY | token=${resolvedContract.symboltoken} | ltp=${depthQuote.ltp.toFixed(2)} | bid=${depthQuote.bestBid.toFixed(2)} | ask=${depthQuote.bestAsk.toFixed(2)} | spread=${liveSpread.toFixed(2)} | limitPrice=${entryLimitPrice.toFixed(2)}`
+        );
+      }
+
       const ENTRY_MAX_RETRIES = 2;
       let orderRes: Awaited<ReturnType<typeof angelBrokerService.placeOrderLive>> | null = null;
       for (let attempt = 0; attempt <= ENTRY_MAX_RETRIES; attempt++) {
@@ -2932,9 +3003,10 @@ export async function handleIncomingTradingViewWebhook(params: {
               variety: 'NORMAL',
               producttype: 'INTRADAY',
               duration: 'DAY',
-              ordertype: resolvedContract.limitPrice > 0 ? 'LIMIT' : 'MARKET',
-              price: resolvedContract.limitPrice > 0 ? resolvedContract.limitPrice : undefined,
+              ordertype: entryOrderType,
+              price: entryOrderType === 'LIMIT' && entryLimitPrice > 0 ? entryLimitPrice : undefined,
               orderPurpose: 'ENTRY',
+              entryGuardApplied: true,
             },
             acct.ctx
           );
@@ -2976,13 +3048,66 @@ export async function handleIncomingTradingViewWebhook(params: {
         orderRes.proxyIpUsed || (acct.role === 'SUBSCRIBER' && !orderRes.success ? null : pinnedIp);
 
       if (orderRes.success && orderRes.orderId) {
+        let confirmedFillPrice = 0;
+        let confirmedFilledQty = 0;
+        let slippageTag = '';
+
+        // Auto-Cancel Stale Unfilled LIMIT Entry: poll up to limitCancelTimeoutSec before placing SL
+        if (entryOrderType === 'LIMIT') {
+          const fillCheck = await angelBrokerService.pollAndAutoCancelLimitEntry(
+            orderRes.orderId,
+            entryGuards.limitCancelTimeoutSec,
+            'NORMAL',
+            acct.ctx,
+            {
+              symbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+              expectedLtp: depthQuote.ltp,
+              limitPrice: entryLimitPrice,
+            }
+          );
+          if (!fillCheck.filled) {
+            const failCode = fillCheck.cancelledByTimeout
+              ? 'LIMIT_CANCELLED_TIMEOUT'
+              : 'ENTRY_ORDER_UNFILLED';
+            const failMsg = sanitizeText(
+              fillCheck.reason ||
+                `CANCELLED: Unfilled LIMIT entry timed out after ${entryGuards.limitCancelTimeoutSec}s`,
+              10000
+            );
+            accountResults.push({
+              account: acct.account,
+              role: acct.role,
+              clientId: resolvedClientId,
+              proxyIpUsed: resolvedProxyIpUsed,
+              orderStatus: 'ORDER_FAILED',
+              status: 'ORDER_FAILED',
+              orderId: orderRes.orderId,
+              tradingsymbol: orderRes.tradingsymbol || resolvedContract.tradingsymbol,
+              quantity: orderRes.quantity || resolvedContract.totalUnitsDisplay,
+              errorCode: failCode,
+              message: failMsg,
+            });
+            console.warn(
+              `[TV_WEBHOOK][ENTRY_CANCELLED] logId=${logId} symbol=${resolvedContract.tradingsymbol} orderId=${orderRes.orderId} code=${failCode} msg=${failMsg}`
+            );
+            continue;
+          }
+          confirmedFillPrice = fillCheck.averagePrice;
+          confirmedFilledQty = fillCheck.filledShares;
+          if (fillCheck.slippageInr !== null) {
+            slippageTag = ` | slippage ₹${fillCheck.slippageInr >= 0 ? '+' : ''}${fillCheck.slippageInr.toFixed(2)}`;
+          }
+        }
+
         placedOrderIds.push(orderRes.orderId);
         const fallbackEntryPrice =
-          orderRes.executionPrice && orderRes.executionPrice > 0
+          confirmedFillPrice > 0
+            ? confirmedFillPrice
+            : orderRes.executionPrice && orderRes.executionPrice > 0
             ? orderRes.executionPrice
-            : resolvedContract.limitPrice > 0
-            ? resolvedContract.limitPrice
-            : resolvedContract.ltp || 0;
+            : entryLimitPrice > 0
+            ? entryLimitPrice
+            : depthQuote.ltp || 0;
         const tvTradeId = `TVW-${orderRes.orderId}-${(resolvedClientId || acct.role).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 100);
         const slCtx = acct.ctx;
         const slParams = {
@@ -2995,7 +3120,10 @@ export async function handleIncomingTradingViewWebhook(params: {
           symboltoken: resolvedContract.symboltoken,
           underlyingSymbol: normalizedTarget.symbol,
           mappedAction,
-          quantity: orderRes.quantity || resolvedContract.orderQuantityForApi,
+          quantity:
+            confirmedFilledQty > 0
+              ? confirmedFilledQty
+              : orderRes.quantity || resolvedContract.orderQuantityForApi,
           lots: effectiveSignalLots,
           producttype: 'INTRADAY' as const,
           executionMode: 'BROKER_LIVE' as const,
@@ -3007,7 +3135,7 @@ export async function handleIncomingTradingViewWebhook(params: {
         };
 
         console.log(
-          `[TV_WEBHOOK][ENTRY_OK] logId=${logId} symbol=${slParams.tradingsymbol} orderId=${orderRes.orderId} clientId=${resolvedClientId || 'N/A'} qty=${slParams.quantity}`
+          `[TV_WEBHOOK][ENTRY_OK] logId=${logId} symbol=${slParams.tradingsymbol} orderId=${orderRes.orderId} clientId=${resolvedClientId || 'N/A'} qty=${slParams.quantity} fillPrice=${fallbackEntryPrice.toFixed(2)}${slippageTag}`
         );
 
         // Transition durable status: PROCESSING -> ENTRY_PLACED
@@ -3026,7 +3154,7 @@ export async function handleIncomingTradingViewWebhook(params: {
           false
         );
 
-        // Await initial SL placement (with 3x 1s retry) & SQLite TSL registration immediately
+        // Await initial SL placement (with 3x 1s retry) & SQLite TSL registration immediately AFTER fill confirmation
         let slOutcomeMsg = 'SL registration pending';
         try {
           const slAttachRes = await attachWebhookAtrSlAndRegisterTsl(slParams, slCtx);

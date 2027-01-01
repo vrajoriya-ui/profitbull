@@ -3586,6 +3586,114 @@ export const MasterTradingControlPanel: React.FC<MasterTradingControlPanelProps>
                     </div>
                   </div>
 
+                  {/* Entry Execution Guards (BUY Entries Only) */}
+                  <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Entry Execution Guards
+                        </h3>
+                        <p className="text-[11px] text-slate-400">
+                          Applies to BUY entries only — SELL, exit, and stop-loss orders execute immediately.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void persistConfig(draft)}
+                        className="h-8 px-3 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition-colors"
+                      >
+                        {saving ? 'Saving...' : 'Save Entry Guards'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-slate-200">Enable Spread Guard</span>
+                          <ToggleSwitch
+                            checked={draft.enableSpreadGuard ?? true}
+                            onChange={(v) => updateField('enableSpreadGuard', v)}
+                            label="Enable Spread Guard"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-slate-400">Max Spread (Index ₹)</span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0.05}
+                              max={100}
+                              value={draft.maxSpreadIndex ?? 1.5}
+                              onChange={(e) =>
+                                updateField('maxSpreadIndex', Number(e.target.value))
+                              }
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#070D19] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-slate-400">Max Spread (MCX ₹)</span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0.05}
+                              max={100}
+                              value={draft.maxSpreadMcx ?? 3.0}
+                              onChange={(e) => updateField('maxSpreadMcx', Number(e.target.value))}
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#070D19] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg bg-[#0B1221] border border-slate-800 p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-slate-200">
+                            Use Limit Order with Buffer (Entry Only)
+                          </span>
+                          <ToggleSwitch
+                            checked={draft.useLimitEntry ?? true}
+                            onChange={(v) => updateField('useLimitEntry', v)}
+                            label="Use Limit Order with Buffer"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-slate-400">Limit Buffer (₹)</span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0}
+                              max={50}
+                              value={draft.limitEntryBuffer ?? 1.0}
+                              onChange={(e) =>
+                                updateField('limitEntryBuffer', Number(e.target.value))
+                              }
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#070D19] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-slate-400">
+                              Auto-Cancel Timeout (sec)
+                            </span>
+                            <input
+                              type="number"
+                              step="1"
+                              min={1}
+                              max={60}
+                              value={draft.limitCancelTimeoutSec ?? 4}
+                              onChange={(e) =>
+                                updateField('limitCancelTimeoutSec', Number(e.target.value))
+                              }
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#070D19] border border-slate-700 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-orange-500"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Risk, Target Limits, Profit-Protection TSL & Drawdown */}
                   <div className="rounded-xl bg-[#070D19] border border-slate-800 p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">

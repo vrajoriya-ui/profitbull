@@ -2990,6 +2990,12 @@ export interface SystemTradingConfig {
   limit_chase_tick_offset: number;
   limit_chase_max_pct: number;
   limit_chase_timeout_sec: number;
+  enableSpreadGuard?: boolean;
+  maxSpreadIndex?: number;
+  maxSpreadMcx?: number;
+  useLimitEntry?: boolean;
+  limitEntryBuffer?: number;
+  limitCancelTimeoutSec?: number;
   auto_trading_enabled: boolean;
   scanner_enabled: boolean;
 

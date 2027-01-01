@@ -313,6 +313,12 @@ service cloud.firestore {
         'limit_chase_tick_offset',
         'limit_chase_max_pct',
         'limit_chase_timeout_sec',
+        'enableSpreadGuard',
+        'maxSpreadIndex',
+        'maxSpreadMcx',
+        'useLimitEntry',
+        'limitEntryBuffer',
+        'limitCancelTimeoutSec',
         'auto_trading_enabled',
         'scanner_enabled',
         'initial_sl_atr_multiplier',
@@ -391,6 +397,12 @@ service cloud.firestore {
         'limit_chase_tick_offset',
         'limit_chase_max_pct',
         'limit_chase_timeout_sec',
+        'enableSpreadGuard',
+        'maxSpreadIndex',
+        'maxSpreadMcx',
+        'useLimitEntry',
+        'limitEntryBuffer',
+        'limitCancelTimeoutSec',
         'auto_trading_enabled',
         'scanner_enabled',
         'initial_sl_atr_multiplier',
@@ -469,6 +481,12 @@ service cloud.firestore {
         data.limit_chase_tick_offset is number && data.limit_chase_tick_offset >= 1 && data.limit_chase_tick_offset <= 5 &&
         data.limit_chase_max_pct is number && data.limit_chase_max_pct >= 0.1 && data.limit_chase_max_pct <= 2.0 &&
         data.limit_chase_timeout_sec is number && data.limit_chase_timeout_sec >= 1 && data.limit_chase_timeout_sec <= 10 &&
+        (!('enableSpreadGuard' in data) || data.enableSpreadGuard is bool) &&
+        (!('maxSpreadIndex' in data) || (data.maxSpreadIndex is number && data.maxSpreadIndex >= 0.05 && data.maxSpreadIndex <= 100)) &&
+        (!('maxSpreadMcx' in data) || (data.maxSpreadMcx is number && data.maxSpreadMcx >= 0.05 && data.maxSpreadMcx <= 100)) &&
+        (!('useLimitEntry' in data) || data.useLimitEntry is bool) &&
+        (!('limitEntryBuffer' in data) || (data.limitEntryBuffer is number && data.limitEntryBuffer >= 0 && data.limitEntryBuffer <= 50)) &&
+        (!('limitCancelTimeoutSec' in data) || (data.limitCancelTimeoutSec is number && data.limitCancelTimeoutSec >= 1 && data.limitCancelTimeoutSec <= 60)) &&
         data.auto_trading_enabled is bool &&
         data.scanner_enabled is bool;
     }

@@ -544,6 +544,13 @@ function buildGlobalAdminSettingsFirestorePayload(
     limit_chase_tick_offset: clampNum(config.limit_chase_tick_offset, 1, 5, 1, true),
     limit_chase_max_pct: clampNum(config.limit_chase_max_pct, 0.1, 2.0, 0.5),
     limit_chase_timeout_sec: clampNum(config.limit_chase_timeout_sec, 1, 10, 2, true),
+    enableSpreadGuard:
+      typeof config.enableSpreadGuard === 'boolean' ? config.enableSpreadGuard : true,
+    maxSpreadIndex: clampNum(config.maxSpreadIndex, 0.05, 100, 1.5),
+    maxSpreadMcx: clampNum(config.maxSpreadMcx, 0.05, 100, 3.0),
+    useLimitEntry: typeof config.useLimitEntry === 'boolean' ? config.useLimitEntry : true,
+    limitEntryBuffer: clampNum(config.limitEntryBuffer, 0, 50, 1.0),
+    limitCancelTimeoutSec: clampNum(config.limitCancelTimeoutSec, 1, 60, 4, true),
     auto_trading_enabled: Boolean(config.auto_trading_enabled),
     scanner_enabled: Boolean(config.scanner_enabled),
     initial_sl_atr_multiplier: clampNum(config.initial_sl_atr_multiplier, 0.5, 3.5, 1.5),

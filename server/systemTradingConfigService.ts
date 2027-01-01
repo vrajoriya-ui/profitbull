@@ -105,6 +105,12 @@ export const DEFAULT_SYSTEM_TRADING_CONFIG: SystemTradingConfig = {
   limit_chase_tick_offset: 1,
   limit_chase_max_pct: 0.5,
   limit_chase_timeout_sec: 2,
+  enableSpreadGuard: true,
+  maxSpreadIndex: 1.5,
+  maxSpreadMcx: 3.0,
+  useLimitEntry: true,
+  limitEntryBuffer: 1.0,
+  limitCancelTimeoutSec: 4,
   auto_trading_enabled: true,
   scanner_enabled: true,
 
@@ -514,6 +520,18 @@ class SystemTradingConfigService {
         1,
         10,
         base.limit_chase_timeout_sec,
+        true
+      ),
+      enableSpreadGuard: sanitizeBool(patch.enableSpreadGuard, base.enableSpreadGuard ?? true),
+      maxSpreadIndex: clampNum(patch.maxSpreadIndex, 0.05, 100, base.maxSpreadIndex ?? 1.5),
+      maxSpreadMcx: clampNum(patch.maxSpreadMcx, 0.05, 100, base.maxSpreadMcx ?? 3.0),
+      useLimitEntry: sanitizeBool(patch.useLimitEntry, base.useLimitEntry ?? true),
+      limitEntryBuffer: clampNum(patch.limitEntryBuffer, 0, 50, base.limitEntryBuffer ?? 1.0),
+      limitCancelTimeoutSec: clampNum(
+        patch.limitCancelTimeoutSec,
+        1,
+        60,
+        base.limitCancelTimeoutSec ?? 4,
         true
       ),
       auto_trading_enabled: sanitizeBool(patch.auto_trading_enabled, base.auto_trading_enabled),

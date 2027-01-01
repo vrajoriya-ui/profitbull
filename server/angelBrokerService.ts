@@ -389,6 +389,7 @@ export interface AngelOrderPayload {
   source?: 'FO_ENGINE' | 'LEGACY';
   orderPurpose?: 'ENTRY' | 'TARGET_EXIT' | 'SL_EXIT' | 'PROTECTIVE_SL' | 'SQUARE_OFF' | 'MANUAL_EXIT';
   idempotencyKey?: string;
+  entryGuardApplied?: boolean;
 }
 
 export interface AngelOrderResult {
@@ -431,6 +432,66 @@ export function isBfoSensexSymbol(rawSymbol: string): boolean {
     (/^SENSEX\d/.test(s) && !s.startsWith('SENSEX50')) ||
     /^BANKEX\d/.test(s)
   );
+}
+
+export function roundToTick(price: number, tickSize = 0.05): number {
+  const safeTick = Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0.05;
+  const rounded = Math.round(price / safeTick) * safeTick;
+  return Number(Math.max(safeTick, rounded).toFixed(2));
+}
+
+export interface EntryExecutionGuardsConfig {
+  enableSpreadGuard: boolean;
+  maxSpreadIndex: number;
+  maxSpreadMcx: number;
+  useLimitEntry: boolean;
+  limitEntryBuffer: number;
+  limitCancelTimeoutSec: number;
+}
+
+export function readEntryExecutionGuardsFromSqlite(): EntryExecutionGuardsConfig {
+  const defaults: EntryExecutionGuardsConfig = {
+    enableSpreadGuard: true,
+    maxSpreadIndex: 1.5,
+    maxSpreadMcx: 3.0,
+    useLimitEntry: true,
+    limitEntryBuffer: 1.0,
+    limitCancelTimeoutSec: 4,
+  };
+  try {
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT config_json FROM system_trading_config WHERE id = 'global' LIMIT 1`)
+      .get() as { config_json?: string } | undefined;
+    if (!row?.config_json) return defaults;
+    const parsed = JSON.parse(row.config_json) as Record<string, any>;
+    const clamp = (val: unknown, min: number, max: number, fallback: number, roundInt = false) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return fallback;
+      const c = Math.min(max, Math.max(min, n));
+      return roundInt ? Math.round(c) : Number(c.toFixed(2));
+    };
+    return {
+      enableSpreadGuard:
+        typeof parsed.enableSpreadGuard === 'boolean'
+          ? parsed.enableSpreadGuard
+          : defaults.enableSpreadGuard,
+      maxSpreadIndex: clamp(parsed.maxSpreadIndex, 0.05, 100, defaults.maxSpreadIndex),
+      maxSpreadMcx: clamp(parsed.maxSpreadMcx, 0.05, 100, defaults.maxSpreadMcx),
+      useLimitEntry:
+        typeof parsed.useLimitEntry === 'boolean' ? parsed.useLimitEntry : defaults.useLimitEntry,
+      limitEntryBuffer: clamp(parsed.limitEntryBuffer, 0, 50, defaults.limitEntryBuffer),
+      limitCancelTimeoutSec: clamp(
+        parsed.limitCancelTimeoutSec,
+        1,
+        60,
+        defaults.limitCancelTimeoutSec,
+        true
+      ),
+    };
+  } catch {
+    return defaults;
+  }
 }
 
 export function roundToBfoTick(price: number, tick = 0.05): number {
@@ -6832,6 +6893,219 @@ export class AngelBrokerService {
   }
 
   /**
+   * Read Entry Execution Guards config (persisted via global_admin_settings / SQLite fallback).
+   */
+  public getEntryExecutionGuards(): EntryExecutionGuardsConfig {
+    return readEntryExecutionGuardsFromSqlite();
+  }
+
+  /**
+   * Fetch live FULL market depth quote (LTP, bestBid, bestAsk, spread) for a single option token.
+   * Returns ok: false when quote fails or returns invalid/zero values (caller must fail-closed).
+   */
+  public async fetchEntryDepthQuote(
+    exchange: 'BSE' | 'BFO' | 'NSE' | 'NFO' | 'MCX',
+    symboltoken: string,
+    ctx?: AngelBrokerSessionContext
+  ): Promise<{
+    ok: boolean;
+    ltp: number;
+    bestBid: number;
+    bestAsk: number;
+    spread: number;
+    reason?: string;
+  }> {
+    const cleanToken = String(symboltoken || '').trim();
+    if (!cleanToken) {
+      return {
+        ok: false,
+        ltp: 0,
+        bestBid: 0,
+        bestAsk: 0,
+        spread: 0,
+        reason: 'Missing option symboltoken',
+      };
+    }
+    try {
+      const quoteMap = await this.fetchFullMarketQuotes(exchange, [cleanToken], ctx);
+      const q = quoteMap.get(cleanToken);
+      if (!q) {
+        return {
+          ok: false,
+          ltp: 0,
+          bestBid: 0,
+          bestAsk: 0,
+          spread: 0,
+          reason: `No market depth returned for token=${cleanToken}`,
+        };
+      }
+      const ltp = Number(q.ltp || 0);
+      const bestBid = Number(q.bidPrice || 0);
+      const bestAsk = Number(q.askPrice || 0);
+      if (!Number.isFinite(ltp) || ltp <= 0) {
+        return {
+          ok: false,
+          ltp: 0,
+          bestBid: 0,
+          bestAsk: 0,
+          spread: 0,
+          reason: `Invalid/zero LTP for token=${cleanToken}`,
+        };
+      }
+      if (!Number.isFinite(bestBid) || bestBid <= 0 || !Number.isFinite(bestAsk) || bestAsk <= 0) {
+        return {
+          ok: false,
+          ltp: Number(ltp.toFixed(2)),
+          bestBid: Number.isFinite(bestBid) ? Math.max(0, bestBid) : 0,
+          bestAsk: Number.isFinite(bestAsk) ? Math.max(0, bestAsk) : 0,
+          spread: 0,
+          reason: `Invalid/zero bid-ask depth (bid=${bestBid}, ask=${bestAsk})`,
+        };
+      }
+      const spread = Number((bestAsk - bestBid).toFixed(2));
+      return {
+        ok: true,
+        ltp: Number(ltp.toFixed(2)),
+        bestBid: Number(bestBid.toFixed(2)),
+        bestAsk: Number(bestAsk.toFixed(2)),
+        spread,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        ltp: 0,
+        bestBid: 0,
+        bestAsk: 0,
+        spread: 0,
+        reason: err?.message || 'Live quote request threw exception',
+      };
+    }
+  }
+
+  /**
+   * Poll an open LIMIT BUY entry order for up to `timeoutSec` seconds.
+   * Cancels immediately via Angel One SmartAPI cancelOrder if still unfilled at timeout.
+   * Logs fill slippage against expected LTP.
+   */
+  public async pollAndAutoCancelLimitEntry(
+    orderId: string,
+    timeoutSec: number,
+    variety: string = 'NORMAL',
+    ctx?: AngelBrokerSessionContext,
+    meta?: { symbol?: string; expectedLtp?: number; limitPrice?: number }
+  ): Promise<{
+    filled: boolean;
+    status: AngelOrderBookStatus;
+    averagePrice: number;
+    filledShares: number;
+    cancelledByTimeout: boolean;
+    slippageInr: number | null;
+    reason?: string;
+  }> {
+    const cleanId = String(orderId || '').trim();
+    const safeTimeoutSec = Math.max(1, Math.min(60, Math.round(Number(timeoutSec) || 4)));
+    const deadlineMs = Date.now() + safeTimeoutSec * 1000;
+    const pollIntervalMs = 500;
+    const sym = meta?.symbol || cleanId;
+    const expectedLtp = Number(meta?.expectedLtp || 0);
+    const limitPrice = Number(meta?.limitPrice || 0);
+
+    let lastStatus: AngelOrderBookStatus = 'OPEN';
+    let lastFilledShares = 0;
+    let lastAvgPrice = 0;
+    let lastText = '';
+
+    while (Date.now() < deadlineMs) {
+      const book = await this.fetchOrderBook(ctx, true);
+      if (book.success) {
+        const match = book.orders.find((o) => o.orderId === cleanId);
+        if (match) {
+          lastStatus = match.status;
+          lastFilledShares = Number(match.filledShares || 0);
+          lastAvgPrice = Number(match.averagePrice || 0);
+          lastText = String(match.text || match.rawStatus || '');
+
+          if (match.status === 'COMPLETE') {
+            const avg = lastAvgPrice > 0 ? Number(lastAvgPrice.toFixed(2)) : 0;
+            const slippage =
+              expectedLtp > 0 && avg > 0 ? Number((avg - expectedLtp).toFixed(2)) : null;
+            console.log(
+              `[ENTRY_GUARD] LIMIT BUY FILLED | symbol=${sym} | orderId=${cleanId} | ltp=${expectedLtp.toFixed(2)} | limitPrice=${limitPrice.toFixed(2)} | avgPrice=${avg.toFixed(2)} | filledShares=${lastFilledShares} | slippage=${slippage !== null ? `₹${slippage >= 0 ? '+' : ''}${slippage.toFixed(2)}` : 'N/A'}`
+            );
+            return {
+              filled: true,
+              status: 'COMPLETE',
+              averagePrice: avg,
+              filledShares: lastFilledShares,
+              cancelledByTimeout: false,
+              slippageInr: slippage,
+            };
+          }
+
+          if (match.status === 'REJECTED' || match.status === 'CANCELLED') {
+            console.warn(
+              `[ENTRY_GUARD] LIMIT BUY ${match.status} | symbol=${sym} | orderId=${cleanId} | reason=${lastText || match.status}`
+            );
+            return {
+              filled: false,
+              status: match.status,
+              averagePrice: 0,
+              filledShares: 0,
+              cancelledByTimeout: false,
+              slippageInr: null,
+              reason: lastText || `Order ${match.status}`,
+            };
+          }
+        }
+      }
+
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remainingMs)));
+    }
+
+    // Timeout reached: cancel open/unfilled order immediately via Angel One SmartAPI
+    const cancelRes = await this.cancelOrderLive(cleanId, variety || 'NORMAL', ctx).catch(
+      (err: any) => ({
+        success: false,
+        orderId: cleanId,
+        message: err?.message || 'cancelOrder exception',
+      })
+    );
+
+    if (lastFilledShares > 0) {
+      const avg = lastAvgPrice > 0 ? Number(lastAvgPrice.toFixed(2)) : 0;
+      const slippage = expectedLtp > 0 && avg > 0 ? Number((avg - expectedLtp).toFixed(2)) : null;
+      console.warn(
+        `[ENTRY_GUARD] LIMIT BUY PARTIAL_TIMEOUT | symbol=${sym} | orderId=${cleanId} | filledShares=${lastFilledShares} | avgPrice=${avg.toFixed(2)} | slippage=${slippage !== null ? `₹${slippage >= 0 ? '+' : ''}${slippage.toFixed(2)}` : 'N/A'} | cancelRemaining=${cancelRes.success}`
+      );
+      return {
+        filled: true,
+        status: 'PARTIALLY FILLED',
+        averagePrice: avg,
+        filledShares: lastFilledShares,
+        cancelledByTimeout: true,
+        slippageInr: slippage,
+        reason: `Remaining unfilled qty cancelled after ${safeTimeoutSec}s timeout`,
+      };
+    }
+
+    const cancelMsg = `CANCELLED: Unfilled LIMIT entry timed out after ${safeTimeoutSec}s`;
+    console.warn(
+      `${cancelMsg} | symbol=${sym} | orderId=${cleanId} | lastStatus=${lastStatus} | cancelOk=${cancelRes.success} | detail=${cancelRes.message}`
+    );
+    return {
+      filled: false,
+      status: 'CANCELLED',
+      averagePrice: 0,
+      filledShares: 0,
+      cancelledByTimeout: true,
+      slippageInr: null,
+      reason: cancelRes.success ? cancelMsg : `${cancelMsg} (cancel error: ${cancelRes.message})`,
+    };
+  }
+
+  /**
    * Fetch 1-minute or 5-minute historical OHLCV candles from Angel One SmartAPI.
    */
   public async fetchHistoricalCandles(
@@ -7336,7 +7610,85 @@ export class AngelBrokerService {
       (contract.instrumenttype === 'OPTSTK' || cachedNfo?.instrumenttype === 'OPTSTK');
     const isBfoExchange = contract.exchange === 'BFO';
 
+    const isBuyEntryOrder =
+      order.side === 'BUY' && (!order.orderPurpose || order.orderPurpose === 'ENTRY');
+    let entryGuardAppliedLocal = Boolean(order.entryGuardApplied);
+    // Pre-order Entry Execution Guards for BUY ENTRY orders only.
+    // SELL / exit / PROTECTIVE_SL / SL_EXIT / TARGET_EXIT / SQUARE_OFF / MANUAL_EXIT stay untouched.
+    if (isBuyEntryOrder && !entryGuardAppliedLocal) {
+      const guards = this.getEntryExecutionGuards();
+      const depthQuote = await this.fetchEntryDepthQuote(
+        contract.exchange as 'BSE' | 'BFO' | 'NSE' | 'NFO' | 'MCX',
+        contract.symboltoken,
+        ctx
+      );
+      if (!depthQuote.ok || depthQuote.ltp <= 0) {
+        const quoteErrMsg = 'SKIPPED: Failed to fetch live option quote';
+        console.warn(
+          `${quoteErrMsg} | symbol=${contract.tradingsymbol} | token=${contract.symboltoken} | reason=${depthQuote.reason || 'invalid quote'}`
+        );
+        return {
+          success: false,
+          isRealBrokerOrder: false,
+          orderId: '',
+          symbol: symbolClean,
+          tradingsymbol: contract.tradingsymbol,
+          symboltoken: contract.symboltoken,
+          side: order.side,
+          quantity,
+          variety,
+          exchange: contract.exchange,
+          producttype,
+          ordertype,
+          duration,
+          executionPrice: 0,
+          timestamp,
+          errorCode: 'ENTRY_GUARD_QUOTE_FAILED',
+          reasonTag: 'API_REJECTED_OTHER',
+          message: quoteErrMsg,
+        };
+      }
+      if (guards.enableSpreadGuard) {
+        const spread = Number((depthQuote.bestAsk - depthQuote.bestBid).toFixed(2));
+        const maxAllowedSpread =
+          contract.exchange === 'MCX' ? guards.maxSpreadMcx : guards.maxSpreadIndex;
+        if (spread > maxAllowedSpread) {
+          const spreadErrMsg = `SKIPPED: High bid-ask spread (spread=₹${spread.toFixed(2)}, max=₹${maxAllowedSpread.toFixed(2)}, bid=₹${depthQuote.bestBid.toFixed(2)}, ask=₹${depthQuote.bestAsk.toFixed(2)})`;
+          console.warn(`${spreadErrMsg} | symbol=${contract.tradingsymbol} | token=${contract.symboltoken}`);
+          return {
+            success: false,
+            isRealBrokerOrder: false,
+            orderId: '',
+            symbol: symbolClean,
+            tradingsymbol: contract.tradingsymbol,
+            symboltoken: contract.symboltoken,
+            side: order.side,
+            quantity,
+            variety,
+            exchange: contract.exchange,
+            producttype,
+            ordertype,
+            duration,
+            executionPrice: 0,
+            timestamp,
+            errorCode: 'ENTRY_GUARD_HIGH_SPREAD',
+            reasonTag: 'API_REJECTED_OTHER',
+            message: spreadErrMsg,
+          };
+        }
+      }
+      if (guards.useLimitEntry) {
+        ordertype = 'LIMIT';
+        limitPrice = roundToTick(depthQuote.ltp + guards.limitEntryBuffer, contractTickSize || 0.05);
+        entryGuardAppliedLocal = true;
+        console.log(
+          `[ENTRY_GUARD] Placing LIMIT BUY | token=${contract.symboltoken} | ltp=${depthQuote.ltp.toFixed(2)} | bid=${depthQuote.bestBid.toFixed(2)} | ask=${depthQuote.bestAsk.toFixed(2)} | spread=${depthQuote.spread.toFixed(2)} | limitPrice=${limitPrice.toFixed(2)}`
+        );
+      }
+    }
+
     if (
+      !entryGuardAppliedLocal &&
       order.orderPurpose !== 'PROTECTIVE_SL' &&
       (isBfoExchange || (isStockOption && ordertype === 'MARKET') || ordertype === 'LIMIT')
     ) {
