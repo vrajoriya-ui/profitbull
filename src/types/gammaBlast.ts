@@ -284,6 +284,8 @@ export interface GammaBlastPosition {
   orderId: string;
   exitOrderId?: string | null;
   slippageInr?: number | null;
+  mfe?: number | null;
+  mae?: number | null;
   istDate: string;
   openedAt: string;
   closedAt: string | null;

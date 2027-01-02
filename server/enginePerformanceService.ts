@@ -26,7 +26,8 @@ export type EngineKey =
   | 'high_vol_options_trail_sl'
   | 'nifty50_sector_options'
   | 'algo_engine'
-  | 'tradingview_jay_ganesh_v3';
+  | 'tradingview_jay_ganesh_v3'
+  | 'gamma_blast_engine';
 
 export interface EnginePerformanceRow {
   engineKey: EngineKey;
@@ -116,6 +117,11 @@ const ENGINE_DESCRIPTORS: EngineDescriptor[] = [
     key: 'tradingview_jay_ganesh_v3',
     displayName: 'TradingView Jay-Ganesh V3 Webhook',
     segment: 'BFO / NFO / MCX',
+  },
+  {
+    key: 'gamma_blast_engine',
+    displayName: 'Gamma Blast Engine',
+    segment: 'NFO / BFO',
   },
 ];
 
@@ -263,6 +269,42 @@ function loadClosedTradesForEngine(engineKey: EngineKey): RawClosedTrade[] {
          LIMIT 200`
       );
       return fromSensex;
+    }
+    case 'gamma_blast_engine': {
+      const fromTable = safeQueryClosedTrades(
+        `SELECT realized_pnl AS pnl, COALESCE(exit_time, entry_time, closed_at) AS ts
+         FROM Gamma_Blast_Closed_Trades
+         WHERE engine_id = 'gamma_blast_engine'
+         ORDER BY COALESCE(closed_at, exit_time, entry_time) DESC
+         LIMIT 500`
+      );
+      if (fromTable.length > 0) return fromTable;
+      // Fallback read from gamma_blast_state mirror if closed positions exist before dedicated table writes
+      try {
+        const db = getDb();
+        const row = db
+          .prepare(`SELECT value FROM gamma_blast_state WHERE key = 'positions' LIMIT 1`)
+          .get() as { value?: string } | undefined;
+        if (!row?.value) return [];
+        const parsed = JSON.parse(row.value) as Array<Record<string, any>>;
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .filter(
+            (p) =>
+              p &&
+              String(p.strategyTag || '').toUpperCase() === 'GAMMA_BLAST' &&
+              String(p.status || '').toUpperCase() === 'CLOSED'
+          )
+          .map((p) => ({
+            pnl: Number(p.pnl ?? 0),
+            tsMs: toTimestampMs(p.closedAt || p.updatedAt || p.openedAt),
+            tsLabel: String(p.closedAt || p.updatedAt || p.openedAt || '') || null,
+          }))
+          .filter((r) => Number.isFinite(r.pnl))
+          .sort((a, b) => b.tsMs - a.tsMs);
+      } catch {
+        return [];
+      }
     }
     default:
       return [];

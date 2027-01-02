@@ -4253,9 +4253,12 @@ async function startServer() {
         isManualRun = true;
       }
 
+      const rawWindowMode = String(req.body?.windowMode || '').toUpperCase().trim();
+      const windowMode = rawWindowMode === 'MON_FRI' ? 'MON_FRI' : 'ROLLING_7D';
       const proposal = await runWeeklyLossAnalysis({
         manualRun: isManualRun,
         triggeredBy,
+        windowMode,
       });
       res.setHeader('Cache-Control', 'no-store');
       return res.json({
@@ -7187,6 +7190,7 @@ async function startServer() {
     'nifty50_sector_options',
     'algo_engine',
     'tradingview_jay_ganesh_v3',
+    'gamma_blast_engine',
   ]);
   app.post('/api/admin/engines/:engineKey/mode', requireAdmin, (req, res) => {
     try {

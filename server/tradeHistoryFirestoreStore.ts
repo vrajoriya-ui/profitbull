@@ -59,6 +59,14 @@ export interface NormalizedTradeHistoryDoc {
   closedAtMs: number;
   dateIST: string;
   sourceCollection?: string;
+  engine_id?: string | null;
+  segment?: string | null;
+  entry_time?: string | null;
+  exit_time?: string | null;
+  is_expiry_day?: boolean | null;
+  realized_pnl?: number | null;
+  mfe?: number | null;
+  mae?: number | null;
 }
 
 export interface ClosedTradeWriteInput {
@@ -71,6 +79,8 @@ export interface ClosedTradeWriteInput {
   symbol?: string | null;
   exchange?: string | null;
   engine?: string | null;
+  engine_id?: string | null;
+  segment?: string | null;
   strategy?: string | null;
   side?: string | null;
   quantity?: number | null;
@@ -78,6 +88,7 @@ export interface ClosedTradeWriteInput {
   entryPrice?: number | null;
   exitPrice?: number | null;
   realizedPnl?: number | null;
+  realized_pnl?: number | null;
   exitReason?: string | null;
   exitOrderId?: string | null;
   entryOrderId?: string | null;
@@ -85,6 +96,11 @@ export interface ClosedTradeWriteInput {
   originalStatus?: string | null;
   openedAt?: unknown;
   closedAt?: unknown;
+  entry_time?: string | null;
+  exit_time?: string | null;
+  is_expiry_day?: boolean | null;
+  mfe?: number | null;
+  mae?: number | null;
 }
 
 export function sanitizeTradeHistoryDocId(tradeId: string): string {
@@ -253,6 +269,21 @@ export function computeRealizedPnl(params: {
   return 0;
 }
 
+export function isTradeDateExpiryDay(tradeDateIst: string, expiryIsoOrRaw?: string | null): boolean {
+  const tradeDate = String(tradeDateIst || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return false;
+  const raw = String(expiryIsoOrRaw || '').trim();
+  if (!raw) return false;
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
+    return raw.slice(0, 10) === tradeDate;
+  }
+  const ms = parseTimestampMs(raw);
+  if (ms > 0) {
+    return toDateIst(ms) === tradeDate;
+  }
+  return false;
+}
+
 export function normalizeClosedTradeInput(input: ClosedTradeWriteInput): NormalizedTradeHistoryDoc {
   const tradeId = String(input.tradeId || '').trim();
   const side: 'BUY' | 'SELL' = String(input.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
@@ -265,7 +296,7 @@ export function normalizeClosedTradeInput(input: ClosedTradeWriteInput): Normali
     quantity,
     entryPrice,
     exitPrice,
-    explicitPnl: input.realizedPnl,
+    explicitPnl: input.realizedPnl ?? input.realized_pnl,
   });
 
   const nowMs = Date.now();
@@ -286,7 +317,7 @@ export function normalizeClosedTradeInput(input: ClosedTradeWriteInput): Normali
       : symbol.includes('SENSEX') || symbol.includes('BANKEX')
       ? 'BFO'
       : 'NFO');
-  const engine = String(input.engine || input.strategy || 'ALGO_ENGINE').trim() || 'ALGO_ENGINE';
+  const engine = String(input.engine || input.engine_id || input.strategy || 'ALGO_ENGINE').trim() || 'ALGO_ENGINE';
   const strategy = String(input.strategy || engine).trim() || engine;
   const originalStatus = String(input.originalStatus || 'CLOSED').trim().toUpperCase() || 'CLOSED';
   const exitReasonDetail = input.exitReason ? String(input.exitReason).trim() : null;
@@ -295,6 +326,10 @@ export function normalizeClosedTradeInput(input: ClosedTradeWriteInput): Normali
     String(input.executionMode || 'BROKER_LIVE').toUpperCase() === 'PAPER_TRADING'
       ? 'PAPER_TRADING'
       : 'BROKER_LIVE';
+  const mfeRaw = toFiniteNumber(input.mfe);
+  const maeRaw = toFiniteNumber(input.mae);
+  const mfe = mfeRaw !== null ? Number(mfeRaw.toFixed(2)) : null;
+  const mae = maeRaw !== null ? Number(maeRaw.toFixed(2)) : null;
 
   return {
     tradeId,
@@ -327,6 +362,14 @@ export function normalizeClosedTradeInput(input: ClosedTradeWriteInput): Normali
     closedAt,
     closedAtMs,
     dateIST,
+    engine_id: input.engine_id ? String(input.engine_id).trim() : engine,
+    segment: input.segment ? String(input.segment).trim().toUpperCase() : exchange,
+    entry_time: input.entry_time ? String(input.entry_time).trim() : openedAt,
+    exit_time: input.exit_time ? String(input.exit_time).trim() : closedAt,
+    is_expiry_day: typeof input.is_expiry_day === 'boolean' ? input.is_expiry_day : null,
+    realized_pnl: realizedPnl,
+    mfe,
+    mae,
   };
 }
 

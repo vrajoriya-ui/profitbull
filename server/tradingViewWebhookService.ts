@@ -2735,6 +2735,23 @@ export async function handleIncomingTradingViewWebhook(params: {
   }
 
   // PART B.5: Respect Admin / Auto-Pause weak-engine PAPER mode
+  const explicitTargetEngine = String(
+    (payload as any)?.engine_id || (payload as any)?.engine || (payload as any)?.strategy || ''
+  )
+    .toUpperCase()
+    .trim();
+  const isGammaWebhookTarget =
+    explicitTargetEngine === 'GAMMA_BLAST_ENGINE' || explicitTargetEngine.includes('GAMMA_BLAST');
+  if (isGammaWebhookTarget && isEnginePausedToPaper('gamma_blast_engine')) {
+    return await finalize(200, false, {
+      status: 'BLOCKED_RULE_PAPER_MODE',
+      executionMode: 'PAPER',
+      liveExecutionEnabled: true,
+      lots: effectiveSignalLots,
+      errorReason:
+        'Gamma Blast Engine is currently in PAPER mode (auto-paused or manually paused in Engine Performance panel).',
+    });
+  }
   if (isEnginePausedToPaper('tradingview_jay_ganesh_v3')) {
     return await finalize(200, false, {
       status: 'BLOCKED_RULE_PAPER_MODE',

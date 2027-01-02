@@ -111,6 +111,9 @@ export interface WeeklyRuleProposal {
     losses: number;
     winRate: number;
     netPnL: number;
+    grossProfit?: number;
+    grossLoss?: number;
+    profitFactor?: number;
   }>;
   breakdownBySymbol: Array<{
     symbol: string;
@@ -204,6 +207,7 @@ const ENGINE_DISPLAY_NAMES: Record<EngineKey, string> = {
   nifty50_sector_options: 'Nifty 50 Sector Options',
   algo_engine: 'Core Algo Breakout Engine',
   tradingview_jay_ganesh_v3: 'TradingView Jay-Ganesh V3 Webhook',
+  gamma_blast_engine: 'Gamma Blast Engine',
 };
 
 let tablesInitialized = false;
@@ -255,6 +259,9 @@ function shiftIstDateDaysLocal(baseDateStr: string, daysDelta: number): string {
 function mapEngineStringToEngineKey(rawEngine: string, symbol: string): EngineKey {
   const e = String(rawEngine || '').toUpperCase().trim();
   const s = String(symbol || '').toUpperCase().trim();
+  if (e.includes('GAMMA_BLAST') || e.includes('GAMMA BLAST')) {
+    return 'gamma_blast_engine';
+  }
   if (e.includes('WEBHOOK') || e.includes('JAY_GANESH') || e.includes('TVW')) {
     return 'tradingview_jay_ganesh_v3';
   }
@@ -617,6 +624,38 @@ async function loadClosedTradesLast7Days(
     // Table may not exist yet
   }
 
+  // 6. Gamma_Blast_Closed_Trades (Isolated Gamma Blast Engine)
+  try {
+    const gbRows = db
+      .prepare(
+        `SELECT id, segment, symbol, entry_time, exit_time, closed_at, realized_pnl, exit_reason
+         FROM Gamma_Blast_Closed_Trades
+         ORDER BY closed_at DESC
+         LIMIT 500`
+      )
+      .all() as Array<Record<string, any>>;
+    for (const r of gbRows) {
+      const exitTsMs = toMs(r.closed_at) || toMs(r.exit_time);
+      const ex = String(r.segment || 'NFO').toUpperCase();
+      pushTrade({
+        id: String(r.id || `gb-${exitTsMs}`),
+        engineKey: 'gamma_blast_engine',
+        engineName: ENGINE_DISPLAY_NAMES.gamma_blast_engine,
+        symbol: normalizeSymbolLabel(String(r.symbol || ''), ex),
+        exchange: ex,
+        pnl: Number(r.realized_pnl ?? 0),
+        entryTimeRaw: String(r.entry_time || ''),
+        exitTimeRaw: String(r.exit_time || r.closed_at || ''),
+        exitTsMs,
+        entryWindow: classifyIstEntryWindow(String(r.entry_time || ''), exitTsMs, ex),
+        exitReason: normalizeExitReason(String(r.exit_reason || ''), 'CLOSED', Number(r.realized_pnl ?? 0)),
+        signalMeta: 'GAMMA_BLAST',
+      });
+    }
+  } catch {
+    // Table may not exist yet
+  }
+
   return {
     trades: results,
     rawFirestoreCount: fsRes.rawCount,
@@ -851,10 +890,19 @@ function makeChangeId(prefix: string): string {
 export async function runWeeklyLossAnalysis(options?: {
   manualRun?: boolean;
   triggeredBy?: string;
+  windowMode?: 'ROLLING_7D' | 'MON_FRI';
 }): Promise<WeeklyRuleProposal> {
   const now = new Date();
-  const weekEnd = toDateIst(now.getTime());
-  const weekStart = shiftIstDateDaysLocal(weekEnd, -7);
+  const todayIst = toDateIst(now.getTime());
+  let weekEnd = todayIst;
+  let weekStart = shiftIstDateDaysLocal(weekEnd, -7);
+  if (options?.windowMode === 'MON_FRI') {
+    const [y, m, d] = todayIst.split('-').map(Number);
+    const utcDay = new Date(Date.UTC(y, (m || 1) - 1, d || 1)).getUTCDay(); // 0=Sun..6=Sat
+    const daysSinceMonday = utcDay === 0 ? 6 : utcDay - 1;
+    weekStart = shiftIstDateDaysLocal(todayIst, -daysSinceMonday);
+    weekEnd = shiftIstDateDaysLocal(weekStart, 4); // Mon -> Fri
+  }
   // Inclusive full IST calendar days: weekStart 00:00:00.000 IST -> weekEnd 23:59:59.999 IST
   const windowStartMs = getIstDayBoundsMs(weekStart).startMs;
   const windowEndMs = getIstDayBoundsMs(weekEnd).endMs;
@@ -882,7 +930,15 @@ export async function runWeeklyLossAnalysis(options?: {
   // Groupings
   const byEngineMap = new Map<
     EngineKey,
-    { engineName: string; trades: number; wins: number; losses: number; netPnL: number }
+    {
+      engineName: string;
+      trades: number;
+      wins: number;
+      losses: number;
+      netPnL: number;
+      grossProfit: number;
+      grossLoss: number;
+    }
   >();
   const bySymbolMap = new Map<string, { trades: number; losses: number; netPnL: number }>();
   const byWindowMap = new Map<string, { trades: number; losses: number; netPnL: number }>();
@@ -895,10 +951,17 @@ export async function runWeeklyLossAnalysis(options?: {
       wins: 0,
       losses: 0,
       netPnL: 0,
+      grossProfit: 0,
+      grossLoss: 0,
     };
     e.trades += 1;
-    if (t.pnl > 0) e.wins += 1;
-    else e.losses += 1;
+    if (t.pnl > 0) {
+      e.wins += 1;
+      e.grossProfit = Number((e.grossProfit + t.pnl).toFixed(2));
+    } else {
+      e.losses += 1;
+      e.grossLoss = Number((e.grossLoss + t.pnl).toFixed(2));
+    }
     e.netPnL = Number((e.netPnL + t.pnl).toFixed(2));
     byEngineMap.set(t.engineKey, e);
 
@@ -923,15 +986,23 @@ export async function runWeeklyLossAnalysis(options?: {
   }
 
   const breakdownByEngine = Array.from(byEngineMap.entries())
-    .map(([engineKey, v]) => ({
-      engineKey,
-      engineName: v.engineName,
-      trades: v.trades,
-      wins: v.wins,
-      losses: v.losses,
-      winRate: v.trades > 0 ? Number(((v.wins / v.trades) * 100).toFixed(1)) : 0,
-      netPnL: v.netPnL,
-    }))
+    .map(([engineKey, v]) => {
+      const grossLossAbs = Math.abs(v.grossLoss);
+      const profitFactor =
+        grossLossAbs > 0 ? Number((v.grossProfit / grossLossAbs).toFixed(2)) : v.grossProfit > 0 ? 9.99 : 0;
+      return {
+        engineKey,
+        engineName: v.engineName,
+        trades: v.trades,
+        wins: v.wins,
+        losses: v.losses,
+        winRate: v.trades > 0 ? Number(((v.wins / v.trades) * 100).toFixed(1)) : 0,
+        netPnL: v.netPnL,
+        grossProfit: v.grossProfit,
+        grossLoss: v.grossLoss,
+        profitFactor,
+      };
+    })
     .sort((a, b) => a.netPnL - b.netPnL);
 
   const breakdownBySymbol = Array.from(bySymbolMap.entries())

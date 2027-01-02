@@ -1,6 +1,12 @@
 import { getAdminFirestore } from './firebaseAdminFirestore.ts';
 import { getDb } from './db.ts';
 import { angelBrokerService, roundToTick } from './angelBrokerService.ts';
+import { isEnginePausedToPaper, notifyEngineTradeClosed } from './enginePerformanceService.ts';
+import {
+  isTradeDateExpiryDay,
+  toIstClockString,
+  writeClosedTradeToFirestore,
+} from './tradeHistoryFirestoreStore.ts';
 import {
   DEFAULT_GAMMA_BLAST_CONFIG,
   DEFAULT_GAMMA_BLAST_SYMBOLS,
@@ -326,6 +332,22 @@ class GammaBlastEngine {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL,
           updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS Gamma_Blast_Closed_Trades (
+          id TEXT PRIMARY KEY,
+          engine_id TEXT NOT NULL,
+          segment TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          entry_time TEXT NOT NULL,
+          exit_time TEXT NOT NULL,
+          closed_at TEXT NOT NULL,
+          is_expiry_day INTEGER NOT NULL DEFAULT 0,
+          realized_pnl REAL NOT NULL,
+          mfe REAL,
+          mae REAL,
+          exit_reason TEXT,
+          order_id TEXT
         );
       `);
     } catch {
@@ -790,6 +812,76 @@ class GammaBlastEngine {
     pos.exitOrderId = exitRes.orderId || null;
     pos.closedAt = new Date().toISOString();
 
+    const openedMs = Date.parse(pos.openedAt) || Date.now();
+    const closedMs = Date.parse(pos.closedAt) || Date.now();
+    const entryTimeIst = `${pos.istDate} ${toIstClockString(openedMs)}`;
+    const exitTimeIst = `${getIstParts(closedMs).date} ${toIstClockString(closedMs)}`;
+    const isExpiryDay = pos.dte === 0 || isTradeDateExpiryDay(pos.istDate, pos.expiryRaw);
+    const mfeVal = typeof pos.mfe === 'number' && Number.isFinite(pos.mfe) ? Number(pos.mfe.toFixed(2)) : null;
+    const maeVal = typeof pos.mae === 'number' && Number.isFinite(pos.mae) ? Number(pos.mae.toFixed(2)) : null;
+
+    // 1. Persist closed trade row into SQLite for Engine Performance & Weekly Analysis sync
+    try {
+      this.ensureSqliteTables();
+      const db = getDb();
+      db.prepare(
+        `INSERT OR REPLACE INTO Gamma_Blast_Closed_Trades
+         (id, engine_id, segment, symbol, entry_time, exit_time, closed_at, is_expiry_day, realized_pnl, mfe, mae, exit_reason, order_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        pos.id,
+        'gamma_blast_engine',
+        pos.exchange,
+        pos.tradingsymbol,
+        entryTimeIst,
+        exitTimeIst,
+        pos.closedAt,
+        isExpiryDay ? 1 : 0,
+        realizedPnl,
+        mfeVal,
+        maeVal,
+        reason,
+        pos.exitOrderId || pos.orderId || null
+      );
+    } catch (err: any) {
+      this.lastError = `SQLite closed trade save failed: ${err?.message || err}`;
+    }
+
+    // 2. Persist closed trade into canonical Firestore `trade_history` collection
+    void writeClosedTradeToFirestore({
+      tradeId: pos.id,
+      subscriberId: 'ADMIN',
+      symbol: pos.tradingsymbol,
+      exchange: pos.exchange,
+      segment: pos.exchange,
+      engine: 'gamma_blast_engine',
+      engine_id: 'gamma_blast_engine',
+      strategy: 'GAMMA_BLAST',
+      side: 'BUY',
+      quantity: pos.quantity,
+      lots: pos.lots,
+      entryPrice: pos.entryPrice,
+      exitPrice,
+      realizedPnl,
+      realized_pnl: realizedPnl,
+      exitReason: reason,
+      exitOrderId: pos.exitOrderId,
+      entryOrderId: pos.orderId,
+      executionMode: 'BROKER_LIVE',
+      originalStatus: 'CLOSED',
+      openedAt: pos.openedAt,
+      closedAt: pos.closedAt,
+      entry_time: entryTimeIst,
+      exit_time: exitTimeIst,
+      is_expiry_day: isExpiryDay,
+      mfe: mfeVal,
+      mae: maeVal,
+    });
+
+    // 3. Notify auto-correction / weak-engine pause & cooldown tracker
+    const isStopLoss = reason.toUpperCase().includes('SL');
+    notifyEngineTradeClosed('gamma_blast_engine', realizedPnl, isStopLoss);
+
     this.appendLog(
       `EXITED ${pos.tradingsymbol} @ ₹${exitPrice.toFixed(2)} | P&L ₹${realizedPnl >= 0 ? '+' : ''}${realizedPnl.toFixed(2)} | reason=${reason}`
     );
@@ -840,6 +932,8 @@ class GammaBlastEngine {
       pos.pnlPercent = pnlPercent;
       if (pnl > pos.peakProfit) pos.peakProfit = pnl;
       if (pnlPercent > pos.peakProfitPercent) pos.peakProfitPercent = pnlPercent;
+      pos.mfe = pos.mfe === undefined || pos.mfe === null ? pnl : Math.max(pos.mfe, pnl);
+      pos.mae = pos.mae === undefined || pos.mae === null ? pnl : Math.min(pos.mae, pnl);
 
       let slRatcheted = false;
       const prevSl = pos.currentSl;
@@ -1040,6 +1134,11 @@ class GammaBlastEngine {
       this.config.statusMessage = `HALTED — Daily attempts reached (${this.config.dailyAttemptsUsed}/${this.config.maxDailyAttempts}).`;
       return;
     }
+    if (isEnginePausedToPaper('gamma_blast_engine')) {
+      this.config.statusMessage =
+        'HALTED — Gamma Blast Engine is paused to PAPER mode (Engine Performance / Auto-Pause guard).';
+      return;
+    }
 
     const optType: 'CE' | 'PE' = snap.breakoutState === 'BULLISH_CE' ? 'CE' : 'PE';
     const contract = angelBrokerService.findNearestIndexOptionContract(
@@ -1160,6 +1259,8 @@ class GammaBlastEngine {
         orderId: orderRes.orderId,
         exitOrderId: null,
         slippageInr: fillRes.slippageInr,
+        mfe: 0,
+        mae: 0,
         istDate: getIstParts().date,
         openedAt: new Date().toISOString(),
         closedAt: null,
