@@ -18,6 +18,11 @@ import {
 import { PB_ICON_STROKE } from '../ui/PremiumIcon';
 import {
   DEFAULT_GAMMA_BLAST_CONFIG,
+  DEFAULT_GAMMA_BLAST_SYMBOLS,
+  GAMMA_BLAST_ALL_INDICES,
+  GAMMA_BLAST_BSE_INDICES,
+  GAMMA_BLAST_INDEX_META,
+  GAMMA_BLAST_NSE_INDICES,
   type GammaBlastCandle,
   type GammaBlastConfig,
   type GammaBlastIndexSymbol,
@@ -37,8 +42,6 @@ interface GammaBlastTabProps {
   onSavedToast?: (text: string) => void;
   onConfirm?: (dialog: ConfirmDialogState) => void;
 }
-
-const INDEX_LIST: GammaBlastIndexSymbol[] = ['NIFTY', 'BANKNIFTY', 'SENSEX'];
 
 const SqueezeCandleChart: React.FC<{
   candles: GammaBlastCandle[];
@@ -185,7 +188,7 @@ export const GammaBlastTab: React.FC<GammaBlastTabProps> = ({
 }) => {
   const [config, setConfig] = useState<GammaBlastConfig>({
     ...DEFAULT_GAMMA_BLAST_CONFIG,
-    symbols: { ...DEFAULT_GAMMA_BLAST_CONFIG.symbols },
+    symbols: { ...DEFAULT_GAMMA_BLAST_SYMBOLS },
     liveLogs: [],
   });
   const [statusData, setStatusData] = useState<GammaBlastStatusResponse | null>(null);
@@ -240,12 +243,12 @@ export const GammaBlastTab: React.FC<GammaBlastTabProps> = ({
     return () => window.clearInterval(id);
   }, [fetchStatus]);
 
-  // Automatically pick prioritized near-expiry index on first load
+  // Automatically follow prioritized nearest-expiry index when Auto-Select is enabled
   useEffect(() => {
-    if (statusData?.selectedScanIndex) {
-      setViewIndex((prev) => prev || statusData.selectedScanIndex);
+    if (statusData?.selectedScanIndex && config.autoSelectNearestExpiry) {
+      setViewIndex(statusData.selectedScanIndex);
     }
-  }, [statusData?.selectedScanIndex]);
+  }, [statusData?.selectedScanIndex, config.autoSelectNearestExpiry]);
 
   const activePosition = useMemo<GammaBlastPosition | null>(() => {
     const fromBackend = statusData?.positions?.find(
@@ -585,52 +588,100 @@ export const GammaBlastTab: React.FC<GammaBlastTabProps> = ({
             </div>
           </div>
 
-          {/* Near-Expiry Index Selector */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
+          {/* Near-Expiry Index Selector (All 8 NSE/BSE Indices) */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-slate-300">
                 Near-Expiry Index Selector
               </span>
-              <span className="text-[10px] text-slate-500">Auto-prioritizes lowest DTE</span>
+              <button
+                type="button"
+                onClick={() =>
+                  updateField('autoSelectNearestExpiry', !config.autoSelectNearestExpiry)
+                }
+                aria-pressed={config.autoSelectNearestExpiry}
+                className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold cursor-pointer transition-colors ${
+                  config.autoSelectNearestExpiry
+                    ? 'bg-[#10B981]/15 border-[#10B981]/45 text-[#10B981]'
+                    : 'bg-[#0B0F19] border-[#1E293B] text-slate-400'
+                }`}
+              >
+                Auto-Select: {config.autoSelectNearestExpiry ? 'ON' : 'OFF'}
+              </button>
             </div>
-            <div className="space-y-1.5">
-              {INDEX_LIST.map((sym) => {
-                const checked = Boolean(config.symbols[sym]);
-                const exp = statusData?.expiryMap?.[sym];
-                const isToday = Boolean(exp?.isTodayExpiry);
-                return (
-                  <label
-                    key={sym}
-                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
-                      checked
-                        ? 'bg-[#10B981]/10 border-[#10B981]/40 text-white'
-                        : 'bg-[#0B0F19] border-[#1E293B] text-slate-400'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 text-xs font-semibold">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) =>
-                          updateField('symbols', { ...config.symbols, [sym]: e.target.checked })
-                        }
-                        className="accent-[#10B981] w-3.5 h-3.5 cursor-pointer"
-                      />
-                      {sym}
-                    </span>
-                    <span
-                      className={`text-[10px] font-mono px-2 py-0.5 rounded ${
-                        isToday
-                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
-                          : 'bg-[#070D19] text-slate-300 border border-[#1E293B]'
-                      }`}
-                    >
-                      {exp?.badgeText || 'Loading...'}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
+
+            {(
+              [
+                { label: 'NSE (NFO)', list: GAMMA_BLAST_NSE_INDICES },
+                { label: 'BSE (BFO)', list: GAMMA_BLAST_BSE_INDICES },
+              ] as const
+            ).map((group) => (
+              <div key={group.label} className="space-y-1.5">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[10px] font-mono font-bold tracking-wider text-slate-400 uppercase">
+                    {group.label}
+                  </span>
+                  <span className="text-[9px] font-mono text-slate-500">
+                    {group.label.startsWith('NSE') ? 'Tue Expiry' : 'Thu Expiry'}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {group.list.map((sym) => {
+                    const meta = GAMMA_BLAST_INDEX_META[sym];
+                    const checked = Boolean(config.symbols[sym]);
+                    const exp = statusData?.expiryMap?.[sym];
+                    const isToday = Boolean(exp?.isTodayExpiry);
+                    const isTarget =
+                      Boolean(statusData?.tiedTargetIndices?.includes(sym)) && checked;
+                    return (
+                      <label
+                        key={sym}
+                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border cursor-pointer transition-colors ${
+                          isTarget
+                            ? 'bg-amber-500/10 border-amber-500/50 text-white'
+                            : checked
+                            ? 'bg-[#10B981]/10 border-[#10B981]/40 text-white'
+                            : 'bg-[#0B0F19] border-[#1E293B] text-slate-400'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              updateField('symbols', {
+                                ...config.symbols,
+                                [sym]: e.target.checked,
+                              })
+                            }
+                            className="accent-[#10B981] w-3.5 h-3.5 cursor-pointer shrink-0"
+                          />
+                          <span className="min-w-0">
+                            <span className="text-xs font-semibold block leading-tight truncate">
+                              {meta.label}
+                            </span>
+                            <span className="text-[9px] font-mono text-slate-500 block leading-tight">
+                              {meta.scheduleLabel}
+                            </span>
+                          </span>
+                        </span>
+                        <span
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap ${
+                            isToday
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
+                              : isTarget
+                              ? 'bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/40 font-semibold'
+                              : 'bg-[#070D19] text-slate-300 border border-[#1E293B]'
+                          }`}
+                        >
+                          {exp?.badgeText || 'Loading...'}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
           </div>
 
           {/* Dedicated Gamma Engine Lot Selection */}
@@ -742,26 +793,65 @@ export const GammaBlastTab: React.FC<GammaBlastTabProps> = ({
 
         {/* MIDDLE COLUMN: Live Squeeze Scan */}
         <div className="xl:col-span-4 rounded-2xl bg-[#131A26] border border-[#1E293B] p-4 space-y-4">
-          <div className="flex items-center justify-between border-b border-[#1E293B] pb-2.5">
-            <div className="flex items-center gap-2">
-              <Activity size={16} strokeWidth={PB_ICON_STROKE} className="text-amber-400" />
-              <h3 className="text-sm font-semibold text-white">Live Squeeze Scan</h3>
+          <div className="space-y-2.5 border-b border-[#1E293B] pb-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity size={16} strokeWidth={PB_ICON_STROKE} className="text-amber-400" />
+                <h3 className="text-sm font-semibold text-white">Live Squeeze Scan</h3>
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">
+                {config.autoSelectNearestExpiry ? 'AUTO NEAREST' : 'MANUAL'}
+              </span>
             </div>
-            <div className="flex items-center gap-1">
-              {INDEX_LIST.map((sym) => (
-                <button
-                  key={sym}
-                  type="button"
-                  onClick={() => setViewIndex(sym)}
-                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
-                    viewIndex === sym
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      : 'bg-[#0B0F19] text-slate-400 border border-[#1E293B] hover:text-white'
-                  }`}
-                >
-                  {sym === 'BANKNIFTY' ? 'BNF' : sym}
-                </button>
-              ))}
+
+            {/* Highlighted Nearest-Expiry Target Banner */}
+            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/40 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] font-mono uppercase tracking-wide text-amber-300/90">
+                  Active Target Expiry
+                </p>
+                <p className="text-xs font-bold text-white font-mono truncate">
+                  {GAMMA_BLAST_INDEX_META[statusData?.selectedScanIndex || 'NIFTY']?.label ||
+                    config.activeTargetIndex ||
+                    'NIFTY'}
+                  {statusData?.activeTargetExpiry || config.activeTargetExpiry
+                    ? ` • ${statusData?.activeTargetExpiry || config.activeTargetExpiry}`
+                    : ''}
+                </p>
+                {statusData?.tiedTargetIndices && statusData.tiedTargetIndices.length > 1 && (
+                  <p className="text-[10px] font-mono text-amber-200/80 mt-0.5 truncate">
+                    Scanning tied expiry: {statusData.tiedTargetIndices.map((s) => GAMMA_BLAST_INDEX_META[s].shortLabel).join(' > ')}
+                  </p>
+                )}
+              </div>
+              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/40 shrink-0">
+                {statusData?.expiryMap?.[statusData?.selectedScanIndex || 'NIFTY']?.badgeText ||
+                  'Pending'}
+              </span>
+            </div>
+
+            {/* 8-Index Switcher Pills */}
+            <div className="flex flex-wrap items-center gap-1">
+              {GAMMA_BLAST_ALL_INDICES.map((sym) => {
+                const meta = GAMMA_BLAST_INDEX_META[sym];
+                const isTied = Boolean(statusData?.tiedTargetIndices?.includes(sym));
+                return (
+                  <button
+                    key={sym}
+                    type="button"
+                    onClick={() => setViewIndex(sym)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold cursor-pointer transition-colors border ${
+                      viewIndex === sym
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                        : isTied
+                        ? 'bg-[#10B981]/10 text-[#10B981] border-[#10B981]/35 hover:text-white'
+                        : 'bg-[#0B0F19] text-slate-400 border-[#1E293B] hover:text-white'
+                    }`}
+                  >
+                    {meta.shortLabel}
+                  </button>
+                );
+              })}
             </div>
           </div>
 

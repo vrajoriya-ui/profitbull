@@ -10,6 +10,7 @@ import {
 import { db, firebaseAuth, handleFirestoreError, OperationType } from './firebaseConfigService';
 import {
   DEFAULT_GAMMA_BLAST_CONFIG,
+  DEFAULT_GAMMA_BLAST_SYMBOLS,
   type GammaBlastConfig,
   type GammaBlastPosition,
 } from '../types/gammaBlast';
@@ -28,7 +29,7 @@ export function subscribeGammaBlastConfig(
       if (!snap.exists()) {
         onUpdate({
           ...DEFAULT_GAMMA_BLAST_CONFIG,
-          symbols: { ...DEFAULT_GAMMA_BLAST_CONFIG.symbols },
+          symbols: { ...DEFAULT_GAMMA_BLAST_SYMBOLS },
           liveLogs: [],
         });
         return;
@@ -38,9 +39,17 @@ export function subscribeGammaBlastConfig(
         ...DEFAULT_GAMMA_BLAST_CONFIG,
         ...data,
         symbols: {
-          ...DEFAULT_GAMMA_BLAST_CONFIG.symbols,
+          ...DEFAULT_GAMMA_BLAST_SYMBOLS,
           ...(data.symbols || {}),
         },
+        autoSelectNearestExpiry:
+          typeof data.autoSelectNearestExpiry === 'boolean'
+            ? data.autoSelectNearestExpiry
+            : DEFAULT_GAMMA_BLAST_CONFIG.autoSelectNearestExpiry,
+        activeTargetIndex: String(
+          data.activeTargetIndex || DEFAULT_GAMMA_BLAST_CONFIG.activeTargetIndex
+        ).slice(0, 32),
+        activeTargetExpiry: String(data.activeTargetExpiry || '').slice(0, 16),
         liveLogs: Array.isArray(data.liveLogs) ? data.liveLogs.map(String).slice(-50) : [],
       });
     },
@@ -58,8 +67,17 @@ export async function saveGammaBlastConfigToFirestore(cfg: GammaBlastConfig): Pr
     symbols: {
       NIFTY: Boolean(cfg.symbols?.NIFTY),
       BANKNIFTY: Boolean(cfg.symbols?.BANKNIFTY),
+      FINNIFTY: Boolean(cfg.symbols?.FINNIFTY),
+      MIDCPNIFTY: Boolean(cfg.symbols?.MIDCPNIFTY),
+      NIFTYNXT50: Boolean(cfg.symbols?.NIFTYNXT50),
       SENSEX: Boolean(cfg.symbols?.SENSEX),
+      BANKEX: Boolean(cfg.symbols?.BANKEX),
+      SENSEX50: Boolean(cfg.symbols?.SENSEX50),
     },
+    autoSelectNearestExpiry:
+      typeof cfg.autoSelectNearestExpiry === 'boolean' ? cfg.autoSelectNearestExpiry : true,
+    activeTargetIndex: String(cfg.activeTargetIndex || 'NIFTY').slice(0, 32),
+    activeTargetExpiry: String(cfg.activeTargetExpiry || '').slice(0, 16),
     lots: Math.max(1, Math.min(500, Math.round(Number(cfg.lots) || 1))),
     maxDailyAttempts: Math.max(1, Math.min(20, Math.round(Number(cfg.maxDailyAttempts) || 2))),
     dailyAttemptsUsed: Math.max(0, Math.min(100, Math.round(Number(cfg.dailyAttemptsUsed) || 0))),

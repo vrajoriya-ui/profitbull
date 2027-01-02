@@ -3,19 +3,25 @@ import { getDb } from './db.ts';
 import { angelBrokerService, roundToTick } from './angelBrokerService.ts';
 import {
   DEFAULT_GAMMA_BLAST_CONFIG,
+  DEFAULT_GAMMA_BLAST_SYMBOLS,
+  GAMMA_BLAST_ALL_INDICES,
+  GAMMA_BLAST_INDEX_META,
   type GammaBlastCandle,
   type GammaBlastConfig,
+  type GammaBlastExpiryCycle,
   type GammaBlastExpiryInfo,
   type GammaBlastIndexSymbol,
   type GammaBlastPosition,
   type GammaBlastScanSnapshot,
   type GammaBlastStatusResponse,
+  type GammaBlastSymbolsConfig,
 } from '../src/types/gammaBlast.ts';
 
 // ============================================================================
 // ISOLATED GAMMA BLAST EXECUTION ENGINE
 // Strictly independent from TradingView webhooks and server/webhookAtrSlWatcher.ts.
 // Manages ONLY orders/positions tagged with strategyTag === "GAMMA_BLAST".
+// Supports all 8 NSE (NFO) and BSE (BFO) indices with auto nearest-expiry selection.
 // Fails closed on startup (enabled: false), stale sessions, or API errors.
 // ============================================================================
 
@@ -25,38 +31,6 @@ const POSITIONS_COLLECTION = 'gamma_blast_positions';
 const MAX_LOGS = 50;
 const TICK_INTERVAL_MS = 15_000;
 const SQUEEZE_THRESHOLD_RATIO = 3.5;
-
-const INDEX_SYMBOLS: GammaBlastIndexSymbol[] = ['NIFTY', 'BANKNIFTY', 'SENSEX'];
-
-const INDEX_SPOT_META: Record<
-  GammaBlastIndexSymbol,
-  { exchange: 'NSE' | 'BSE'; optionExchange: 'NFO' | 'BFO'; token: string; tradingsymbol: string; strikeStep: number; defaultLotSize: number }
-> = {
-  NIFTY: {
-    exchange: 'NSE',
-    optionExchange: 'NFO',
-    token: '99926000',
-    tradingsymbol: 'NIFTY',
-    strikeStep: 50,
-    defaultLotSize: 75,
-  },
-  BANKNIFTY: {
-    exchange: 'NSE',
-    optionExchange: 'NFO',
-    token: '99926009',
-    tradingsymbol: 'BANKNIFTY',
-    strikeStep: 100,
-    defaultLotSize: 30,
-  },
-  SENSEX: {
-    exchange: 'BSE',
-    optionExchange: 'BFO',
-    token: '99919000',
-    tradingsymbol: 'SENSEX',
-    strikeStep: 100,
-    defaultLotSize: 20,
-  },
-};
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -97,37 +71,173 @@ function formatAngelDateTime(ms: number): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
+function toIsoDateIst(ms: number): string {
+  const istMs = ms + 5.5 * 60 * 60 * 1000;
+  const d = new Date(istMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function isLastWeekdayOfMonthIst(year: number, monthIdx: number, day: number, targetWeekday: number): boolean {
+  const d = new Date(Date.UTC(year, monthIdx, day));
+  if (d.getUTCDay() !== targetWeekday) return false;
+  const nextWeek = new Date(Date.UTC(year, monthIdx, day + 7));
+  return nextWeek.getUTCMonth() !== monthIdx;
+}
+
+function getLastWeekdayOfMonthUtc(year: number, monthIdx: number, targetWeekday: number): Date {
+  const lastDay = new Date(Date.UTC(year, monthIdx + 1, 0));
+  const diff = (lastDay.getUTCDay() - targetWeekday + 7) % 7;
+  return new Date(Date.UTC(year, monthIdx, lastDay.getUTCDate() - diff));
+}
+
+function computeFallbackScheduleExpiry(indexSymbol: GammaBlastIndexSymbol): {
+  expiryIso: string;
+  expiryMs: number;
+  dte: number;
+  isTodayExpiry: boolean;
+  expiryCycle: GammaBlastExpiryCycle;
+} {
+  const meta = GAMMA_BLAST_INDEX_META[indexSymbol];
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + istOffsetMs);
+  const y = nowIst.getUTCFullYear();
+  const m = nowIst.getUTCMonth();
+  const day = nowIst.getUTCDate();
+  const todayUtc = Date.UTC(y, m, day);
+
+  let targetDateUtc: Date;
+  if (meta.hasWeekly) {
+    const dow = nowIst.getUTCDay();
+    const delta = (meta.expiryWeekday - dow + 7) % 7;
+    targetDateUtc = new Date(Date.UTC(y, m, day + delta));
+  } else {
+    let candidate = getLastWeekdayOfMonthUtc(y, m, meta.expiryWeekday);
+    if (candidate.getTime() < todayUtc) {
+      candidate = getLastWeekdayOfMonthUtc(y, m + 1, meta.expiryWeekday);
+    }
+    targetDateUtc = candidate;
+  }
+
+  const expiryMs = targetDateUtc.getTime() + (15 * 60 + 30) * 60 * 1000 - istOffsetMs;
+  const dte = Math.max(0, Math.round((targetDateUtc.getTime() - todayUtc) / (24 * 60 * 60 * 1000)));
+  const isMonthly = isLastWeekdayOfMonthIst(
+    targetDateUtc.getUTCFullYear(),
+    targetDateUtc.getUTCMonth(),
+    targetDateUtc.getUTCDate(),
+    meta.expiryWeekday
+  );
+  const yyyy = targetDateUtc.getUTCFullYear();
+  const mm = String(targetDateUtc.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(targetDateUtc.getUTCDate()).padStart(2, '0');
+  return {
+    expiryIso: `${yyyy}-${mm}-${dd}`,
+    expiryMs,
+    dte,
+    isTodayExpiry: dte === 0,
+    expiryCycle: meta.hasWeekly ? (isMonthly ? 'MONTHLY' : 'WEEKLY') : 'MONTHLY',
+  };
+}
+
+function classifyExpiryCycle(indexSymbol: GammaBlastIndexSymbol, expiryMs: number): GammaBlastExpiryCycle {
+  const meta = GAMMA_BLAST_INDEX_META[indexSymbol];
+  if (!meta.hasWeekly) return 'MONTHLY';
+  const expIst = new Date(expiryMs + 5.5 * 60 * 60 * 1000);
+  const isLast = isLastWeekdayOfMonthIst(
+    expIst.getUTCFullYear(),
+    expIst.getUTCMonth(),
+    expIst.getUTCDate(),
+    meta.expiryWeekday
+  );
+  return isLast ? 'MONTHLY' : 'WEEKLY';
+}
+
+function formatExpiryBadge(dte: number, expiryCycle: GammaBlastExpiryCycle, hasWeekly: boolean): string {
+  if (dte === 0) return "0 DTE • TODAY'S EXPIRY";
+  if (!hasWeekly || expiryCycle === 'MONTHLY') return `${dte} DTE • Monthly`;
+  return `${dte} DTE`;
+}
+
 function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
 }
 
-function sanitizeConfig(raw: Partial<GammaBlastConfig> | null | undefined, base: GammaBlastConfig = DEFAULT_GAMMA_BLAST_CONFIG): GammaBlastConfig {
+function sanitizeSymbols(
+  rawSymbols: Partial<GammaBlastSymbolsConfig> | undefined,
+  baseSymbols: GammaBlastSymbolsConfig
+): GammaBlastSymbolsConfig {
+  const src = rawSymbols && typeof rawSymbols === 'object' ? rawSymbols : {};
+  const next = { ...DEFAULT_GAMMA_BLAST_SYMBOLS };
+  for (const sym of GAMMA_BLAST_ALL_INDICES) {
+    next[sym] = typeof src[sym] === 'boolean' ? Boolean(src[sym]) : Boolean(baseSymbols[sym]);
+  }
+  return next;
+}
+
+function sanitizeConfig(
+  raw: Partial<GammaBlastConfig> | null | undefined,
+  base: GammaBlastConfig = DEFAULT_GAMMA_BLAST_CONFIG
+): GammaBlastConfig {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const symSrc = src.symbols && typeof src.symbols === 'object' ? src.symbols : base.symbols;
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : base.enabled,
-    symbols: {
-      NIFTY: typeof symSrc.NIFTY === 'boolean' ? symSrc.NIFTY : base.symbols.NIFTY,
-      BANKNIFTY: typeof symSrc.BANKNIFTY === 'boolean' ? symSrc.BANKNIFTY : base.symbols.BANKNIFTY,
-      SENSEX: typeof symSrc.SENSEX === 'boolean' ? symSrc.SENSEX : base.symbols.SENSEX,
-    },
+    symbols: sanitizeSymbols(src.symbols, base.symbols),
+    autoSelectNearestExpiry:
+      typeof src.autoSelectNearestExpiry === 'boolean'
+        ? src.autoSelectNearestExpiry
+        : base.autoSelectNearestExpiry,
+    activeTargetIndex:
+      typeof src.activeTargetIndex === 'string' && src.activeTargetIndex.trim()
+        ? src.activeTargetIndex.trim().slice(0, 32)
+        : base.activeTargetIndex,
+    activeTargetExpiry:
+      typeof src.activeTargetExpiry === 'string'
+        ? src.activeTargetExpiry.trim().slice(0, 16)
+        : base.activeTargetExpiry,
     lots: Math.round(clampNumber(src.lots, 1, 500, base.lots)),
     maxDailyAttempts: Math.round(clampNumber(src.maxDailyAttempts, 1, 20, base.maxDailyAttempts)),
     dailyAttemptsUsed: Math.round(clampNumber(src.dailyAttemptsUsed, 0, 100, base.dailyAttemptsUsed)),
-    lastResetIstDate: typeof src.lastResetIstDate === 'string' ? src.lastResetIstDate.slice(0, 16) : base.lastResetIstDate,
-    timeWindowStart: typeof src.timeWindowStart === 'string' && HHMM_RE.test(src.timeWindowStart) ? src.timeWindowStart : base.timeWindowStart,
-    timeWindowEnd: typeof src.timeWindowEnd === 'string' && HHMM_RE.test(src.timeWindowEnd) ? src.timeWindowEnd : base.timeWindowEnd,
-    hardSquareOffTime: typeof src.hardSquareOffTime === 'string' && HHMM_RE.test(src.hardSquareOffTime) ? src.hardSquareOffTime : base.hardSquareOffTime,
-    squeezeLookbackCandles: Math.round(clampNumber(src.squeezeLookbackCandles, 2, 30, base.squeezeLookbackCandles)),
-    volumeSpikeMultiplier: Number(clampNumber(src.volumeSpikeMultiplier, 1, 10, base.volumeSpikeMultiplier).toFixed(2)),
-    entryBufferPercent: Number(clampNumber(src.entryBufferPercent, 0, 10, base.entryBufferPercent).toFixed(2)),
-    gammaInitialSlPercent: Number(clampNumber(src.gammaInitialSlPercent, 1, 90, base.gammaInitialSlPercent).toFixed(2)),
-    gammaBreakevenTriggerPercent: Number(clampNumber(src.gammaBreakevenTriggerPercent, 1, 500, base.gammaBreakevenTriggerPercent).toFixed(2)),
-    gammaTrailStartPercent: Number(clampNumber(src.gammaTrailStartPercent, 1, 500, base.gammaTrailStartPercent).toFixed(2)),
-    gammaTrailGapPercent: Number(clampNumber(src.gammaTrailGapPercent, 1, 90, base.gammaTrailGapPercent).toFixed(2)),
-    statusMessage: typeof src.statusMessage === 'string' ? src.statusMessage.slice(0, 500) : base.statusMessage,
+    lastResetIstDate:
+      typeof src.lastResetIstDate === 'string' ? src.lastResetIstDate.slice(0, 16) : base.lastResetIstDate,
+    timeWindowStart:
+      typeof src.timeWindowStart === 'string' && HHMM_RE.test(src.timeWindowStart)
+        ? src.timeWindowStart
+        : base.timeWindowStart,
+    timeWindowEnd:
+      typeof src.timeWindowEnd === 'string' && HHMM_RE.test(src.timeWindowEnd)
+        ? src.timeWindowEnd
+        : base.timeWindowEnd,
+    hardSquareOffTime:
+      typeof src.hardSquareOffTime === 'string' && HHMM_RE.test(src.hardSquareOffTime)
+        ? src.hardSquareOffTime
+        : base.hardSquareOffTime,
+    squeezeLookbackCandles: Math.round(
+      clampNumber(src.squeezeLookbackCandles, 2, 30, base.squeezeLookbackCandles)
+    ),
+    volumeSpikeMultiplier: Number(
+      clampNumber(src.volumeSpikeMultiplier, 1, 10, base.volumeSpikeMultiplier).toFixed(2)
+    ),
+    entryBufferPercent: Number(
+      clampNumber(src.entryBufferPercent, 0, 10, base.entryBufferPercent).toFixed(2)
+    ),
+    gammaInitialSlPercent: Number(
+      clampNumber(src.gammaInitialSlPercent, 1, 90, base.gammaInitialSlPercent).toFixed(2)
+    ),
+    gammaBreakevenTriggerPercent: Number(
+      clampNumber(src.gammaBreakevenTriggerPercent, 1, 500, base.gammaBreakevenTriggerPercent).toFixed(2)
+    ),
+    gammaTrailStartPercent: Number(
+      clampNumber(src.gammaTrailStartPercent, 1, 500, base.gammaTrailStartPercent).toFixed(2)
+    ),
+    gammaTrailGapPercent: Number(
+      clampNumber(src.gammaTrailGapPercent, 1, 90, base.gammaTrailGapPercent).toFixed(2)
+    ),
+    statusMessage:
+      typeof src.statusMessage === 'string' ? src.statusMessage.slice(0, 500) : base.statusMessage,
     liveLogs: Array.isArray(src.liveLogs)
       ? src.liveLogs.map((l) => String(l)).slice(-MAX_LOGS)
       : base.liveLogs.slice(-MAX_LOGS),
@@ -137,17 +247,21 @@ function sanitizeConfig(raw: Partial<GammaBlastConfig> | null | undefined, base:
 }
 
 function buildEmptyExpiryInfo(indexSymbol: GammaBlastIndexSymbol): GammaBlastExpiryInfo {
-  const meta = INDEX_SPOT_META[indexSymbol];
+  const meta = GAMMA_BLAST_INDEX_META[indexSymbol];
+  const fb = computeFallbackScheduleExpiry(indexSymbol);
   return {
     indexSymbol,
     exchange: meta.optionExchange,
     expiryRaw: null,
-    expiryMs: null,
-    dte: null,
-    isTodayExpiry: false,
+    expiryIso: fb.expiryIso,
+    expiryMs: fb.expiryMs,
+    dte: fb.dte,
+    isTodayExpiry: fb.isTodayExpiry,
+    expiryCycle: fb.expiryCycle,
+    source: 'SCHEDULE_FALLBACK',
     strikeStep: meta.strikeStep,
     lotSize: meta.defaultLotSize,
-    badgeText: 'Loading Scrip Master',
+    badgeText: formatExpiryBadge(fb.dte, fb.expiryCycle, meta.hasWeekly),
   };
 }
 
@@ -180,20 +294,29 @@ function buildEmptySnapshot(indexSymbol: GammaBlastIndexSymbol): GammaBlastScanS
   };
 }
 
+function createInitialSnapshots(): Record<GammaBlastIndexSymbol, GammaBlastScanSnapshot> {
+  const out = {} as Record<GammaBlastIndexSymbol, GammaBlastScanSnapshot>;
+  for (const sym of GAMMA_BLAST_ALL_INDICES) {
+    out[sym] = buildEmptySnapshot(sym);
+  }
+  return out;
+}
+
 class GammaBlastEngine {
-  private config: GammaBlastConfig = { ...DEFAULT_GAMMA_BLAST_CONFIG, symbols: { ...DEFAULT_GAMMA_BLAST_CONFIG.symbols }, liveLogs: [] };
-  private positions: Map<string, GammaBlastPosition> = new Map();
-  private snapshots: Record<GammaBlastIndexSymbol, GammaBlastScanSnapshot> = {
-    NIFTY: buildEmptySnapshot('NIFTY'),
-    BANKNIFTY: buildEmptySnapshot('BANKNIFTY'),
-    SENSEX: buildEmptySnapshot('SENSEX'),
+  private config: GammaBlastConfig = {
+    ...DEFAULT_GAMMA_BLAST_CONFIG,
+    symbols: { ...DEFAULT_GAMMA_BLAST_SYMBOLS },
+    liveLogs: [],
   };
+  private positions: Map<string, GammaBlastPosition> = new Map();
+  private snapshots: Record<GammaBlastIndexSymbol, GammaBlastScanSnapshot> = createInitialSnapshots();
   private timer: NodeJS.Timeout | null = null;
   private isTicking = false;
   private isEntering = false;
   private started = false;
   private lastTickAt: string | null = null;
   private lastError: string | null = null;
+  private lastTargetPersistedKey = '';
 
   private ensureSqliteTables(): void {
     try {
@@ -227,9 +350,9 @@ class GammaBlastEngine {
     try {
       this.ensureSqliteTables();
       const db = getDb();
-      const row = db.prepare(`SELECT value FROM gamma_blast_state WHERE key = ? LIMIT 1`).get(key) as
-        | { value?: string }
-        | undefined;
+      const row = db
+        .prepare(`SELECT value FROM gamma_blast_state WHERE key = ? LIMIT 1`)
+        .get(key) as { value?: string } | undefined;
       if (!row?.value) return null;
       return JSON.parse(row.value) as T;
     } catch {
@@ -241,13 +364,15 @@ class GammaBlastEngine {
     const { timeStr } = getIstParts();
     const entry = `[${timeStr} IST] ${message}`;
     const nextLogs = [...this.config.liveLogs, entry];
-    this.config.liveLogs = nextLogs.length > MAX_LOGS ? nextLogs.slice(nextLogs.length - MAX_LOGS) : nextLogs;
+    this.config.liveLogs =
+      nextLogs.length > MAX_LOGS ? nextLogs.slice(nextLogs.length - MAX_LOGS) : nextLogs;
     console.log(`[GAMMA_BLAST] ${entry}`);
   }
 
   private async persistConfig(): Promise<void> {
     const payload: GammaBlastConfig = {
       ...this.config,
+      symbols: sanitizeSymbols(this.config.symbols, DEFAULT_GAMMA_BLAST_SYMBOLS),
       updatedAt: new Date().toISOString(),
     };
     this.config = payload;
@@ -273,6 +398,30 @@ class GammaBlastEngine {
     }
   }
 
+  private async refreshLiveExpiries(reason: string): Promise<void> {
+    try {
+      await angelBrokerService.ensureScripMasterLoaded(false);
+    } catch (err: any) {
+      this.lastError = `Scrip Master refresh warning: ${err?.message || err}`;
+    }
+    const expiryMap = this.getExpiryMap();
+    const selection = this.resolveTargetIndices(expiryMap);
+    const prevIdx = this.config.activeTargetIndex;
+    const prevExp = this.config.activeTargetExpiry;
+    this.config.activeTargetIndex = selection.primaryIndex;
+    this.config.activeTargetExpiry = selection.activeTargetExpiry;
+    this.lastTargetPersistedKey = `${selection.primaryIndex}|${selection.activeTargetExpiry}`;
+    const tiedLabel =
+      selection.tiedIndices.length > 1 ? ` (tied: ${selection.tiedIndices.join(', ')})` : '';
+    const sourceTag = expiryMap[selection.primaryIndex]?.source || 'SCHEDULE_FALLBACK';
+    if (reason === 'boot' || reason === 'daily-reset' || prevIdx !== selection.primaryIndex || prevExp !== selection.activeTargetExpiry) {
+      this.appendLog(
+        `Nearest expiry resolved (${reason}) -> ${selection.primaryIndex}${tiedLabel} expiring ${selection.activeTargetExpiry || 'N/A'} (${expiryMap[selection.primaryIndex]?.badgeText || 'N/A'}, source=${sourceTag}).`
+      );
+      await this.persistConfig();
+    }
+  }
+
   private async hydrate(): Promise<void> {
     // 1. Hydrate config from Firestore (fallback to SQLite mirror, always fail-closed default if missing)
     const localCfg = this.readLocalMirror<GammaBlastConfig>('config');
@@ -280,25 +429,33 @@ class GammaBlastEngine {
       this.config = sanitizeConfig(localCfg, DEFAULT_GAMMA_BLAST_CONFIG);
     }
 
+    let migratedSymbols = false;
     try {
       const db = getAdminFirestore();
       const snap = await db.collection(CONFIG_COLLECTION).doc(CONFIG_DOC_ID).get();
       if (snap.exists) {
-        this.config = sanitizeConfig(snap.data() as Partial<GammaBlastConfig>, this.config);
+        const raw = snap.data() as Partial<GammaBlastConfig>;
+        const existingSymKeys = raw?.symbols && typeof raw.symbols === 'object' ? Object.keys(raw.symbols) : [];
+        migratedSymbols = existingSymKeys.length < GAMMA_BLAST_ALL_INDICES.length;
+        this.config = sanitizeConfig(raw, DEFAULT_GAMMA_BLAST_CONFIG);
       } else {
-        // Initialize doc on first boot with fail-closed enabled: false
         this.config = {
           ...DEFAULT_GAMMA_BLAST_CONFIG,
-          symbols: { ...DEFAULT_GAMMA_BLAST_CONFIG.symbols },
+          symbols: { ...DEFAULT_GAMMA_BLAST_SYMBOLS },
           lastResetIstDate: getIstParts().date,
           statusMessage: 'STOPPED — Engine disabled (fail-closed default).',
           liveLogs: [],
         };
-        this.appendLog('Initialized isolated Gamma Blast config (enabled: false).');
+        this.appendLog('Initialized isolated Gamma Blast config for 8 NSE/BSE indices (enabled: false).');
         await this.persistConfig();
       }
     } catch (err: any) {
       this.lastError = `Firestore hydration warning: ${err?.message || err}`;
+    }
+
+    if (migratedSymbols) {
+      this.appendLog('Migrated Gamma Blast symbols map to all 8 NSE/BSE indices.');
+      await this.persistConfig();
     }
 
     // 2. Hydrate positions strictly filtered to strategyTag === 'GAMMA_BLAST'
@@ -328,16 +485,18 @@ class GammaBlastEngine {
       // Non-fatal; local mirror retained
     }
 
+    await this.refreshLiveExpiries('boot');
     await this.checkDailyAttemptReset();
   }
 
   private async checkDailyAttemptReset(): Promise<void> {
     const { date, minutesOfDay } = getIstParts();
-    // Auto-reset daily at 09:00 IST (or when entering a new IST trading day >= 09:00)
+    // Auto-reset daily at 09:00 IST and re-fetch live expiries from Angel One Scrip Master
     if (this.config.lastResetIstDate !== date && minutesOfDay >= 9 * 60) {
       this.config.dailyAttemptsUsed = 0;
       this.config.lastResetIstDate = date;
       this.appendLog(`Daily attempts counter auto-reset to 0 for ${date} (09:00 IST reset).`);
+      await this.refreshLiveExpiries('daily-reset');
       await this.persistConfig();
     }
   }
@@ -354,41 +513,126 @@ class GammaBlastEngine {
     if (this.timer && typeof this.timer.unref === 'function') {
       this.timer.unref();
     }
-    console.log('[GAMMA_BLAST] Isolated background engine scheduler started.');
+    console.log('[GAMMA_BLAST] Isolated background engine scheduler started (8 NSE/BSE indices).');
   }
 
   private getExpiryMap(): Record<GammaBlastIndexSymbol, GammaBlastExpiryInfo> {
     const out = {} as Record<GammaBlastIndexSymbol, GammaBlastExpiryInfo>;
-    for (const sym of INDEX_SYMBOLS) {
-      const info = angelBrokerService.getNearestIndexExpirySummary(sym);
-      let badgeText = 'Expiry Pending';
-      if (info.dte !== null) {
-        badgeText = info.isTodayExpiry ? "0 DTE • TODAY'S EXPIRY" : `${info.dte} DTE`;
+    for (const sym of GAMMA_BLAST_ALL_INDICES) {
+      const meta = GAMMA_BLAST_INDEX_META[sym];
+      const live = angelBrokerService.getNearestIndexExpirySummary(sym);
+
+      if (live.dte !== null && live.expiryMs !== null) {
+        const expiryIso = live.expiryIso || toIsoDateIst(live.expiryMs);
+        const expiryCycle = classifyExpiryCycle(sym, live.expiryMs);
+        out[sym] = {
+          indexSymbol: sym,
+          exchange: live.exchange,
+          expiryRaw: live.expiryRaw,
+          expiryIso,
+          expiryMs: live.expiryMs,
+          dte: live.dte,
+          isTodayExpiry: live.isTodayExpiry,
+          expiryCycle,
+          source: 'SCRIP_MASTER',
+          strikeStep: live.strikeStep,
+          lotSize: live.lotSize,
+          badgeText: formatExpiryBadge(live.dte, expiryCycle, meta.hasWeekly),
+        };
+      } else {
+        // Fallback reference schedule (Tue for NSE, Thu for BSE) when Scrip Master not yet loaded
+        const fb = computeFallbackScheduleExpiry(sym);
+        out[sym] = {
+          indexSymbol: sym,
+          exchange: meta.optionExchange,
+          expiryRaw: null,
+          expiryIso: fb.expiryIso,
+          expiryMs: fb.expiryMs,
+          dte: fb.dte,
+          isTodayExpiry: fb.isTodayExpiry,
+          expiryCycle: fb.expiryCycle,
+          source: 'SCHEDULE_FALLBACK',
+          strikeStep: meta.strikeStep,
+          lotSize: meta.defaultLotSize,
+          badgeText: formatExpiryBadge(fb.dte, fb.expiryCycle, meta.hasWeekly),
+        };
       }
-      out[sym] = {
-        indexSymbol: sym,
-        exchange: info.exchange,
-        expiryRaw: info.expiryRaw,
-        expiryMs: info.expiryMs,
-        dte: info.dte,
-        isTodayExpiry: info.isTodayExpiry,
-        strikeStep: info.strikeStep,
-        lotSize: info.lotSize,
-        badgeText,
-      };
     }
     return out;
   }
 
-  private getPrioritizedEnabledIndices(expiryMap: Record<GammaBlastIndexSymbol, GammaBlastExpiryInfo>): GammaBlastIndexSymbol[] {
-    return INDEX_SYMBOLS
-      .filter((sym) => Boolean(this.config.symbols[sym]))
-      .sort((a, b) => {
-        const dteA = expiryMap[a].dte ?? 999;
-        const dteB = expiryMap[b].dte ?? 999;
-        if (dteA !== dteB) return dteA - dteB;
-        return INDEX_SYMBOLS.indexOf(a) - INDEX_SYMBOLS.indexOf(b);
-      });
+  private sortByExpiryAndLiquidity(
+    indices: GammaBlastIndexSymbol[],
+    expiryMap: Record<GammaBlastIndexSymbol, GammaBlastExpiryInfo>
+  ): GammaBlastIndexSymbol[] {
+    return [...indices].sort((a, b) => {
+      const expA = expiryMap[a];
+      const expB = expiryMap[b];
+      const dteA = expA.dte ?? 999;
+      const dteB = expB.dte ?? 999;
+      if (dteA !== dteB) return dteA - dteB;
+
+      // Exact same DTE / expiry date: prioritize higher liquidity
+      // (NIFTY > BANKNIFTY > FINNIFTY > MIDCPNIFTY > NIFTYNXT50 on NSE;
+      //  SENSEX > BANKEX > SENSEX50 on BSE)
+      const rankA = GAMMA_BLAST_INDEX_META[a].liquidityRank;
+      const rankB = GAMMA_BLAST_INDEX_META[b].liquidityRank;
+      if (rankA !== rankB) return rankA - rankB;
+
+      // Cross-exchange exact tie: prefer NSE liquidity first (NIFTY before SENSEX)
+      const grpA = GAMMA_BLAST_INDEX_META[a].exchangeGroup === 'NSE' ? 0 : 1;
+      const grpB = GAMMA_BLAST_INDEX_META[b].exchangeGroup === 'NSE' ? 0 : 1;
+      return grpA - grpB;
+    });
+  }
+
+  private resolveTargetIndices(expiryMap: Record<GammaBlastIndexSymbol, GammaBlastExpiryInfo>): {
+    enabledSorted: GammaBlastIndexSymbol[];
+    tiedIndices: GammaBlastIndexSymbol[];
+    primaryIndex: GammaBlastIndexSymbol;
+    activeTargetExpiry: string;
+  } {
+    const enabled = GAMMA_BLAST_ALL_INDICES.filter((sym) => Boolean(this.config.symbols[sym]));
+    const enabledSorted = this.sortByExpiryAndLiquidity(enabled, expiryMap);
+
+    if (enabledSorted.length === 0) {
+      const fallbackSym: GammaBlastIndexSymbol = 'NIFTY';
+      return {
+        enabledSorted: [],
+        tiedIndices: [],
+        primaryIndex: fallbackSym,
+        activeTargetExpiry: expiryMap[fallbackSym]?.expiryIso || '',
+      };
+    }
+
+    if (!this.config.autoSelectNearestExpiry) {
+      const chosen = enabled.includes(this.config.activeTargetIndex as GammaBlastIndexSymbol)
+        ? (this.config.activeTargetIndex as GammaBlastIndexSymbol)
+        : enabledSorted[0];
+      return {
+        enabledSorted,
+        tiedIndices: enabledSorted,
+        primaryIndex: chosen,
+        activeTargetExpiry: expiryMap[chosen]?.expiryIso || '',
+      };
+    }
+
+    const nearest = enabledSorted[0];
+    const nearestIso = expiryMap[nearest]?.expiryIso || '';
+    const nearestDte = expiryMap[nearest]?.dte;
+    // All enabled indices sharing the exact same nearest expiry date (e.g., Last Tuesday / Last Thursday)
+    const tiedIndices = enabledSorted.filter((sym) => {
+      const info = expiryMap[sym];
+      if (nearestIso && info.expiryIso) return info.expiryIso === nearestIso;
+      return info.dte === nearestDte;
+    });
+
+    return {
+      enabledSorted,
+      tiedIndices,
+      primaryIndex: tiedIndices[0] || nearest,
+      activeTargetExpiry: nearestIso,
+    };
   }
 
   private isWithinScanWindow(): boolean {
@@ -423,9 +667,13 @@ class GammaBlastEngine {
       {
         ...this.config,
         ...patch,
-        symbols: patch.symbols ? { ...this.config.symbols, ...patch.symbols } : this.config.symbols,
-        // Prevent client accidentally erasing liveLogs/dailyAttemptsUsed when omitted
-        liveLogs: Array.isArray(patch.liveLogs) && patch.liveLogs.length > 0 ? patch.liveLogs : this.config.liveLogs,
+        symbols: patch.symbols
+          ? sanitizeSymbols(patch.symbols, this.config.symbols)
+          : this.config.symbols,
+        liveLogs:
+          Array.isArray(patch.liveLogs) && patch.liveLogs.length > 0
+            ? patch.liveLogs
+            : this.config.liveLogs,
         dailyAttemptsUsed:
           typeof patch.dailyAttemptsUsed === 'number'
             ? patch.dailyAttemptsUsed
@@ -435,14 +683,22 @@ class GammaBlastEngine {
       this.config
     );
     this.config = next;
+
+    // Recompute nearest-expiry target immediately upon config update
+    const expiryMap = this.getExpiryMap();
+    const selection = this.resolveTargetIndices(expiryMap);
+    this.config.activeTargetIndex = selection.primaryIndex;
+    this.config.activeTargetExpiry = selection.activeTargetExpiry;
+    this.lastTargetPersistedKey = `${selection.primaryIndex}|${selection.activeTargetExpiry}`;
+
     if (prevEnabled !== next.enabled) {
       this.appendLog(
         next.enabled
-          ? `Master switch turned ON by ${actor}. Waiting for/scanning ${next.timeWindowStart}-${next.timeWindowEnd} IST window.`
+          ? `Master switch turned ON by ${actor}. Targeting ${selection.tiedIndices.join(', ') || selection.primaryIndex} (${selection.activeTargetExpiry || 'N/A'}).`
           : `Master switch turned OFF by ${actor}. Scanner halted (open Gamma positions remain protected).`
       );
       this.config.statusMessage = next.enabled
-        ? `ACTIVE — Armed for ${next.timeWindowStart}-${next.timeWindowEnd} IST`
+        ? `ACTIVE — Armed for ${next.timeWindowStart}-${next.timeWindowEnd} IST (${selection.primaryIndex})`
         : 'STOPPED — Engine disabled by Admin.';
     }
     await this.persistConfig();
@@ -518,12 +774,17 @@ class GammaBlastEngine {
       return false;
     }
 
-    const exitPrice = Number(exitRes.executionPrice > 0 ? exitRes.executionPrice : pos.currentLtp || pos.entryPrice);
+    const exitPrice = Number(
+      exitRes.executionPrice > 0 ? exitRes.executionPrice : pos.currentLtp || pos.entryPrice
+    );
     const realizedPnl = Number(((exitPrice - pos.entryPrice) * pos.quantity).toFixed(2));
     pos.currentLtp = exitPrice;
     pos.exitPrice = exitPrice;
     pos.pnl = realizedPnl;
-    pos.pnlPercent = pos.entryPrice > 0 ? Number((((exitPrice - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2)) : 0;
+    pos.pnlPercent =
+      pos.entryPrice > 0
+        ? Number((((exitPrice - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2))
+        : 0;
     pos.status = 'CLOSED';
     pos.exitReason = reason;
     pos.exitOrderId = exitRes.orderId || null;
@@ -547,13 +808,16 @@ class GammaBlastEngine {
       if (pos.strategyTag !== 'GAMMA_BLAST') continue;
 
       if (pastCutoff) {
-        this.appendLog(`Hard square-off (${this.config.hardSquareOffTime} IST) triggered for ${pos.tradingsymbol}.`);
+        this.appendLog(
+          `Hard square-off (${this.config.hardSquareOffTime} IST) triggered for ${pos.tradingsymbol}.`
+        );
         await this.exitPosition(pos, `Hard Square-Off ${this.config.hardSquareOffTime} IST`);
         continue;
       }
 
       if (!angelBrokerService.hasVerifiedLiveSession()) {
-        this.config.statusMessage = 'HALTED — Stale broker session while managing open Gamma position.';
+        this.config.statusMessage =
+          'HALTED — Stale broker session while managing open Gamma position.';
         this.lastError = 'Broker session stale during active Gamma Blast position management.';
         continue;
       }
@@ -566,7 +830,10 @@ class GammaBlastEngine {
 
       const tickSize = 0.05;
       const pnl = Number(((ltp - pos.entryPrice) * pos.quantity).toFixed(2));
-      const pnlPercent = pos.entryPrice > 0 ? Number((((ltp - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2)) : 0;
+      const pnlPercent =
+        pos.entryPrice > 0
+          ? Number((((ltp - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2))
+          : 0;
 
       pos.currentLtp = Number(ltp.toFixed(2));
       pos.pnl = pnl;
@@ -579,7 +846,10 @@ class GammaBlastEngine {
       const prevStage = pos.trailingStage;
 
       // Stage 1: Breakeven lock (Entry + ₹2)
-      if (pos.peakProfitPercent >= this.config.gammaBreakevenTriggerPercent && pos.trailingStage === 'INITIAL_SL') {
+      if (
+        pos.peakProfitPercent >= this.config.gammaBreakevenTriggerPercent &&
+        pos.trailingStage === 'INITIAL_SL'
+      ) {
         const breakevenSl = roundToTick(pos.entryPrice + 2, tickSize);
         if (breakevenSl > pos.currentSl) {
           pos.currentSl = breakevenSl;
@@ -619,7 +889,6 @@ class GammaBlastEngine {
 
       await this.persistPosition(pos);
 
-      // Exit triggers: live LTP hits or breaches current SL, or MTM hits locked-in ₹ floor
       const hitSl = ltp <= pos.currentSl;
       const hitFloor = pos.floorProfit !== null && pnl <= pos.floorProfit;
       if (hitSl || hitFloor) {
@@ -638,7 +907,7 @@ class GammaBlastEngine {
     indexSymbol: GammaBlastIndexSymbol,
     expiryInfo: GammaBlastExpiryInfo
   ): Promise<GammaBlastScanSnapshot> {
-    const meta = INDEX_SPOT_META[indexSymbol];
+    const meta = GAMMA_BLAST_INDEX_META[indexSymbol];
     const nowMs = Date.now();
     const lookback = this.config.squeezeLookbackCandles;
     const fromDate = formatAngelDateTime(nowMs - 4 * 60 * 60 * 1000);
@@ -657,8 +926,8 @@ class GammaBlastEngine {
 
     try {
       const candlesRaw = await angelBrokerService.fetchHistoricalCandles(
-        meta.exchange,
-        meta.token,
+        meta.spotExchange,
+        meta.spotToken,
         'FIVE_MINUTE',
         fromDate,
         toDate
@@ -672,7 +941,6 @@ class GammaBlastEngine {
       const spotLtp = last.close;
       const atmStrike = Math.round(spotLtp / meta.strikeStep) * meta.strikeStep;
 
-      // Compute squeeze over preceding `lookback` candles
       const squeezeSlice = candles.slice(-(lookback + 1), -1);
       const rangeHigh = squeezeSlice.reduce((m, c) => Math.max(m, c.high), -Infinity);
       const rangeLow = squeezeSlice.reduce((m, c) => Math.min(m, c.low), Infinity);
@@ -691,7 +959,10 @@ class GammaBlastEngine {
       let volumeCurrent = Math.max(0, Number(last.volume || 0));
       let avgVolume20 =
         avgSlice.length > 0
-          ? Math.max(0, Math.round(avgSlice.reduce((acc, c) => acc + Math.max(0, Number(c.volume || 0)), 0) / avgSlice.length))
+          ? Math.max(
+              0,
+              Math.round(avgSlice.reduce((acc, c) => acc + Math.max(0, Number(c.volume || 0)), 0) / avgSlice.length)
+            )
           : 0;
 
       let breakoutState: 'NONE' | 'BULLISH_CE' | 'BEARISH_PE' = 'NONE';
@@ -699,8 +970,11 @@ class GammaBlastEngine {
       else if (last.close < rangeLow && rangeLow > 0) breakoutState = 'BEARISH_PE';
 
       const optType: 'CE' | 'PE' = breakoutState === 'BEARISH_PE' ? 'PE' : 'CE';
-      const targetStrike = breakoutState === 'BULLISH_CE' ? atmStrike : breakoutState === 'BEARISH_PE' ? atmStrike : atmStrike;
-      const optContract = angelBrokerService.findNearestIndexOptionContract(indexSymbol, optType, targetStrike);
+      const optContract = angelBrokerService.findNearestIndexOptionContract(
+        indexSymbol,
+        optType,
+        atmStrike
+      );
 
       // Index spots often report 0 volume on NSE/BSE — fallback to real ATM option 5m candle volume
       if ((volumeCurrent === 0 || avgVolume20 === 0) && optContract) {
@@ -774,15 +1048,22 @@ class GammaBlastEngine {
       snap.candidateStrike
     );
     if (!contract) {
-      this.appendLog(`Entry skipped: no active nearest-expiry ${snap.indexSymbol} ${optType} contract found.`);
+      this.appendLog(
+        `Entry skipped: no active nearest-expiry ${snap.indexSymbol} ${optType} contract found.`
+      );
       return;
     }
 
     this.isEntering = true;
     try {
-      const quote = await angelBrokerService.fetchEntryDepthQuote(contract.exchange, contract.symboltoken);
+      const quote = await angelBrokerService.fetchEntryDepthQuote(
+        contract.exchange,
+        contract.symboltoken
+      );
       if (!quote.ok || quote.ltp <= 0) {
-        this.appendLog(`Entry fail-closed (${contract.tradingsymbol}): ${quote.reason || 'Live quote unavailable'}`);
+        this.appendLog(
+          `Entry fail-closed (${contract.tradingsymbol}): ${quote.reason || 'Live quote unavailable'}`
+        );
         return;
       }
 
@@ -797,7 +1078,7 @@ class GammaBlastEngine {
       await this.persistConfig();
 
       this.appendLog(
-        `ENTRY SIGNAL ${contract.tradingsymbol} | ${lots} lot(s) (${quantity} qty) | LTP ₹${quote.ltp.toFixed(2)} | Buffered LIMIT ₹${limitPrice.toFixed(2)} (+${this.config.entryBufferPercent}%) | vol=${snap.volumeMultiplier.toFixed(2)}x`
+        `ENTRY SIGNAL ${contract.tradingsymbol} (${snap.indexSymbol} • ${contract.expiryIso}) | ${lots} lot(s) (${quantity} qty) | LTP ₹${quote.ltp.toFixed(2)} | Buffered LIMIT ₹${limitPrice.toFixed(2)} (+${this.config.entryBufferPercent}%) | vol=${snap.volumeMultiplier.toFixed(2)}x`
       );
 
       const orderRes = await angelBrokerService.placeOrderLive({
@@ -836,7 +1117,9 @@ class GammaBlastEngine {
       );
 
       if (!fillRes.filled) {
-        this.appendLog(`ENTRY CANCELLED ${contract.tradingsymbol}: ${fillRes.reason || 'Unfilled LIMIT timeout'}`);
+        this.appendLog(
+          `ENTRY CANCELLED ${contract.tradingsymbol}: ${fillRes.reason || 'Unfilled LIMIT timeout'}`
+        );
         await this.persistConfig();
         return;
       }
@@ -909,7 +1192,16 @@ class GammaBlastEngine {
       await this.manageOpenPositions();
 
       const expiryMap = this.getExpiryMap();
-      const prioritized = this.getPrioritizedEnabledIndices(expiryMap);
+      const selection = this.resolveTargetIndices(expiryMap);
+
+      // Update computed active target index/expiry in Firestore ONLY when changed
+      const targetKey = `${selection.primaryIndex}|${selection.activeTargetExpiry}`;
+      this.config.activeTargetIndex = selection.primaryIndex;
+      this.config.activeTargetExpiry = selection.activeTargetExpiry;
+      if (targetKey !== this.lastTargetPersistedKey) {
+        this.lastTargetPersistedKey = targetKey;
+        await this.persistConfig();
+      }
 
       if (!this.config.enabled) {
         if (this.getOpenPositions().length === 0) {
@@ -924,15 +1216,19 @@ class GammaBlastEngine {
       }
 
       if (!angelBrokerService.hasVerifiedLiveSession()) {
-        this.config.statusMessage = 'HALTED — Angel One SmartAPI session stale or disconnected (fail-closed).';
+        this.config.statusMessage =
+          'HALTED — Angel One SmartAPI session stale or disconnected (fail-closed).';
         return;
       }
 
       const withinWindow = this.isWithinScanWindow();
       if (!withinWindow) {
-        this.config.statusMessage = `ARMED — Waiting for ${this.config.timeWindowStart}-${this.config.timeWindowEnd} IST window.`;
-        // Refresh nearest expiry metadata without firing entries
-        for (const sym of INDEX_SYMBOLS) {
+        const targetLabel =
+          selection.tiedIndices.length > 1
+            ? `${selection.primaryIndex} +${selection.tiedIndices.length - 1} tied`
+            : selection.primaryIndex;
+        this.config.statusMessage = `ARMED — Waiting for ${this.config.timeWindowStart}-${this.config.timeWindowEnd} IST (${targetLabel} • ${selection.activeTargetExpiry || 'N/A'})`;
+        for (const sym of GAMMA_BLAST_ALL_INDICES) {
           this.snapshots[sym] = {
             ...this.snapshots[sym],
             expiryInfo: expiryMap[sym],
@@ -942,7 +1238,7 @@ class GammaBlastEngine {
         return;
       }
 
-      if (prioritized.length === 0) {
+      if (selection.enabledSorted.length === 0) {
         this.config.statusMessage = 'HALTED — No index symbols enabled for Gamma Blast.';
         return;
       }
@@ -953,9 +1249,15 @@ class GammaBlastEngine {
         return;
       }
 
-      this.config.statusMessage = `SCANNING — Monitoring ${prioritized[0]} (${expiryMap[prioritized[0]].badgeText})`;
+      // Scan ALL tied enabled indices sharing the nearest expiry date, sorted by liquidity priority
+      const scanTargets =
+        this.config.autoSelectNearestExpiry && selection.tiedIndices.length > 0
+          ? selection.tiedIndices
+          : selection.enabledSorted;
 
-      for (const sym of prioritized) {
+      this.config.statusMessage = `SCANNING — ${scanTargets.join(', ')} (${selection.activeTargetExpiry || expiryMap[selection.primaryIndex].badgeText})`;
+
+      for (const sym of scanTargets) {
         const snap = await this.evaluateIndexScan(sym, expiryMap[sym]);
         this.snapshots[sym] = snap;
         if (snap.isSqueezed && snap.hasVolumeSpike && snap.breakoutState !== 'NONE') {
@@ -973,8 +1275,7 @@ class GammaBlastEngine {
 
   public getStatus(): GammaBlastStatusResponse {
     const expiryMap = this.getExpiryMap();
-    const prioritized = this.getPrioritizedEnabledIndices(expiryMap);
-    const selectedScanIndex: GammaBlastIndexSymbol = prioritized[0] || 'NIFTY';
+    const selection = this.resolveTargetIndices(expiryMap);
     const openPositions = this.getOpenPositions();
     const activePosition = openPositions[0] || null;
     const isWithinWindow = this.isWithinScanWindow();
@@ -989,7 +1290,7 @@ class GammaBlastEngine {
     } else if (
       this.config.dailyAttemptsUsed >= this.config.maxDailyAttempts ||
       !sessionReady ||
-      prioritized.length === 0
+      selection.enabledSorted.length === 0
     ) {
       engineState = 'HALTED';
     } else if (!isWithinWindow) {
@@ -998,8 +1299,7 @@ class GammaBlastEngine {
       engineState = 'SCANNING';
     }
 
-    // Ensure expiryInfo inside snapshots stays fresh
-    for (const sym of INDEX_SYMBOLS) {
+    for (const sym of GAMMA_BLAST_ALL_INDICES) {
       this.snapshots[sym] = {
         ...this.snapshots[sym],
         expiryInfo: expiryMap[sym],
@@ -1008,7 +1308,13 @@ class GammaBlastEngine {
 
     return {
       success: true,
-      config: { ...this.config, symbols: { ...this.config.symbols }, liveLogs: [...this.config.liveLogs] },
+      config: {
+        ...this.config,
+        symbols: { ...this.config.symbols },
+        activeTargetIndex: selection.primaryIndex,
+        activeTargetExpiry: selection.activeTargetExpiry,
+        liveLogs: [...this.config.liveLogs],
+      },
       engineState,
       isWithinWindow,
       istTime: ist.timeStr,
@@ -1017,12 +1323,10 @@ class GammaBlastEngine {
       positions: openPositions,
       recentClosedPositions: this.getRecentClosedPositions(),
       expiryMap,
-      snapshots: {
-        NIFTY: this.snapshots.NIFTY,
-        BANKNIFTY: this.snapshots.BANKNIFTY,
-        SENSEX: this.snapshots.SENSEX,
-      },
-      selectedScanIndex,
+      snapshots: { ...this.snapshots },
+      selectedScanIndex: selection.primaryIndex,
+      activeTargetExpiry: selection.activeTargetExpiry,
+      tiedTargetIndices: selection.tiedIndices,
       sessionReady,
       lastTickAt: this.lastTickAt,
       lastError: this.lastError,

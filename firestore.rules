@@ -1535,6 +1535,9 @@ service cloud.firestore {
       return [
         'enabled',
         'symbols',
+        'autoSelectNearestExpiry',
+        'activeTargetIndex',
+        'activeTargetExpiry',
         'lots',
         'maxDailyAttempts',
         'dailyAttemptsUsed',
@@ -1558,11 +1561,34 @@ service cloud.firestore {
 
     function isValidGammaBlastSymbols(sym) {
       return sym is map &&
-        sym.keys().hasAll(['NIFTY', 'BANKNIFTY', 'SENSEX']) &&
-        sym.keys().hasOnly(['NIFTY', 'BANKNIFTY', 'SENSEX']) &&
+        sym.keys().hasAll([
+          'NIFTY',
+          'BANKNIFTY',
+          'FINNIFTY',
+          'MIDCPNIFTY',
+          'NIFTYNXT50',
+          'SENSEX',
+          'BANKEX',
+          'SENSEX50'
+        ]) &&
+        sym.keys().hasOnly([
+          'NIFTY',
+          'BANKNIFTY',
+          'FINNIFTY',
+          'MIDCPNIFTY',
+          'NIFTYNXT50',
+          'SENSEX',
+          'BANKEX',
+          'SENSEX50'
+        ]) &&
         sym.NIFTY is bool &&
         sym.BANKNIFTY is bool &&
-        sym.SENSEX is bool;
+        sym.FINNIFTY is bool &&
+        sym.MIDCPNIFTY is bool &&
+        sym.NIFTYNXT50 is bool &&
+        sym.SENSEX is bool &&
+        sym.BANKEX is bool &&
+        sym.SENSEX50 is bool;
     }
 
     function isValidGammaBlastConfig(data) {
@@ -1582,6 +1608,9 @@ service cloud.firestore {
         data.keys().hasOnly(allowedGammaBlastConfigKeys()) &&
         data.enabled is bool &&
         isValidGammaBlastSymbols(data.symbols) &&
+        (!('autoSelectNearestExpiry' in data) || data.autoSelectNearestExpiry is bool) &&
+        (!('activeTargetIndex' in data) || (data.activeTargetIndex is string && data.activeTargetIndex.size() <= 32)) &&
+        (!('activeTargetExpiry' in data) || (data.activeTargetExpiry is string && data.activeTargetExpiry.size() <= 16)) &&
         data.lots is int && data.lots >= 1 && data.lots <= 500 &&
         data.maxDailyAttempts is int && data.maxDailyAttempts >= 1 && data.maxDailyAttempts <= 20 &&
         (!('dailyAttemptsUsed' in data) || (data.dailyAttemptsUsed is int && data.dailyAttemptsUsed >= 0 && data.dailyAttemptsUsed <= 100)) &&

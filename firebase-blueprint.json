@@ -486,10 +486,27 @@
           "properties": {
             "NIFTY": { "type": "boolean" },
             "BANKNIFTY": { "type": "boolean" },
-            "SENSEX": { "type": "boolean" }
+            "FINNIFTY": { "type": "boolean" },
+            "MIDCPNIFTY": { "type": "boolean" },
+            "NIFTYNXT50": { "type": "boolean" },
+            "SENSEX": { "type": "boolean" },
+            "BANKEX": { "type": "boolean" },
+            "SENSEX50": { "type": "boolean" }
           },
-          "required": ["NIFTY", "BANKNIFTY", "SENSEX"]
+          "required": [
+            "NIFTY",
+            "BANKNIFTY",
+            "FINNIFTY",
+            "MIDCPNIFTY",
+            "NIFTYNXT50",
+            "SENSEX",
+            "BANKEX",
+            "SENSEX50"
+          ]
         },
+        "autoSelectNearestExpiry": { "type": "boolean" },
+        "activeTargetIndex": { "type": "string", "maxLength": 32 },
+        "activeTargetExpiry": { "type": "string", "maxLength": 16 },
         "lots": { "type": "integer", "minimum": 1, "maximum": 500 },
         "maxDailyAttempts": { "type": "integer", "minimum": 1, "maximum": 20 },
         "dailyAttemptsUsed": { "type": "integer", "minimum": 0, "maximum": 100 },
@@ -531,7 +548,10 @@
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "strategyTag": { "type": "string", "enum": ["GAMMA_BLAST"] },
         "engineSource": { "type": "string", "enum": ["GAMMA_BLAST_ENGINE"] },
-        "indexSymbol": { "type": "string", "enum": ["NIFTY", "BANKNIFTY", "SENSEX"] },
+        "indexSymbol": {
+          "type": "string",
+          "enum": ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"]
+        },
         "exchange": { "type": "string", "maxLength": 16 },
         "tradingsymbol": { "type": "string", "maxLength": 64 },
         "symboltoken": { "type": "string", "maxLength": 32 },
