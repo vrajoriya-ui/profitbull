@@ -5741,6 +5741,136 @@ export class AngelBrokerService {
   }
 
   /**
+   * Read-only nearest-expiry index option lookup for isolated Gamma Blast engine.
+   * Supports NIFTY (NFO), BANKNIFTY (NFO), and SENSEX (BFO). Does not alter existing lookup flows.
+   */
+  public findNearestIndexOptionContract(
+    indexSymbol: 'NIFTY' | 'BANKNIFTY' | 'SENSEX',
+    optType: 'CE' | 'PE',
+    targetStrike?: number | null
+  ): {
+    exchange: 'NFO' | 'BFO';
+    tradingsymbol: string;
+    symboltoken: string;
+    strike: number;
+    lotsize: number;
+    tickSize: number;
+    expiryRaw: string;
+    expiryMs: number;
+    dte: number;
+    isTodayExpiry: boolean;
+  } | null {
+    const computeDte = (expiryMs: number): { dte: number; isTodayExpiry: boolean } => {
+      const istOffsetMs = 5.5 * 60 * 60 * 1000;
+      const nowIst = new Date(Date.now() + istOffsetMs);
+      const expIst = new Date(expiryMs + istOffsetMs);
+      const nowDay = Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate());
+      const expDay = Date.UTC(expIst.getUTCFullYear(), expIst.getUTCMonth(), expIst.getUTCDate());
+      const dte = Math.max(0, Math.round((expDay - nowDay) / (24 * 60 * 60 * 1000)));
+      return { dte, isTodayExpiry: dte === 0 };
+    };
+
+    if (indexSymbol === 'SENSEX') {
+      const res = this.findNearestBfoSensexOptionContract(optType, targetStrike);
+      if (!res.contract) return null;
+      const { dte, isTodayExpiry } = computeDte(res.contract.expiryMs);
+      return {
+        exchange: 'BFO',
+        tradingsymbol: res.contract.symbol,
+        symboltoken: res.contract.token,
+        strike: res.contract.strike,
+        lotsize: Math.max(1, Number(res.contract.lotsize || 20)),
+        tickSize: Number(res.contract.tickSize || 0.05) || 0.05,
+        expiryRaw: res.contract.expiryRaw,
+        expiryMs: res.contract.expiryMs,
+        dte,
+        isTodayExpiry,
+      };
+    }
+
+    const nowMs = Date.now();
+    const seen = new Set<string>();
+    const allMatching: ScripMasterOptionEntry[] = [];
+    for (const bucket of this.nfoOptionIndex.values()) {
+      for (const entry of bucket) {
+        if (!entry || seen.has(entry.token)) continue;
+        if (entry.exch_seg !== 'NFO' || entry.instrumenttype !== 'OPTIDX') continue;
+        if (String(entry.name || '').toUpperCase().trim() !== indexSymbol) continue;
+        if (entry.optionType !== optType) continue;
+        if (entry.expiryMs < nowMs) continue;
+        seen.add(entry.token);
+        allMatching.push(entry);
+      }
+    }
+
+    if (allMatching.length === 0) return null;
+    allMatching.sort((a, b) => a.expiryMs - b.expiryMs);
+    const preferredExpiryMs =
+      allMatching.find((e) => e.expiryMs - nowMs > 10 * 60 * 1000)?.expiryMs ??
+      allMatching[0].expiryMs;
+    const sameExpiry = allMatching.filter((e) => e.expiryMs === preferredExpiryMs);
+    if (targetStrike && Number.isFinite(targetStrike) && targetStrike > 0) {
+      sameExpiry.sort(
+        (a, b) => Math.abs(a.strike - targetStrike) - Math.abs(b.strike - targetStrike)
+      );
+    } else {
+      sameExpiry.sort((a, b) => a.strike - b.strike);
+    }
+    const picked = sameExpiry[0] || allMatching[0];
+    if (!picked) return null;
+    const { dte, isTodayExpiry } = computeDte(picked.expiryMs);
+    return {
+      exchange: 'NFO',
+      tradingsymbol: picked.symbol,
+      symboltoken: picked.token,
+      strike: picked.strike,
+      lotsize: Math.max(1, Number(picked.lotsize || (indexSymbol === 'NIFTY' ? 75 : 30))),
+      tickSize: Number(picked.tickSize || 0.05) || 0.05,
+      expiryRaw: picked.expiryRaw,
+      expiryMs: picked.expiryMs,
+      dte,
+      isTodayExpiry,
+    };
+  }
+
+  /**
+   * Read-only nearest expiry metadata summary for Gamma Blast DTE badges.
+   */
+  public getNearestIndexExpirySummary(indexSymbol: 'NIFTY' | 'BANKNIFTY' | 'SENSEX'): {
+    exchange: 'NFO' | 'BFO';
+    expiryRaw: string | null;
+    expiryMs: number | null;
+    dte: number | null;
+    isTodayExpiry: boolean;
+    strikeStep: number;
+    lotSize: number;
+  } {
+    const defaultStrikeStep = indexSymbol === 'NIFTY' ? 50 : 100;
+    const defaultLotSize = indexSymbol === 'NIFTY' ? 75 : indexSymbol === 'BANKNIFTY' ? 30 : 20;
+    const sample = this.findNearestIndexOptionContract(indexSymbol, 'CE', null);
+    if (!sample) {
+      return {
+        exchange: indexSymbol === 'SENSEX' ? 'BFO' : 'NFO',
+        expiryRaw: null,
+        expiryMs: null,
+        dte: null,
+        isTodayExpiry: false,
+        strikeStep: defaultStrikeStep,
+        lotSize: defaultLotSize,
+      };
+    }
+    return {
+      exchange: sample.exchange,
+      expiryRaw: sample.expiryRaw,
+      expiryMs: sample.expiryMs,
+      dte: sample.dte,
+      isTodayExpiry: sample.isTodayExpiry,
+      strikeStep: defaultStrikeStep,
+      lotSize: sample.lotsize,
+    };
+  }
+
+  /**
    * Returns nearest active unexpired monthly NFO FUTIDX contract from the cached Scrip Master.
    */
   public getNearestActiveNfoFuture(rawSymbol: string): ScripMasterOptionEntry | null {

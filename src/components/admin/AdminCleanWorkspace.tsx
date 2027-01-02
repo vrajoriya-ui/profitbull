@@ -16,6 +16,7 @@ import {
   Users,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { IconBadge, PB_ICON_STROKE } from '../ui/PremiumIcon';
@@ -75,6 +76,11 @@ const MasterTradingControlPanel = lazy(() =>
     default: m.MasterTradingControlPanel,
   }))
 );
+const GammaBlastTab = lazy(() =>
+  import('./GammaBlastTab').then((m) => ({
+    default: m.GammaBlastTab,
+  }))
+);
 
 const AdminSectionFallback: React.FC = () => (
   <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
@@ -116,6 +122,12 @@ const SIDEBAR_ITEMS: Array<{
     label: 'Settings',
     subtitle: 'Rules, API & Configurations',
     icon: SlidersHorizontal,
+  },
+  {
+    key: 'gamma-blast',
+    label: 'Gamma Blast',
+    subtitle: 'Isolated Expiry Engine',
+    icon: Zap,
   },
 ];
 
@@ -1017,6 +1029,19 @@ export const AdminCleanWorkspace: React.FC<AdminCleanWorkspaceProps> = ({
                 </Suspense>
               </ErrorBoundary>
             </div>
+          )}
+
+          {/* GAMMA BLAST (Isolated Expiry Momentum Engine) */}
+          {activeSection === 'gamma-blast' && (
+            <ErrorBoundary compact sectionTitle="Gamma Blast Engine">
+              <Suspense fallback={<AdminSectionFallback />}>
+                <GammaBlastTab
+                  onNotify={notify}
+                  onSavedToast={showSavedToast}
+                  onConfirm={openConfirm}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* 2–3. SUBSCRIBER MANAGEMENT (includes merged Approvals) & PLANS */}

@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
 
 export type AdminNavSection =
   | 'autonomous-trading'
+  | 'gamma-blast'
   | 'subscribers'
   | 'plans'
   | 'live-trading'

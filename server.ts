@@ -35,6 +35,7 @@ import { highVolumeOptionsEngine } from './server/highVolumeOptionsEngine.ts';
 import { directionalMomentumEngine } from './server/directionalMomentumEngine.ts';
 import { precisionTradingEngine } from './server/precisionTradingEngine.ts';
 import { nifty50SectorOptionsEngine } from './server/nifty50SectorOptionsEngine.ts';
+import { gammaBlastEngine } from './server/gammaBlastEngine.ts';
 import { autonomousTradingDaemon } from './server/autonomousTradingDaemon.ts';
 import { hydrateWebhookAtrTslWatcherOnBoot } from './server/webhookAtrSlWatcher.ts';
 import { tradingModeService } from './server/tradingModeService.ts';
@@ -4271,6 +4272,77 @@ async function startServer() {
 
   // Admin Subscription Management Endpoints (Strictly Admin Role Only)
   app.use('/api/admin', adminRateLimiter, requireAdmin);
+
+  // Isolated Gamma Blast Engine Endpoints (Strictly Admin Role Only; isolated from webhooks & webhookAtrSlWatcher)
+  app.get('/api/gamma-blast/status', adminRateLimiter, requireAdmin, (_req, res) => {
+    try {
+      return res.json(gammaBlastEngine.getStatus());
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to read Gamma Blast engine status.',
+      });
+    }
+  });
+
+  app.post('/api/gamma-blast/config', adminRateLimiter, requireAdmin, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updated = await gammaBlastEngine.updateConfig(body, session?.email || 'admin');
+      return res.json({
+        success: true,
+        config: updated,
+        status: gammaBlastEngine.getStatus(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update Gamma Blast configuration.',
+      });
+    }
+  });
+
+  app.post('/api/gamma-blast/square-off', adminRateLimiter, requireAdmin, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 120)
+          : 'Manual Emergency Square-Off';
+      const result = await gammaBlastEngine.squareOffAllGammaPositions(
+        reason,
+        session?.email || 'admin'
+      );
+      return res.json({
+        success: result.failedCount === 0,
+        ...result,
+        status: gammaBlastEngine.getStatus(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to square off Gamma Blast positions.',
+      });
+    }
+  });
+
+  app.post('/api/gamma-blast/stop', adminRateLimiter, requireAdmin, async (req, res) => {
+    try {
+      const session = (req as any).authSession;
+      const config = await gammaBlastEngine.forceStop(session?.email || 'admin');
+      return res.json({
+        success: true,
+        config,
+        status: gammaBlastEngine.getStatus(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to stop Gamma Blast engine.',
+      });
+    }
+  });
 
   app.post('/api/admin/nifty50-sector-options/config', requireAdmin, async (req, res) => {
     try {
@@ -8933,6 +9005,7 @@ async function startServer() {
     autonomousTradingDaemon.start();
     hydrateWebhookAtrTslWatcherOnBoot();
     startWeeklyLossAnalysisScheduler();
+    gammaBlastEngine.start();
 
     // Hydrate persistent server-side SmartAPI sessions (Admin + Subscribers) & start 10-min watchdog
     const persistentSessionHooks = {

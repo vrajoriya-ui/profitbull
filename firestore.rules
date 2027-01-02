@@ -1529,5 +1529,91 @@ service cloud.firestore {
       allow list: if isSignedIn() && isAdmin();
       allow create, update, delete: if false;
     }
+
+    // Isolated Gamma Blast Engine Configuration (admin_config/gamma_blast_engine)
+    function allowedGammaBlastConfigKeys() {
+      return [
+        'enabled',
+        'symbols',
+        'lots',
+        'maxDailyAttempts',
+        'dailyAttemptsUsed',
+        'lastResetIstDate',
+        'timeWindowStart',
+        'timeWindowEnd',
+        'hardSquareOffTime',
+        'squeezeLookbackCandles',
+        'volumeSpikeMultiplier',
+        'entryBufferPercent',
+        'gammaInitialSlPercent',
+        'gammaBreakevenTriggerPercent',
+        'gammaTrailStartPercent',
+        'gammaTrailGapPercent',
+        'statusMessage',
+        'liveLogs',
+        'updatedBy',
+        'updatedAt'
+      ];
+    }
+
+    function isValidGammaBlastSymbols(sym) {
+      return sym is map &&
+        sym.keys().hasAll(['NIFTY', 'BANKNIFTY', 'SENSEX']) &&
+        sym.keys().hasOnly(['NIFTY', 'BANKNIFTY', 'SENSEX']) &&
+        sym.NIFTY is bool &&
+        sym.BANKNIFTY is bool &&
+        sym.SENSEX is bool;
+    }
+
+    function isValidGammaBlastConfig(data) {
+      return data.keys().hasAll([
+          'enabled',
+          'symbols',
+          'lots',
+          'maxDailyAttempts',
+          'timeWindowStart',
+          'timeWindowEnd',
+          'hardSquareOffTime',
+          'gammaInitialSlPercent',
+          'gammaBreakevenTriggerPercent',
+          'gammaTrailStartPercent',
+          'gammaTrailGapPercent'
+        ]) &&
+        data.keys().hasOnly(allowedGammaBlastConfigKeys()) &&
+        data.enabled is bool &&
+        isValidGammaBlastSymbols(data.symbols) &&
+        data.lots is int && data.lots >= 1 && data.lots <= 500 &&
+        data.maxDailyAttempts is int && data.maxDailyAttempts >= 1 && data.maxDailyAttempts <= 20 &&
+        (!('dailyAttemptsUsed' in data) || (data.dailyAttemptsUsed is int && data.dailyAttemptsUsed >= 0 && data.dailyAttemptsUsed <= 100)) &&
+        (!('lastResetIstDate' in data) || (data.lastResetIstDate is string && data.lastResetIstDate.size() <= 16)) &&
+        isValidHhmm(data.timeWindowStart) &&
+        isValidHhmm(data.timeWindowEnd) &&
+        isValidHhmm(data.hardSquareOffTime) &&
+        (!('squeezeLookbackCandles' in data) || (data.squeezeLookbackCandles is int && data.squeezeLookbackCandles >= 2 && data.squeezeLookbackCandles <= 30)) &&
+        (!('volumeSpikeMultiplier' in data) || (data.volumeSpikeMultiplier is number && data.volumeSpikeMultiplier >= 1 && data.volumeSpikeMultiplier <= 10)) &&
+        (!('entryBufferPercent' in data) || (data.entryBufferPercent is number && data.entryBufferPercent >= 0 && data.entryBufferPercent <= 10)) &&
+        data.gammaInitialSlPercent is number && data.gammaInitialSlPercent >= 1 && data.gammaInitialSlPercent <= 90 &&
+        data.gammaBreakevenTriggerPercent is number && data.gammaBreakevenTriggerPercent >= 1 && data.gammaBreakevenTriggerPercent <= 500 &&
+        data.gammaTrailStartPercent is number && data.gammaTrailStartPercent >= 1 && data.gammaTrailStartPercent <= 500 &&
+        data.gammaTrailGapPercent is number && data.gammaTrailGapPercent >= 1 && data.gammaTrailGapPercent <= 90 &&
+        (!('statusMessage' in data) || (data.statusMessage is string && data.statusMessage.size() <= 500)) &&
+        (!('liveLogs' in data) || (data.liveLogs is list && data.liveLogs.size() <= 60)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64) || data.updatedAt is timestamp);
+    }
+
+    match /admin_config/gamma_blast_engine {
+      allow get: if isSignedIn() && isAdmin();
+      allow list: if false;
+      allow create, update: if isSignedIn() && isAdmin() && isValidGammaBlastConfig(incoming());
+      allow delete: if false;
+    }
+
+    // Isolated Gamma Blast Positions (server Admin SDK writes only; Admin read-only)
+    match /gamma_blast_positions/{positionId} {
+      allow get: if isSignedIn() && isAdmin() && isValidId(positionId);
+      allow list: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }
